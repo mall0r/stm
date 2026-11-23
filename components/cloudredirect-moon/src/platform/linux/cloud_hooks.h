@@ -19,6 +19,9 @@ namespace CloudHooks
     // protobuf serializer. Call after ResolveProtobufHelpers succeeds.
     void InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize);
 
+    // Eagerly initialize storage, cloud provider, stats store, and background poller.
+    void EnsureReady();
+
     // Signal hooks to stop and wait for in-flight calls to drain.
     void BeginShutdown();
 }

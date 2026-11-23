@@ -41,7 +41,7 @@ namespace VtableHook
     // last resolved module bounds even when the vtable is not found, so callers
     // can tell "steamclient absent" from "vtable unresolved".
     void** ResolveTransportVtable(uintptr_t& outBase, size_t& outSize,
-                                  int maxAttempts = 12, int retryDelayMs = 250);
+                                  int maxAttempts = 50, int retryDelayMs = 100);
 
     // Locate CUserRemoteStorage vtable via RTTI scan.
     void** FindRemoteStorageVtable(uintptr_t steamBase, size_t steamSize);

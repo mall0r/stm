@@ -11,10 +11,17 @@
 
 namespace GamesPlayedHook {
 
+#if defined(__x86_64__) || defined(_M_X64)
+// CProtoBufMsg 64-bit layout (reversed from ctor/init in steamrt64/steamclient.so):
+// EMsg at +0x28 (40) with high bit 0x80000000, body protobuf object pointer at +0x38 (56).
+static constexpr size_t OFF_EMSG = 40;
+static constexpr size_t OFF_BODY = 56;
+#else
 // CProtoBufMsg 32-bit layout (reversed from ctor): EMsg at +20 (high bit is the
 // send flag, mask it off), body protobuf object pointer at +32.
 static constexpr size_t OFF_EMSG = 20;
 static constexpr size_t OFF_BODY = 32;
+#endif
 static constexpr uint32_t EMSG_MASK = 0x7FFFFFFF;
 
 // CMsgClientGamesPlayed EMsg variants.
@@ -39,8 +46,41 @@ static uint8_t* g_funcStart = nullptr;     // resolved CCMInterface::Send entry
 static uint8_t* g_hookPoint = nullptr;     // funcStart + PROLOGUE_LEN
 static uint8_t  g_savedBytes[16];          // original bytes at the hook point
 static size_t   g_savedLen = 0;
-static uint8_t* g_trampoline = nullptr;    // executable: stolen bytes + jmp back
+static uint8_t* g_trampoline = nullptr;    // executable: observer + stolen bytes + jmp back
 
+#if defined(__x86_64__) || defined(_M_X64)
+// 64-bit CCMInterface::Send(CCMInterface* rdi, CProtoBufMsgBase* rsi):
+//   +0x00: 53                    push   rbx
+//   +0x01: 48 89 FB              mov    rbx, rdi
+//   +0x04: 48 83 EC 10           sub    rsp, 0x10
+//   +0x08: 8B 87 ?? 06 00 00     mov    eax, dword ptr [rdi+0x604]  ; conn state
+//   +0x0E: 85 C0                 test   eax, eax
+//   +0x10: 0F 84 ?? ?? ?? ??     je     +0x85
+//   +0x16: 48 8B 46 30           mov    rax, qword ptr [rsi+0x30]  ; msg header
+//   +0x1A: 48 89 F7              mov    rdi, rsi
+// First 14 bytes have no RIP-relative operands and match an exact 14-byte
+// `jmp qword ptr [rip+0]; <abs64>` detour without clobbering any register.
+static constexpr size_t PROLOGUE_LEN = 0;
+static constexpr size_t STOLEN_LEN   = 14;
+static constexpr size_t RESUME_OFF   = PROLOGUE_LEN + STOLEN_LEN; // +14
+
+static const uint8_t kSigBytes[] = {
+    0x53, 0x48, 0x89, 0xFB, 0x48, 0x83, 0xEC, 0x10,
+    0x8B, 0x87, 0x00, 0x06, 0x00, 0x00,
+    0x85, 0xC0,
+    0x0F, 0x84, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x46, 0x30,
+    0x48, 0x89, 0xF7
+};
+static const uint8_t kSigMask[] = {
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 0, 1, 1, 1,
+    1, 1,
+    1, 1, 0, 0, 0, 0,
+    1, 1, 1, 1,
+    1, 1, 1
+};
+#else
 // The PIC prologue (push ebp/edi/esi/ebx; call get_pc_thunk; add ebx, delta) is
 // position-locked, so we detour AFTER it. At the hook point ebx already holds
 // the GOT base and the 4 register pushes are done.
@@ -72,10 +112,15 @@ static const uint8_t  kSigMask[] = {
     1,1,1, 1,1,1,1, 1,1,1,1,
     1,1,0,1,1,1
 };
+#endif
 static constexpr size_t kSigLen = sizeof(kSigBytes);
 
 // Hook: runs on Steam's network thread. Pure observer -- never blocks sends.
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" int GamesPlayedHook_OnSend(void* cmInterface, void* msg) {
+#else
 extern "C" int GamesPlayedHook_OnSend(int cmInterface, void* msg) {
+#endif
     (void)cmInterface;
     g_inFlight.fetch_add(1, std::memory_order_acquire);
     if (!g_shuttingDown.load(std::memory_order_acquire) && msg && g_serializeBody) {
@@ -89,7 +134,7 @@ extern "C" int GamesPlayedHook_OnSend(int cmInterface, void* msg) {
         if ((isGamesPlayed && MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) ||
             (isStoreStats && MetadataSync::syncAchievements.load(std::memory_order_relaxed))) {
             void* bodyObj = *(void**)((uint8_t*)msg + OFF_BODY);
-            if (bodyObj) {
+            if ((uintptr_t)bodyObj >= 0x10000) {
                 size_t len = 0;
                 const uint8_t* bytes = g_serializeBody(bodyObj, &len);
                 if (bytes && len > 0) {
@@ -125,6 +170,73 @@ extern "C" int GamesPlayedHook_OnSend(int cmInterface, void* msg) {
     return 0;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// 64-bit SysV trampoline. Entered right at CCMInterface::Send entry (rsp % 16 == 8),
+// with rdi = cmInterface, rsi = msg.
+//   push rdi/rsi/rdx/rcx/rax/r8/r9/r10/r11  ; 9 pushes (72B) -> rsp % 16 == 0
+//   mov  rax, <GamesPlayedHook_OnSend>
+//   call rax                                ; rdi, rsi unchanged; pure observer
+//   pop  r11/r10/r9/r8/rax/rcx/rdx/rsi/rdi  ; restore all regs & rsp % 16 == 8
+//   <STOLEN_LEN (14) stolen bytes>          ; push rbx; mov rbx,rdi; sub rsp,0x10; mov eax,[rdi+0x604]
+//   jmp  qword ptr [rip+0]                  ; resume at funcStart + 14 (zero clobbered regs)
+//   <uint64_t resume>
+static bool BuildTrampoline(uint8_t* hookPoint) {
+    long pageSize = sysconf(_SC_PAGESIZE);
+    g_trampoline = (uint8_t*)mmap(nullptr, pageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_trampoline == MAP_FAILED) {
+        g_trampoline = nullptr;
+        LOG("[GamesPlayed] mmap trampoline failed");
+        return false;
+    }
+
+    uint8_t* p = g_trampoline;
+    auto emit = [&](std::initializer_list<uint8_t> bytes) {
+        for (uint8_t b : bytes) *p++ = b;
+    };
+    auto emit64 = [&](uint64_t v) {
+        memcpy(p, &v, sizeof(v));
+        p += sizeof(v);
+    };
+
+    // Save all 9 caller-saved GPRs (also aligns stack to 16 bytes for `call`).
+    emit({0x57});             // push rdi
+    emit({0x56});             // push rsi
+    emit({0x52});             // push rdx
+    emit({0x51});             // push rcx
+    emit({0x50});             // push rax
+    emit({0x41, 0x50});       // push r8
+    emit({0x41, 0x51});       // push r9
+    emit({0x41, 0x52});       // push r10
+    emit({0x41, 0x53});       // push r11
+
+    // Call GamesPlayedHook_OnSend(rdi=cmInterface, rsi=msg)
+    emit({0x48, 0xB8});       // mov rax, imm64
+    emit64((uint64_t)(uintptr_t)&GamesPlayedHook_OnSend);
+    emit({0xFF, 0xD0});       // call rax
+
+    // Restore all 9 GPRs in reverse order.
+    emit({0x41, 0x5B});       // pop r11
+    emit({0x41, 0x5A});       // pop r10
+    emit({0x41, 0x59});       // pop r9
+    emit({0x41, 0x58});       // pop r8
+    emit({0x58});             // pop rax
+    emit({0x59});             // pop rcx
+    emit({0x5A});             // pop rdx
+    emit({0x5E});             // pop rsi
+    emit({0x5F});             // pop rdi
+
+    // Execute the 14 stolen bytes verbatim.
+    memcpy(p, hookPoint, STOLEN_LEN);
+    p += STOLEN_LEN;
+
+    // Absolute indirect jump back to funcStart + RESUME_OFF (clobbers 0 regs).
+    uint64_t resume = (uint64_t)(uintptr_t)(hookPoint - PROLOGUE_LEN + RESUME_OFF);
+    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}); // jmp qword ptr [rip+0]
+    emit64(resume);
+    return true;
+}
+#else
 // 32-bit trampoline. Stolen insns load esi/eax first, then call OnSend.
 // OnSend always returns 0; block path is dead but structurally kept.
 //
@@ -201,6 +313,7 @@ static bool BuildTrampoline(uint8_t* hookPoint) {
     emit({0xC3});                         // ret
     return true;
 }
+#endif
 
 static bool FindBySignature(uintptr_t base, size_t size, uint8_t*& outFuncStart) {
     if (size < kSigLen) return false;
@@ -257,11 +370,20 @@ bool Install(uintptr_t steamclientBase, size_t steamclientSize) {
         return false;
     }
 
+#if defined(__x86_64__) || defined(_M_X64)
+    // 14-byte absolute indirect jmp: FF 25 00 00 00 00 <trampoline_abs64>
+    uint64_t target = (uint64_t)(uintptr_t)g_trampoline;
+    static const uint8_t kJmpRip0[6] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+    memcpy(g_hookPoint, kJmpRip0, 6);
+    memcpy(g_hookPoint + 6, &target, 8);
+    for (size_t i = 14; i < g_savedLen; ++i) g_hookPoint[i] = 0x90;
+#else
     // E9 rel32 jmp to the trampoline; pad remaining stolen bytes with NOP.
     int32_t rel = (int32_t)((uintptr_t)g_trampoline - ((uintptr_t)g_hookPoint + 5));
     g_hookPoint[0] = 0xE9;
     memcpy(g_hookPoint + 1, &rel, 4);
     for (size_t i = 5; i < g_savedLen; ++i) g_hookPoint[i] = 0x90; // nop
+#endif
 
     __builtin___clear_cache((char*)g_hookPoint, (char*)g_hookPoint + g_savedLen);
     LOG("[GamesPlayed] Inline detour installed at %p -> trampoline %p", g_hookPoint, g_trampoline);

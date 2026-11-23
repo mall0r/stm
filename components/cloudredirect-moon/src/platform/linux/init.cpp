@@ -280,6 +280,14 @@ static void DoInit()
     DebugLog("[CR] DoInit: initializing KV injector\n");
     SteamKvInjector::Init();
 
+    // Clean ourselves from LD_PRELOAD so games launched by Steam don't inherit it
+    CleanLdPreload();
+
+    // Eagerly initialize storage, cloud provider, stats seeding, and background poller
+    // so achievement sync/backup is active immediately rather than waiting for an RPC.
+    DebugLog("[CR] DoInit: initializing storage and stats sync\n");
+    CloudHooks::EnsureReady();
+
     g_initialized.store(true, std::memory_order_release);
     DebugLog("[CR] DoInit: SUCCESS\n");
     Log::Info("CloudRedirect initialized successfully (all hooks active)");
@@ -577,8 +585,8 @@ static void* DeferredInitThread(void*)
     // cancels the remaining window instead of holding OnUnload's join open.
     DebugLog("[CR] DeferredInit: waiting for steamclient.so\n");
     const auto outcome = LinuxInitStop::PollUntilReady(
-        LinuxInitStop::ProcessStop(), 240, std::chrono::milliseconds(500),
-        SteamclientMapped);  // 240 x 500ms = up to 120 seconds
+        LinuxInitStop::ProcessStop(), 1200, std::chrono::milliseconds(100),
+        SteamclientMapped);  // 1200 x 100ms = up to 120 seconds
     if (outcome == LinuxInitStop::PollOutcome::Stopped) {
         DebugLog("[CR] DeferredInit: stopped early, process is exiting before steamclient.so mapped\n");
         Log::Info("Init stopped early: process exiting before steamclient.so mapped");
@@ -622,15 +630,35 @@ static void* DeferredInitThread(void*)
 
 
 
+static bool IsShellOrHelper() {
+    char exe[1024] = {};
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len <= 0) return false;
+    exe[len] = '\0';
+    const char* base = strrchr(exe, '/');
+    base = base ? base + 1 : exe;
+    if (strcmp(base, "bash") == 0 || strcmp(base, "sh") == 0 ||
+        strcmp(base, "dash") == 0 || strcmp(base, "zsh") == 0 ||
+        strcmp(base, "python") == 0 || strcmp(base, "python3") == 0 ||
+        strstr(base, "srt-") != nullptr || strstr(base, "pv-") != nullptr ||
+        strstr(base, "bwrap") != nullptr) {
+        return true;
+    }
+    return false;
+}
+
 __attribute__((constructor))
 static void OnLoad()
 {
+    if (IsShellOrHelper())
+        return;
+
     std::string proc = GetProcessName();
     if (proc != "steam" && !SteamclientMapped())
         return;
 
-    // Clean ourselves from LD_PRELOAD so child processes don't inherit us
-    CleanLdPreload();
+    // Do NOT clean LD_PRELOAD here so pressure-vessel/container supervisor inherits it.
+    // CleanLdPreload() will be called once steamclient.so is mapped in DoInit().
 
     EnsureLogInit();
     DebugLog("[CR] OnLoad: target process (steam), spawning deferred init thread\n");
@@ -667,6 +695,15 @@ static void OnUnload()
         }
     }
 
+    // Stop hooks/poller and flush pending stats/sessions BEFORE CloudStorage::Shutdown
+    // so any final stats.json upload is drained cleanly while providers are still alive.
+    if (g_initialized.load(std::memory_order_acquire))
+    {
+        CloudHooks::BeginShutdown();
+        VtableHook::RemoveHooks(g_vtableInfo);
+        VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
+    }
+
     // No-op (sync-icon state writer was never wired up); kept for contract.
     CloudIntercept::FlushPendingSyncStates();
 
@@ -678,9 +715,6 @@ static void OnUnload()
 
     if (g_initialized.load(std::memory_order_acquire))
     {
-        CloudHooks::BeginShutdown();
-        VtableHook::RemoveHooks(g_vtableInfo);
-        VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
         Log::Info("cloud_redirect.so unloaded");
     }
     if (g_debugFd >= 0)

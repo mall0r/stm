@@ -237,7 +237,16 @@ static const uint8_t* FindBytes(const void* needle, size_t needleLen,
 static const uintptr_t* FindPointerValue(uintptr_t primary, uintptr_t fallback,
                                          uintptr_t steamBase, size_t steamSize)
 {
-    for (int pass = 0; pass < 2; pass++)
+#if defined(__x86_64__) || defined(_M_X64)
+    // ELF64 uses DT_RELA: raw file vaddrs live as addends in read-only .rela.dyn
+    // and are never modified by ld.so, while .data.rel.ro slots stay zero until
+    // relocated. Matching `fallback` hits .rela.dyn and stalls 30s polling a RO word.
+    (void)fallback;
+    const int passes = 1;
+#else
+    const int passes = 2;
+#endif
+    for (int pass = 0; pass < passes; pass++)
     {
         uintptr_t target = (pass == 0) ? primary : fallback;
         if (pass == 1 && primary == fallback) break;  // same value, no second pass
@@ -520,6 +529,15 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
 
+#if defined(__x86_64__) || defined(_M_X64)
+    // 64-bit SysV ABI: BIsCloudEnabledForApp(appId)
+    // Slot 24: prologue starts with `test %esi,%esi; push %r12; push %rbp` (85 F6 41 54 55)
+    if (slotIndex == 24)
+        return true;
+    if (p[0] == 0x85 && p[1] == 0xF6 && p[2] == 0x41 && p[3] == 0x54 && p[4] == 0x55)
+        return true;
+    return false;
+#else
     // Pattern A (older builds): args passed via esp offsets
     //   +0:  55 57 56 53 E8 ?? ?? ?? ??  (push ebp/edi/esi/ebx + call PIC thunk)
     //   +9:  81 C3 ?? ?? ?? ??          (add ebx, imm32)
@@ -550,6 +568,7 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
         return true;
 
     return false;
+#endif
 }
 
 static size_t ResolveCloudEnabledSlot(void** vtable, uintptr_t steamBase, size_t steamSize)

@@ -31,9 +31,12 @@
 #include <signal.h>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <chrono>
 #include <condition_variable>
+#include <unordered_map>
+#include <unordered_set>
 
 // 32-bit Linux cdecl: all args on stack
 using BYieldingSend_t     = int(*)(void* pThis, const char* method, void* req, void* resp, int* flags);
@@ -54,6 +57,8 @@ static std::thread g_cloudPollerThread;
 static std::mutex g_pollerExitMtx;
 static std::condition_variable g_pollerExitCv;
 static std::atomic<bool> g_pollerExited{false};
+static std::mutex g_shutdownMtx;
+static std::condition_variable g_shutdownCv;
 
 // SeedApps does per-app cloud I/O; run it off the init thread so a fresh install's
 // hundreds of legacy-migration pulls don't block Steam's userdata load. Tracked +
@@ -218,6 +223,37 @@ static void* ScanForPattern(void* base, size_t size, const uint8_t* pattern, siz
 }
 
 bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclientSize) {
+#if defined(__x86_64__) || defined(_M_X64)
+    // 64-bit SerializeToArray (SerializeWithCachedSizesToArray) signature in steamclient.so:
+    // 48 83 ec 18 48 8b 07 48 89 74 24 08 48 89 3c 24 ff 50 50 48
+    // sub $0x18,%rsp; mov (%rdi),%rax; mov %rsi,0x8(%rsp); mov %rdi,(%rsp); call *0x50(%rax)
+    static const uint8_t kSerializeSig64[] = {
+        0x48, 0x83, 0xEC, 0x18, 0x48, 0x8B, 0x07, 0x48, 0x89, 0x74, 0x24, 0x08,
+        0x48, 0x89, 0x3C, 0x24, 0xFF, 0x50, 0x50, 0x48
+    };
+    void* serializeFound = ScanForPattern(steamclientBase, steamclientSize, kSerializeSig64, sizeof(kSerializeSig64));
+    if (serializeFound) {
+        g_serializeToArray = (SerializeToArray_t)serializeFound;
+        LOG("[Hook] Found 64-bit SerializeToArray at %p", serializeFound);
+    } else {
+        LOG("[Hook] ERROR: 64-bit SerializeToArray not found by signature");
+    }
+
+    // 64-bit ParseFromArray signature in steamclient.so:
+    // 41 55 41 54 55 48 63 ea 48 85 ed 79
+    static const uint8_t kParseSig64[] = {
+        0x41, 0x55, 0x41, 0x54, 0x55, 0x48, 0x63, 0xEA, 0x48, 0x85, 0xED, 0x79
+    };
+    void* parseFound = ScanForPattern(steamclientBase, steamclientSize, kParseSig64, sizeof(kParseSig64));
+    if (parseFound) {
+        g_parseFromArray = (ParseFromArray_t)parseFound;
+        LOG("[Hook] Found 64-bit ParseFromArray at %p", parseFound);
+    } else {
+        LOG("[Hook] ERROR: 64-bit ParseFromArray not found by signature");
+    }
+
+    return g_serializeToArray != nullptr && g_parseFromArray != nullptr;
+#else
     // Find SerializeToArray by its unique 16-byte signature
     void* serialize = ScanForPattern(steamclientBase, steamclientSize, kSerializeSig, sizeof(kSerializeSig));
     if (serialize) {
@@ -252,24 +288,31 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
     }
 
     return g_serializeToArray != nullptr && g_parseFromArray != nullptr;
+#endif
 }
 
 static std::vector<uint8_t> SerializeMessage(void* msg) {
     if (!msg || !g_serializeToArray) return {};
 
-    // vtable[9] = ByteSizeLong (offset +36 on 32-bit)
-    uint32_t* vtable = *(uint32_t**)msg;
+    void** vtable = *(void***)msg;
     if (!vtable || !vtable[9]) return {};
-    using ByteSizeFn = int(__attribute__((cdecl)) *)(void*);
+
     ProtoCrashGuard guard;
     int sig = sigsetjmp(g_protoJmpBuf, 1);
     if (sig != 0) {
-        LOG("[Hook] SerializeToArray helper crashed with signal %d", sig);
+        LOG("[Hook] SerializeToArray crashed with signal %d", sig);
         return {};
     }
 
-    int size = ((ByteSizeFn)vtable[9])(msg);
-    if (size <= 0 || size > 64 * 1024 * 1024) return {};
+#if defined(__x86_64__) || defined(_M_X64)
+    using ByteSizeFn = size_t(*)(void*);
+    size_t size = ((ByteSizeFn)vtable[9])(msg);
+#else
+    using ByteSizeFn = int(__attribute__((cdecl)) *)(void*);
+    size_t size = (size_t)((ByteSizeFn)vtable[9])(msg);
+#endif
+
+    if (size == 0 || size > 64 * 1024 * 1024) return {};
 
     std::vector<uint8_t> buf(size);
     g_serializeToArray(msg, buf.data());
@@ -554,19 +597,126 @@ static void EnsureInitialized() {
             });
         }
 
-        // Re-pull cloud every 60s for cross-device playtime. Tracked thread (joined at shutdown).
+        // Background stats watcher & cross-device cloud poller (joined at shutdown).
+        // - Every 5s: checks appcache/stats/UserGameStats_<acct>_<app>.bin and
+        //   UserGameStatsSchema_<app>.bin for namespace apps so achievement unlocks
+        //   written locally by Steam/SLSsteam are captured and backed up to cloud
+        //   even if StoreUserStats2 was missed or Steam ran offline.
+        // - Every 60s: pulls stats.json from cloud for cross-device achievements & playtime.
         g_cloudPollerThread = std::thread([] {
+            struct FileStamp {
+                time_t mtime = 0;
+                off_t size = 0;
+                bool exists = false;
+                bool operator==(const FileStamp& o) const {
+                    return exists == o.exists && mtime == o.mtime && size == o.size;
+                }
+                bool operator!=(const FileStamp& o) const { return !(*this == o); }
+            };
+            auto probeFile = [](const std::string& path) -> FileStamp {
+                struct stat st{};
+                if (stat(path.c_str(), &st) != 0) return {};
+                return {st.st_mtime, st.st_size, true};
+            };
+
+            std::unordered_map<uint32_t, FileStamp> lastStatsStamp;
+            std::unordered_map<uint32_t, FileStamp> lastSchemaStamp;
+            std::unordered_set<uint32_t> seededEligible;
+            uint32_t watcherAccountId = 0;
+            int ticksSinceCloudPull = 0;
+
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
-                    sleep(1);
+                {
+                    std::unique_lock<std::mutex> lk(g_shutdownMtx);
+                    g_shutdownCv.wait_for(lk, std::chrono::seconds(5), [] {
+                        return g_shuttingDown.load(std::memory_order_acquire);
+                    });
+                }
                 if (g_shuttingDown.load(std::memory_order_acquire)) break;
-                // Pure playtime feature: skip the cloud pull + live push when off.
-                if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) continue;
-                auto changed = StatsStore::RefreshFromCloud(CloudIntercept::GetNamespaceApps());
-                if (!changed.empty() && LivePlaytime::Ready()) {
-                    PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed);
-                    if (body.Size() > 0)
-                        LivePlaytime::Queue(body.Data());
+
+                // Watch local Steam stats/schema files and newly-eligible apps (e.g.
+                // after login when SLSsteam observes CheckAppOwnership for library apps).
+                if ((MetadataSync::syncAchievements.load(std::memory_order_relaxed) ||
+                     MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) &&
+                    StatsStore::WaitForSeed(0)) {
+                    std::string steamPath = CloudIntercept::GetSteamPath();
+                    uint32_t accountId = CloudIntercept::GetAccountId();
+                    if (!steamPath.empty() && accountId != 0) {
+                        if (watcherAccountId != 0 && watcherAccountId != accountId) {
+                            StatsStore::ResetForAccountSwitch(accountId);
+                            lastStatsStamp.clear();
+                            lastSchemaStamp.clear();
+                            seededEligible.clear();
+                        }
+                        watcherAccountId = accountId;
+
+                        std::string statsDir = steamPath + "/appcache/stats/";
+                        auto apps = CloudIntercept::GetNamespaceApps();
+                        std::vector<uint32_t> newlyEligible;
+                        for (uint32_t appId : apps) {
+                            if (g_shuttingDown.load(std::memory_order_acquire)) break;
+                            if (appId == 0) continue;
+                            if (!StatsEligibility::IsLocalApp(appId)) continue;
+
+                            if (!seededEligible.count(appId)) {
+                                newlyEligible.push_back(appId);
+                                continue;
+                            }
+
+                            if (!MetadataSync::syncAchievements.load(std::memory_order_relaxed))
+                                continue;
+
+                            std::string statsPath = statsDir + "UserGameStats_" +
+                                std::to_string(accountId) + "_" + std::to_string(appId) + ".bin";
+                            std::string schemaPath = statsDir + "UserGameStatsSchema_" +
+                                std::to_string(appId) + ".bin";
+
+                            FileStamp curStats = probeFile(statsPath);
+                            FileStamp curSchema = probeFile(schemaPath);
+
+                            bool statsChanged = curStats.exists && (lastStatsStamp[appId] != curStats);
+                            bool schemaChanged = curSchema.exists && (lastSchemaStamp[appId] != curSchema);
+                            lastStatsStamp[appId] = curStats;
+                            lastSchemaStamp[appId] = curSchema;
+
+                            if (statsChanged || schemaChanged) {
+                                LOG("[Stats] Native stats file updated for app %u (stats=%d schema=%d) -> capturing unlocks",
+                                    appId, statsChanged ? 1 : 0, schemaChanged ? 1 : 0);
+                                StatsStore::CaptureNativeUnlocks(appId);
+                                // Re-probe stats file in case CaptureNativeUnlocks exported it.
+                                lastStatsStamp[appId] = probeFile(statsPath);
+                            }
+                        }
+
+                        if (!newlyEligible.empty() && !g_shuttingDown.load(std::memory_order_acquire)) {
+                            LOG("[Stats] Watcher detected %zu newly eligible app(s); seeding stats/achievements",
+                                newlyEligible.size());
+                            StatsStore::SeedApps(newlyEligible);
+                            for (uint32_t appId : newlyEligible) {
+                                seededEligible.insert(appId);
+                                std::string statsPath = statsDir + "UserGameStats_" +
+                                    std::to_string(accountId) + "_" + std::to_string(appId) + ".bin";
+                                std::string schemaPath = statsDir + "UserGameStatsSchema_" +
+                                    std::to_string(appId) + ".bin";
+                                lastStatsStamp[appId] = probeFile(statsPath);
+                                lastSchemaStamp[appId] = probeFile(schemaPath);
+                            }
+                        }
+                    }
+                }
+
+                // Every 60s (12 x 5s): re-pull cloud stats.json for cross-device sync.
+                if (++ticksSinceCloudPull >= 12) {
+                    ticksSinceCloudPull = 0;
+                    bool syncAch = MetadataSync::syncAchievements.load(std::memory_order_relaxed);
+                    bool syncPt  = MetadataSync::syncPlaytime.load(std::memory_order_relaxed);
+                    if (!syncAch && !syncPt) continue;
+                    auto changed = StatsStore::RefreshFromCloud(CloudIntercept::GetNamespaceApps());
+                    if (!changed.empty() && syncPt && LivePlaytime::Ready()) {
+                        PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed);
+                        if (body.Size() > 0)
+                            LivePlaytime::Queue(body.Data());
+                    }
                 }
             }
             // LAST action: signal shutdown that a join is now instantaneous.
@@ -613,6 +763,10 @@ static void EnsureInitialized() {
             LOG("[StartupSync] Cloud active; metadata will be fetched on-demand per app");
         }
     });
+}
+
+void CloudHooks::EnsureReady() {
+    EnsureInitialized();
 }
 
 void CloudHooks::SetOriginals(void* origSlot5, void* origSlot7, void* origSlot8) {
@@ -981,6 +1135,7 @@ extern "C" bool hook_IsCloudEnabledForApp(void* pThis, unsigned int appId)
 
 void CloudHooks::BeginShutdown() {
     g_shuttingDown.store(true, std::memory_order_release);
+    g_shutdownCv.notify_all();
     CloudIntercept::SetNamespaceAppCallback({});
     g_lateDiscoveryQueue.Stop();
     GamesPlayedHook::Remove();
@@ -1039,5 +1194,10 @@ void CloudHooks::BeginShutdown() {
             LOG("[CloudHooks] late-discovery worker wedged in network call -- detaching");
             g_lateDiscoveryThread.detach();
         }
+    }
+
+    if (g_statsSyncEnabled.load(std::memory_order_relaxed) &&
+        g_initialized.load(std::memory_order_acquire)) {
+        StatsHandlers::Shutdown();
     }
 }

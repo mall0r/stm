@@ -1728,11 +1728,16 @@ void CaptureNativeUnlocksFrom(uint32_t appId, uint32_t nativeAppId) {
         std::lock_guard<std::mutex> lock(g_mutex);
         AppStats& stats = GetOrCreateLocked(appId);
         size_t beforeCount = CountUnlockedAchievements(stats.achievements);
+        bool hadSchema = !stats.schema.empty();
         if (ReimportNativeStatsLocked(appId, stats, nativeAppId)) {
             size_t afterCount = CountUnlockedAchievements(stats.achievements);
             g_dirty[appId] = true;
             SaveAppStats(appId, stats);   // updates account blob + dirty flag
             g_dirty[appId] = false;
+            if (!hadSchema && !stats.schema.empty() &&
+                (!stats.achievements.empty() || !stats.stats.empty())) {
+                ExportNativeStats(appId, stats);
+            }
             changed = true;
             LOG("[Stats] Captured native unlocks for app %u from native app %u "
                 "(crc=%u) %zu->%zu unlocked",
@@ -2056,7 +2061,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // Signal waiters (HandleGetUserStats blocks until seed completes).
     g_seedDone.store(true, std::memory_order_release);
     g_seedCv.notify_all();
-    LOG("[Stats] SeedApps complete (%zu app(s)); waiters released", appIds.size());
+    LOG("[Stats] SeedApps complete (%zu/%zu eligible app(s)); waiters released", eligible.size(), appIds.size());
 }
 
 bool WaitForSeed(uint32_t timeoutMs) {

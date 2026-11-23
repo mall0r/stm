@@ -47,29 +47,50 @@ CloudIntercept::RpcResult HandleGetUserStats(uint32_t appId, const std::vector<P
     // Snapshot: thread-safe copy taken under the store lock.
     StatsStore::AppStats stats = StatsStore::Snapshot(appId);
 
-    PB::Writer resp;
+    // Without a schema we cannot serve stats safely: Steam discards responses
+    // lacking a schema, and returning a crc-only no-op swallows the RPC before
+    // Steam/SLSsteam can fetch the real schema. Pass through to Steam.
+    if (stats.schema.empty()) {
+        LOG("[Stats]   app=%u has no schema cached (%zu stats) -> passthrough to server",
+            appId, stats.stats.size());
+        return CloudIntercept::RpcResult(PB::Writer{});
+    }
 
-    // Client adopts stats only when our crc differs from its echoed crc.
+    PB::Writer resp;
 
     // Field 2: crc_stats (always our authoritative token)
     resp.WriteVarint(2, stats.crcStats);
 
-    if (clientCrc == stats.crcStats) {
+    // Client adopts stats only when our crc differs from its echoed crc.
+    // When clientCrc == 0 the client has no local state yet, so still send the
+    // schema + stats even if stats.crcStats == 0 (0 unlocks so far).
+    if (clientCrc != 0 && clientCrc == stats.crcStats) {
         // Client already in sync with us -> no-op response (crc only).
         LOG("[Stats]   app=%u up-to-date (crc=%u); sending crc-only no-op", appId, stats.crcStats);
         return CloudIntercept::RpcResult(std::move(resp));
     }
 
-    // Client stale -- send schema + stats. Schema required or client discards.
-    if (!stats.schema.empty()) {
-        resp.WriteBytes(3, stats.schema.data(), stats.schema.size());
-        LOG("[Stats]   Sending schema (%zu bytes)", stats.schema.size());
-    } else if (!stats.stats.empty()) {
-        // Stats without schema -> client rejects. Send crc-only to be safe.
-        LOG("[Stats]   app=%u WARNING: have %zu stats but no schema; sending crc-only to avoid client-side discard",
-            appId, stats.stats.size());
-        return CloudIntercept::RpcResult(std::move(resp));
+    // Reconcile achievement bits into matching stat values (same as legacy 818):
+    // MergeAchievements updates bits without touching stats[].value.
+    for (auto& a : stats.achievements) {
+        bool found = false;
+        for (auto& s : stats.stats) {
+            if (s.statId == a.statId) {
+                if ((s.value | a.bits) != s.value) {
+                    s.value |= a.bits;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found && a.bits != 0) {
+            stats.stats.push_back({a.statId, a.bits, StatsStore::StatMerge::BitwiseOr});
+        }
     }
+
+    // Client stale or fresh -- send schema + stats.
+    resp.WriteBytes(3, stats.schema.data(), stats.schema.size());
+    LOG("[Stats]   Sending schema (%zu bytes)", stats.schema.size());
 
     // Field 4: stats (repeated)
     for (auto& s : stats.stats) {

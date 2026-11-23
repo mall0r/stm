@@ -270,6 +270,14 @@ if(NOT WIN32)
     target_include_directories(linux_stats_archive_tests PRIVATE src/common src/platform/linux)
     target_link_libraries(linux_stats_archive_tests PRIVATE pthread dl)
     add_test(NAME linux_stats_archive_tests COMMAND linux_stats_archive_tests)
+    add_executable(linux_stats_handlers_tests test/linux_stats_handlers_tests.cpp
+        src/common/stats_handlers.cpp src/common/stats_store.cpp src/common/protobuf.cpp
+        src/common/json.cpp src/common/vdf.cpp src/common/metadata_sync.cpp
+        src/platform/linux/log.cpp src/platform/linux/file_util.cpp
+        src/platform/linux/platform_linux.cpp)
+    target_include_directories(linux_stats_handlers_tests PRIVATE src/common src/platform/linux)
+    target_link_libraries(linux_stats_handlers_tests PRIVATE pthread dl)
+    add_test(NAME linux_stats_handlers_tests COMMAND linux_stats_handlers_tests)
     add_executable(linux_lua_discovery_tests
         test/linux_lua_discovery_tests.cpp
     )
