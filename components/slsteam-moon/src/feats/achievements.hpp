@@ -205,6 +205,15 @@ private:
 // Correlation uses final CM job IDs, never app ID alone.
 std::vector<uint8_t> rewriteRequest(bool modern, const uint8_t* data,
 	uint32_t size, const CMsgProtoBufHeader& header);
+// Track outgoing Player.GetUserAchievements#1 / Player.GetAchievementsProgress#1
+// requests for local-only injected games so their responses can be populated
+// from Steam's local stats cache (<Steam>/appcache/stats/).
+void trackUserAchievementsRequest(const uint8_t* data, uint32_t size,
+	const CMsgProtoBufHeader& header);
+void trackAchievementsProgressRequest(const uint8_t* data, uint32_t size,
+	const CMsgProtoBufHeader& header);
+// Override the appcache/stats directory (empty restores default discovery).
+void setStatsDirOverrideForTest(const std::string& dir);
 std::optional<std::vector<uint8_t>> rewriteResponse(bool modern, const uint8_t* data,
 	uint32_t size, CMsgProtoBufHeader& header);
 // Apply rewriteResponse to an inbound CM packet (ServiceMethodResponse or

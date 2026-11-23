@@ -1,6 +1,7 @@
 #include "achievements.hpp"
 #include "stats_policy.hpp"
 #include "playerstats.hpp"
+#include "user_achievements.hpp"
 #include "../config.hpp"
 #include "../log.hpp"
 #include "../sdk/CNetPacket.hpp"
@@ -9,7 +10,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -18,18 +21,51 @@
 
 namespace
 {
+enum class PendingKind : uint8_t
+{
+	LegacyStats,
+	ModernStats,
+	UserAchievements,
+	AchievementsProgress,
+};
+
 struct Pending
 {
-	uint32_t app, account;
-	uint64_t epoch;
-	bool modern;
-	uint64_t owner;
-	Achievements::OwnerSource source;
+	PendingKind kind = PendingKind::LegacyStats;
+	uint32_t app = 0, account = 0;
+	uint64_t epoch = 0;
+	uint64_t owner = 0;
+	Achievements::OwnerSource source = Achievements::OwnerSource::None;
+	std::vector<uint32_t> apps;
 };
 std::mutex pendingMutex;
 std::unordered_map<uint64_t, Pending> pending;
 Achievements::OwnerDirectory owners;
+std::mutex statsDirMutex;
+std::string statsDirOverride;
 bool validJob(uint64_t job) { return job != 0 && job != UINT64_MAX; }
+
+std::filesystem::path findStatsDir()
+{
+	{
+		std::lock_guard lock(statsDirMutex);
+		if (!statsDirOverride.empty()) return statsDirOverride;
+	}
+	const char* home = std::getenv("HOME");
+	if (!home) return {};
+	static const char* suffixes[] = {
+		"/.steam/steam/appcache/stats",
+		"/.steam/debian-installation/appcache/stats",
+		"/.local/share/Steam/appcache/stats",
+	};
+	for (const char* suffix : suffixes)
+	{
+		const std::filesystem::path candidate = std::string(home) + suffix;
+		std::error_code ec;
+		if (std::filesystem::is_directory(candidate, ec)) return candidate;
+	}
+	return {};
+}
 
 // Rewritten wire bytes in the shape CNetPacket::serialize expects.
 struct RawBody
@@ -106,6 +142,12 @@ std::string ownersPath()
 		.string();
 }
 constexpr std::uintmax_t kMaxOwnersFile = 1u << 20;
+}
+
+void Achievements::setStatsDirOverrideForTest(const std::string& dir)
+{
+	std::lock_guard lock(statsDirMutex);
+	statsDirOverride = dir;
 }
 
 void Achievements::offerOwners(uint32_t app, const std::vector<uint64_t>& found)
@@ -240,11 +282,64 @@ std::vector<uint8_t> Achievements::rewriteRequest(bool modern,
 		}
 		if (out.size() > maxReplyBytes) return {};
 		pending.emplace(header.jobid_source(),
-			Pending{app, account, epoch, modern, owner, choice.source});
+			Pending{modern ? PendingKind::ModernStats : PendingKind::LegacyStats,
+			        app, account, epoch, owner, choice.source, {}});
 	}
 	g_pLog->debug("Achievements: app=%u schema request via %s owner\n",
 	              app, sourceName(choice.source));
 	return out;
+}
+
+void Achievements::trackUserAchievementsRequest(const uint8_t* data, uint32_t size,
+	const CMsgProtoBufHeader& header)
+{
+	if (!g_config.achievements.get() || size > maxReplyBytes ||
+	    header.ByteSizeLong() > maxHeaderBytes || !header.has_jobid_source() ||
+	    !validJob(header.jobid_source())) return;
+	const uint32_t account = StatsPolicy::account();
+	if (!account || (header.has_steamid() &&
+	    !StatsPolicy::isSelf(header.steamid(), account))) return;
+	const auto req = UserAchievements::parseUserAchievementsRequest(data, size);
+	if (!req || !StatsPolicy::isSelf(req->steamId, account)) return;
+	const uint64_t epoch = StatsPolicy::localEpoch(req->appId, account, true);
+	if (!epoch) return;
+
+	std::lock_guard lock(pendingMutex);
+	if (pending.contains(header.jobid_source()) || pending.size() >= 4096) return;
+	pending.emplace(header.jobid_source(),
+		Pending{PendingKind::UserAchievements, req->appId, account, epoch,
+		        0, OwnerSource::None, {}});
+}
+
+void Achievements::trackAchievementsProgressRequest(const uint8_t* data, uint32_t size,
+	const CMsgProtoBufHeader& header)
+{
+	if (!g_config.achievements.get() || size > maxReplyBytes ||
+	    header.ByteSizeLong() > maxHeaderBytes || !header.has_jobid_source() ||
+	    !validJob(header.jobid_source())) return;
+	const uint32_t account = StatsPolicy::account();
+	if (!account || (header.has_steamid() &&
+	    !StatsPolicy::isSelf(header.steamid(), account))) return;
+	const auto req = UserAchievements::parseAchievementsProgressRequest(data, size);
+	if (!req || !StatsPolicy::isSelf(req->steamId, account)) return;
+
+	uint64_t epoch = 0;
+	std::vector<uint32_t> localApps;
+	for (const uint32_t appId : req->appIds)
+	{
+		const uint64_t appEpoch = StatsPolicy::localEpoch(appId, account, true);
+		if (!appEpoch) continue;
+		if (!epoch) epoch = appEpoch;
+		else if (appEpoch != epoch) return;
+		localApps.push_back(appId);
+	}
+	if (localApps.empty() || !epoch) return;
+
+	std::lock_guard lock(pendingMutex);
+	if (pending.contains(header.jobid_source()) || pending.size() >= 4096) return;
+	pending.emplace(header.jobid_source(),
+		Pending{PendingKind::AchievementsProgress, 0, account, epoch,
+		        0, OwnerSource::None, std::move(localApps)});
 }
 
 std::optional<std::vector<uint8_t>> Achievements::rewriteResponse(bool modern,
@@ -255,12 +350,67 @@ std::optional<std::vector<uint8_t>> Achievements::rewriteResponse(bool modern,
 	{
 		std::lock_guard lock(pendingMutex);
 		auto it = pending.find(header.jobid_target());
-		if (it == pending.end() || it->second.modern != modern) return {};
+		if (it == pending.end()) return {};
+		const bool expectModern = it->second.kind != PendingKind::LegacyStats;
+		if (expectModern != modern) return {};
 		request = it->second;
-		// A tombstone stays, so every reply of a duplicate job fails, not
-		// only the first; it still counts against the 4096 bound.
-		if (request.epoch) pending.erase(it);
+		// A tombstone stays for spoofed stats jobs, so every reply of a duplicate
+		// job fails, not only the first; it still counts against the 4096 bound.
+		if (request.kind == PendingKind::UserAchievements ||
+		    request.kind == PendingKind::AchievementsProgress ||
+		    request.epoch)
+			pending.erase(it);
 	}
+
+	if (request.kind == PendingKind::UserAchievements)
+	{
+		if (!g_config.achievements.get() || !request.epoch || size > maxReplyBytes ||
+		    header.ByteSizeLong() > maxHeaderBytes ||
+		    StatsPolicy::localEpoch(request.app, request.account, true) != request.epoch ||
+		    (header.has_steamid() && !StatsPolicy::isSelf(header.steamid(), request.account)))
+			return {};
+
+		const auto meta = UserAchievements::parseUserAchievementsResponseMeta(data, size);
+		const auto snap = UserAchievements::loadLocalSnapshot(
+			findStatsDir(), request.account, request.app);
+		auto out = UserAchievements::buildUserAchievementsResponse(
+			snap, meta.schemaVersion, meta.schemaHash);
+		if (out.size() > maxReplyBytes) return {};
+		header.set_eresult(k_EResultOK);
+		g_pLog->debug("Achievements: app=%u GetUserAchievements served locally "
+		              "(%zu entries, %zu groups)\n",
+		              request.app, snap.achievements.size(), snap.groups.size());
+		return out;
+	}
+
+	if (request.kind == PendingKind::AchievementsProgress)
+	{
+		if (!g_config.achievements.get() || !request.epoch || size > maxReplyBytes ||
+		    header.ByteSizeLong() > maxHeaderBytes ||
+		    (header.has_steamid() && !StatsPolicy::isSelf(header.steamid(), request.account)))
+			return {};
+
+		const auto statsDir = findStatsDir();
+		std::unordered_map<uint32_t, UserAchievements::Snapshot> localSnaps;
+		for (const uint32_t appId : request.apps)
+		{
+			if (StatsPolicy::localEpoch(appId, request.account, true) != request.epoch)
+				continue;
+			auto snap = UserAchievements::loadLocalSnapshot(statsDir, request.account, appId);
+			if (snap.hasSchema && UserAchievements::snapshotTotalAchievements(snap) > 0)
+				localSnaps.emplace(appId, std::move(snap));
+		}
+		if (localSnaps.empty()) return {};
+		const uint32_t nowUnix = static_cast<uint32_t>(std::time(nullptr));
+		auto out = UserAchievements::patchAchievementsProgressResponse(
+			data, size, localSnaps, nowUnix);
+		if (!out || out->size() > maxReplyBytes) return {};
+		header.set_eresult(k_EResultOK);
+		g_pLog->debug("Achievements: GetAchievementsProgress patched %zu local app(s)\n",
+		              localSnaps.size());
+		return out;
+	}
+
 	// A tombstoned (duplicate) job cannot tell which owner answered.
 	if (request.epoch && size <= maxReplyBytes)
 	{

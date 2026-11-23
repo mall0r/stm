@@ -120,6 +120,12 @@ constexpr uint32_t kHashGetManifestRequestCode =
 constexpr uint32_t kHashPlayerGetUserStats =
     fnvHash("Player.GetUserStats#1");
 
+constexpr uint32_t kHashPlayerGetUserAchievements =
+    fnvHash("Player.GetUserAchievements#1");
+
+constexpr uint32_t kHashPlayerGetAchievementsProgress =
+    fnvHash("Player.GetAchievementsProgress#1");
+
 
 
 inline bool decodeFrame(const uint8_t* data, uint32_t size,
@@ -289,6 +295,14 @@ void dispatchSend(uint32_t eMsg,
 		return;
 	case kHashPlayerGetUserStats:
 		handleSend_PlayerGetUserStats(pBody, cbBody, pHdr, cbHdr, eMsg, replacement);
+		return;
+	case kHashPlayerGetUserAchievements:
+		if (cbHdr <= kMaxHdrSize)
+			Achievements::trackUserAchievementsRequest(pBody, cbBody, hdr);
+		return;
+	case kHashPlayerGetAchievementsProgress:
+		if (cbHdr <= kMaxHdrSize)
+			Achievements::trackAchievementsProgressRequest(pBody, cbBody, hdr);
 		return;
 	default:
 		return;

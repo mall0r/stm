@@ -3,6 +3,7 @@
 #include "../src/feats/achievements.hpp"
 #include "../src/feats/stats_policy.hpp"
 #include "../src/feats/playerstats.hpp"
+#include "../src/feats/user_achievements.hpp"
 #include "../src/sdk/CNetPacket.hpp"
 #include "../src/sdk/CProtoBufMsgBase.hpp"
 #include "../src/sdk/CUser.hpp"
@@ -251,6 +252,95 @@ int main() {
 		const auto* before = other.body();
 		check(!Achievements::recvReply(&other) && other.body() == before,
 		      "an unrelated service reply packet is left untouched");
+	}
+	// Modern Player.GetUserAchievements#1 & Player.GetAchievementsProgress#1 scope checks:
+	// only local-only injected apps for SELF are populated; owned apps and friends pass through.
+	{
+		const auto tmpStats = std::filesystem::temp_directory_path() /
+			("slsteam_scope_ua_" + std::to_string(getpid()));
+		std::filesystem::create_directories(tmpStats);
+		// Write minimal schema (1 achievement: stat 1, bit 0) + user stats (bit 0 unlocked at 1700000123)
+		const auto putStr = [](std::vector<uint8_t>& b, const char* s) {
+			while (*s) b.push_back(static_cast<uint8_t>(*s++));
+			b.push_back(0);
+		};
+		const auto putU32 = [](std::vector<uint8_t>& b, uint32_t v) {
+			b.push_back(v & 0xffu); b.push_back((v >> 8) & 0xffu);
+			b.push_back((v >> 16) & 0xffu); b.push_back((v >> 24) & 0xffu);
+		};
+		std::vector<uint8_t> schemaBkv;
+		schemaBkv.push_back(0); putStr(schemaBkv, "12345");
+		schemaBkv.push_back(2); putStr(schemaBkv, "version"); putU32(schemaBkv, 5);
+		schemaBkv.push_back(0); putStr(schemaBkv, "stats");
+		schemaBkv.push_back(0); putStr(schemaBkv, "1");
+		schemaBkv.push_back(1); putStr(schemaBkv, "type"); putStr(schemaBkv, "ACHIEVEMENTS");
+		schemaBkv.push_back(0); putStr(schemaBkv, "bits");
+		schemaBkv.push_back(0); putStr(schemaBkv, "0");
+		schemaBkv.push_back(1); putStr(schemaBkv, "name"); putStr(schemaBkv, "ACH_A");
+		schemaBkv.push_back(8); // bit 0
+		schemaBkv.push_back(8); // bits
+		schemaBkv.push_back(8); // stat 1
+		schemaBkv.push_back(8); // stats
+		schemaBkv.push_back(8); // root
+		schemaBkv.push_back(8); // eof
+		{
+			std::ofstream f(tmpStats / "UserGameStatsSchema_12345.bin", std::ios::binary);
+			f.write(reinterpret_cast<const char*>(schemaBkv.data()), static_cast<std::streamsize>(schemaBkv.size()));
+		}
+		std::vector<uint8_t> userBkv;
+		userBkv.push_back(0); putStr(userBkv, "cache");
+		userBkv.push_back(0); putStr(userBkv, "1");
+		userBkv.push_back(2); putStr(userBkv, "data"); putU32(userBkv, 1);
+		userBkv.push_back(0); putStr(userBkv, "AchievementTimes");
+		userBkv.push_back(2); putStr(userBkv, "0"); putU32(userBkv, 1700000123u);
+		userBkv.push_back(8); // AchievementTimes
+		userBkv.push_back(8); // stat 1
+		userBkv.push_back(8); // cache
+		userBkv.push_back(8); // eof
+		{
+			std::ofstream f(tmpStats / ("UserGameStats_" + std::to_string(static_cast<uint32_t>(self)) + "_12345.bin"), std::ios::binary);
+			f.write(reinterpret_cast<const char*>(userBkv.data()), static_cast<std::streamsize>(userBkv.size()));
+		}
+		Achievements::setStatsDirOverrideForTest(tmpStats.string());
+		// 1) Injected app for self -> populated with local achievements & schema_hash preserved
+		license(0); injected = true; available = true; excluded = false;
+		g_config.addedAppIds.set({app});
+		const auto uaJob = nextJob++;
+		CMsgProtoBufHeader reqHdr;
+		reqHdr.set_steamid(self); reqHdr.set_jobid_source(uaJob);
+		const auto uaReq = PlayerStats::buildSpoofedRequest(self, app);
+		Achievements::trackUserAchievementsRequest(uaReq.data(), static_cast<uint32_t>(uaReq.size()), reqHdr);
+		std::vector<uint8_t> cmEmpty;
+		ProtoWire::putVarintField(cmEmpty, 2, 5);
+		ProtoWire::putVarintField(cmEmpty, 3, 987654321u);
+		CMsgProtoBufHeader respHdr;
+		respHdr.set_steamid(self); respHdr.set_jobid_target(uaJob); respHdr.set_eresult(1);
+		auto uaPkt = packet(147, respHdr, cmEmpty);
+		check(Achievements::recvReply(&uaPkt), "GetUserAchievements reply is rewritten for injected app");
+		const auto uaBody = packetBody(uaPkt);
+		const auto uaMeta = UserAchievements::parseUserAchievementsResponseMeta(uaBody.data(), uaBody.size());
+		check(uaMeta.hasGroups && uaMeta.schemaHash == 987654321u &&
+		      PlayerStats::hasField(uaBody.data(), uaBody.size(), 1),
+		      "GetUserAchievements reply carries local achievements, groups, and preserves schema_hash");
+		// 2) Friend's SteamID -> NOT tracked, packet untouched
+		const auto friendJob = nextJob++;
+		reqHdr.set_jobid_source(friendJob);
+		const auto friendReq = PlayerStats::buildSpoofedRequest(other, app);
+		Achievements::trackUserAchievementsRequest(friendReq.data(), static_cast<uint32_t>(friendReq.size()), reqHdr);
+		respHdr.set_jobid_target(friendJob);
+		auto friendPkt = packet(147, respHdr, cmEmpty);
+		check(!Achievements::recvReply(&friendPkt), "GetUserAchievements for a friend passes through");
+		// 3) Real owned game (package > 0) -> NOT tracked, packet untouched
+		license(42);
+		const auto ownedJob = nextJob++;
+		reqHdr.set_jobid_source(ownedJob);
+		Achievements::trackUserAchievementsRequest(uaReq.data(), static_cast<uint32_t>(uaReq.size()), reqHdr);
+		respHdr.set_jobid_target(ownedJob);
+		auto ownedPkt = packet(147, respHdr, cmEmpty);
+		check(!Achievements::recvReply(&ownedPkt), "GetUserAchievements for an owned game passes through");
+		Achievements::setStatsDirOverrideForTest("");
+		std::error_code ec;
+		std::filesystem::remove_all(tmpStats, ec);
 	}
 	// Unanswered requests are kept up to a cap; reaching it is reported once
 	// instead of silently ending the rewrite for the session.

@@ -62,7 +62,7 @@ endif
 .PHONY: uninstall clean-libs clean-tools schema-grabber ticket-grabber
 .PHONY: test-library-dates test-library-dates-hook test-depot-overrides
 .PHONY: test-vftableinfo-registry test-owner-frame-wiring test-decompiler-walk test-memhlp-scan
-.PHONY: test-achievements test-achievement-scope test-stats-audit test-parental test-lfs
+.PHONY: test-achievements test-achievement-scope test-user-achievements test-stats-audit test-parental test-lfs
 .PHONY: test-stats-provenance
 .PHONY: test-manifestdonor test-manifestdonor-runtime test-manifestfetch
 .PHONY: test-reconcilepin-scan test-hostexec
@@ -107,6 +107,10 @@ test-familyshare: obj/sdk/protobufs/steammessages_base.pb.o
 test-achievements:
 	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -Werror -isystem include -pthread tools/test_achievements.cpp -o /tmp/test_achievements
 	/tmp/test_achievements
+
+test-user-achievements:
+	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -Werror -I src tools/test_user_achievements.cpp -o /tmp/test_user_achievements
+	/tmp/test_user_achievements
 
 test-achievement-lookup:
 	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -Werror -I src -pthread \
