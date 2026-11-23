@@ -1,7 +1,0 @@
-/bin/
-*.o
-*.so
-session.json
-*.log
-vendor/_src/
-/docs/superpowers/

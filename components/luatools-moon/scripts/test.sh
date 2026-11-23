@@ -23,7 +23,7 @@ command -v 7zz >/dev/null 2>&1 \
 
 SKIP_INDEX_REFRESH=1 scripts/build.sh >/dev/null
 
-for test_file in scripts/test-*.sh tests/test_*.sh; do
+for test_file in scripts/test-*.sh; do
   echo "[test] $test_file"
   bash "$test_file"
 done

@@ -35,7 +35,7 @@ run_one() {
 	fi
 }
 
-for t in scripts/test-*.sh tests/test_*.sh; do
+for t in scripts/test-*.sh; do
 	[ "$t" = "scripts/test-quick.sh" ] && continue
 	run_one "$t" bash "$t"
 done

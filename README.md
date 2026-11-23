@@ -1,7 +1,7 @@
 # Steam Tool Manager (`stm`)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/theroguevigilante/stm/master/.github/logo.png" alt="stm logo" width="280" onerror="this.style.display='none'"/>
+  <img src=".github/logo.png" alt="stm logo" width="280" onerror="this.style.display='none'"/>
 </p>
 
 <p align="center">
@@ -9,11 +9,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/theroguevigilante/stm/releases"><img src="https://img.shields.io/github/v/release/theroguevigilante/stm?style=for-the-badge&color=89b4fa&logo=github" alt="Release"/></a>
+  <a href="https://github.com/mall0r/stm/releases"><img src="https://img.shields.io/github/v/release/mall0r/stm?style=for-the-badge&color=89b4fa&logo=github" alt="Release"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge&color=cba6f7" alt="License: AGPL-3.0"/></a>
   <a href="https://golang.org"><img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go 1.22+"/></a>
   <a href="https://store.steampowered.com/steamos"><img src="https://img.shields.io/badge/SteamOS%20%7C%20Linux-Verified-a6e3a1?style=for-the-badge&logo=linux" alt="SteamOS Verified"/></a>
-  <a href="https://github.com/theroguevigilante/stm/releases"><img src="https://img.shields.io/badge/Arch-x86__64%20%7C%20i686-f38ba8?style=for-the-badge" alt="Architecture"/></a>
+  <a href="https://github.com/mall0r/stm/releases"><img src="https://img.shields.io/badge/Arch-x86__64%20%7C%20i686-f38ba8?style=for-the-badge" alt="Architecture"/></a>
 </p>
 
 ---
@@ -48,38 +48,33 @@ Managing Steam extensions on Linux (SLSsteam, Lumen, LuaTools, CloudRedirect) ha
 
 ---
 
-## Quick Install
+## Quick Install & Build
 
-### One-Line Universal Installer (Recommended)
+All components (`stm`, `SLSsteam`, `CloudRedirect`, `Lumen`, and `LuaTools`) live and build inside this single repository.
 
-Run the universal installer in your terminal (automatically detects architecture and configures `$PATH`):
+### Build & Deploy Everything Locally (Recommended)
 
 ```sh
-curl -fsSL https://naimish.xyz/static/install.sh | sh
+git clone https://github.com/mall0r/stm.git
+cd stm
+make install
 ```
 
-Then configure and deploy the stack:
+Common `Makefile` targets:
+- `make` — compiles `SLSsteam`, 64-bit `CloudRedirect`, `Lumen`, and `bin/stm`.
+- `make install` — builds all components, installs `~/.local/bin/stm`, and runs `stm install`.
+- `make install-bin` — builds and installs only the `stm` CLI binary.
+- `make test` — runs `go vet` and Go unit tests.
+- `make test-lumen` — runs Lumen Lua and JS unit tests.
+- `make clean` — cleans build artifacts across all components.
+
+### Standalone Installer Script
+
+You can also install `stm` into `~/.local/bin` and configure `$PATH` via:
 
 ```sh
+./install.sh
 stm install
-```
-
-### Manual Binary Download
-
-Download the latest standalone static binary for your architecture from [GitHub Releases](https://github.com/theroguevigilante/stm/releases/latest):
-
-#### 64-bit x86 & Steam Deck (Default)
-```sh
-mkdir -p ~/.local/bin
-curl -fsSL https://github.com/theroguevigilante/stm/releases/latest/download/stm-linux-amd64 -o ~/.local/bin/stm
-chmod +x ~/.local/bin/stm
-```
-
-#### 32-bit x86 (i686)
-```sh
-mkdir -p ~/.local/bin
-curl -fsSL https://github.com/theroguevigilante/stm/releases/latest/download/stm-linux-i686 -o ~/.local/bin/stm
-chmod +x ~/.local/bin/stm
 ```
 
 > **Note**: Ensure `~/.local/bin` is in your `$PATH`. `stm` automatically sets up `~/.config/environment.d/60-stm.conf` and profile exports on first run.
@@ -165,24 +160,22 @@ Steam Deck users frequently face issues when modding Steam due to immutable syst
 
 ---
 
-## Architecture & Component Matrix
+## Project Layout & Integrated Components
 
-| Component | Stable Channel | Edge Channel | Architecture | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| **SLSsteam (64-bit)** | v3.0 | v3.12 | ELF 64-bit | Native 64-bit Steam client audit hook |
-| **SLSsteam (32-bit)** | v2.9 | v2.9 | ELF 32-bit | Native 32-bit legacy Steam hook |
-| **CloudRedirect** | v2.6.x (Patched) | v2.6.x (Patched) | ELF 64 & 32 | Cloud saves sync interceptor with in-house patches |
-| **Lumen** | v2.9 | v2.21 | Go Static | Background daemon managing CDP and LuaTools |
-| **LuaTools** | v2.9 | v2.16 | Asset bundle | Frontend & UI enhancements |
+| Path | Language / Build | Description |
+| :--- | :--- | :--- |
+| `cmd/stm` & `internal/` | Go 1.22+ | Core CLI, installer, launcher, doctor, proton overrides, and achievement generator |
+| `components/slsteam-moon` | C++ (`build.mk`) | Native 64-bit Steam client hook, pattern refresher, and local achievement service |
+| `components/cloudredirect-moon` | C++ (`CMakeLists.txt`) | 64-bit cloud save & achievement backup interceptor (with embedded 32/64-bit fallbacks in `internal/assets/`) |
+| `components/lumen` | C + Lua 5.4 + JS | Background CDP runtime daemon, Steam UI overlay, and Game Updates / Cloud Saves manager |
+| `components/luatools-moon` | Lua + JS (`plugin/`) | LuaTools Steam store/library plugin assets |
 
-### In-House 64-bit CloudRedirect Patch
+### Integrated 64-bit CloudRedirect Fixes
 
-The upstream `swwayps/cloudredirect-moon` 64-bit release suffered from critical issues on modern 64-bit Steam (`steamrt64`):
-1. **Container Preload Stripping**: `CleanLdPreload()` prematurely stripped hooks before Steam's pressure-vessel container supervisor passed them to containerized games.
-2. **Missing `BIsCloudEnabledForApp` Hook (Slot 24)**: Steam's 64-bit client displayed "Unable to sync" with a yellow warning icon and refused to initiate cloud sync.
-3. **Protobuf ABI Signature Incompatibility**: 64-bit Protobuf RPC interception crashed during message serialization and deserialization (`SerializeWithCachedSizesToArray` and `ParseFromArray`).
-
-`stm` bundles an in-house patched build (`patches/cloud_redirect_64bit.patch` embedded in `internal/assets/cloud_redirect_64.so.gz`) resolving all three issues, enabling seamless bidirectional cloud saves on 64-bit Steam and Steam Deck.
+`components/cloudredirect-moon` includes direct source-level fixes for modern 64-bit Steam (`steamrt64`):
+1. **Container Preload Preservation**: Preserves hooks for Steam's pressure-vessel container supervisor.
+2. **`BIsCloudEnabledForApp` Hook (Slot 24)**: Prevents "Unable to sync" errors on 64-bit Steam.
+3. **64-bit Achievement Hooks & Cloud Backup**: Intercepts and backs up local achievements alongside cloud saves.
 
 ---
 
@@ -334,6 +327,7 @@ Heartfelt thanks to the dedicated community testers who helped test, verify, and
 ## License
 
 Distributed under the GNU Affero General Public License v3.0 ([AGPL-3.0](LICENSE)).
+See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party component and bundled library licenses.
 
 ---
 

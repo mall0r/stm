@@ -6,9 +6,32 @@
 # Component build outputs (recompiled locally via make)
 components/slsteam-moon/obj/
 components/slsteam-moon/bin/
+components/slsteam-moon/dist/
+components/slsteam-moon/zips/
+components/slsteam-moon/tools/protoc-3.15/bin/
+components/slsteam-moon/tools/protoc-3.15/include/
+components/slsteam-moon/tools/protoc-3.15/readme.txt
+components/slsteam-moon/tools/schema-grabber/bin/
+components/slsteam-moon/tools/schema-grabber/obj/
+components/slsteam-moon/tools/schema-grabber/Sentries/
+components/slsteam-moon/tools/ticket-grabber/bin/
+components/slsteam-moon/tools/ticket-grabber/obj/
+components/slsteam-moon/tools/ticket-grabber/Sentries/
+components/slsteam-moon/tools/ticket-grabber/Tickets/
 components/lumen/bin/
+components/lumen/session.json
+components/lumen/vendor/_src/
 components/cloudredirect-moon/build/
 components/cloudredirect-moon/build-*/
+components/cloudredirect-moon/dist/
+components/cloudredirect-moon/release-*/
+components/luatools-moon/dist/
+components/luatools-moon/.release-backup/
+components/luatools-moon/plugin/backend/temp_dl/
+components/luatools-moon/plugin/backend/data/
+components/luatools-moon/plugin/backend/lua_runtime.log
+components/luatools-moon/plugin/backend/loadedappids.txt
+components/luatools-moon/plugin/backend/appidlogs.txt
 
 # Keep vendored component dependencies & assets tracked in git
 !components/slsteam-moon/lib/
@@ -16,16 +39,18 @@ components/cloudredirect-moon/build-*/
 !components/slsteam-moon/tools/steamless-bin/Steamless.CLI.exe
 !components/luatools-moon/plugin/backend/bin/
 !components/luatools-moon/plugin/backend/bin/*
-!components/lumen/dist/
-!components/lumen/dist/*.zip
-!components/cloudredirect-moon/cloud_redirect.so
+
+# Python bytecode
+__pycache__/
+*.py[cod]
 
 # Test & diagnostic logs
 log
 *.log
 .stm_test_*
 
-# IDE / Editor clutter
+# IDE / Editor / OS clutter
+.clangd
 .idea/
 .vscode/
 *.swp

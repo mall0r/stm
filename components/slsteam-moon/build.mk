@@ -182,10 +182,10 @@ bin/pattern-refresh: tools/pattern-refresh/main.cpp \
 
 # .NET helpers, not part of the default build.
 schema-grabber:
-	$(MAKE) -C tools/schema-grabber
+	(cd tools/schema-grabber && dotnet publish -r linux-x64)
 
 ticket-grabber:
-	$(MAKE) -C tools/ticket-grabber
+	(cd tools/ticket-grabber && dotnet publish -r linux-x64)
 
 -include $(deps)
 # A real target, so a refused config fails the build instead of compiling the
@@ -214,14 +214,8 @@ clean-libs:
 		"tools/schema-grabber/obj"
 
 clean-tools:
-	-$(MAKE) -C tools/schema-grabber clean
-	-$(MAKE) -C tools/ticket-grabber clean
-
-install:
-	bash setup.sh install
-
-uninstall:
-	bash setup.sh uninstall
+	rm -rf tools/schema-grabber/obj tools/schema-grabber/bin
+	rm -rf tools/ticket-grabber/obj tools/ticket-grabber/bin
 
 # Unit test for cmwire.hpp's protobuf-backed helpers (Task 3).  Links the
 # already-compiled protobuf objects + libprotobuf.a, matching the
@@ -998,8 +992,6 @@ ifneq ($(strip $(PREV_STEAMCLIENT)$(PREV_STEAMUI)),)
 	/tmp/test_optional_locators "$(PREV_STEAMCLIENT)" "$(PREV_STEAMUI)" src/patterns.cpp
 endif
 
-release:
-	bash scripts/release.sh
 
 # Header-only and small-source tests (scripts/test-make-targets.sh checks that
 # every tools/test_*.cpp has a target).

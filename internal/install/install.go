@@ -258,7 +258,12 @@ func installLocalSLSsteam(repoDir string, comp config.Component, targetArch, sls
 		if needsBuild {
 			ui.Info(fmt.Sprintf("Building local slsteam-moon in %s...", compDir))
 			jobs := strconv.Itoa(runtime.NumCPU())
-			cmd := exec.Command("make", "-C", compDir, "-j"+jobs)
+			args := []string{"-C", compDir}
+			if _, err := os.Stat(filepath.Join(compDir, "build.mk")); err == nil {
+				args = append(args, "-f", "build.mk")
+			}
+			args = append(args, "-j"+jobs)
+			cmd := exec.Command("make", args...)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("failed to build local slsteam-moon: %w\n%s", err, strings.TrimSpace(string(out)))
 			}
@@ -428,7 +433,15 @@ func installLocalLumen(repoDir string, comp config.Component, lumenDir string) e
 
 	if !deployedBin {
 		ui.Info(fmt.Sprintf("Building local lumen in %s...", compDir))
-		cmd := exec.Command("make", "-C", compDir)
+		var cmd *exec.Cmd
+		if repoDir != "" {
+			if _, err := os.Stat(filepath.Join(repoDir, "Makefile")); err == nil {
+				cmd = exec.Command("make", "-C", repoDir, "build-lumen")
+			}
+		}
+		if cmd == nil {
+			cmd = exec.Command("make", "-C", compDir)
+		}
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to build local lumen: %w\n%s", err, strings.TrimSpace(string(out)))
 		}

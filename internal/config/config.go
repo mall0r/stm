@@ -240,10 +240,15 @@ func LoadManifest(channel ...string) (*Manifest, error) {
 		if ch == "edge" || ch == "bleeding" {
 			manifestName = "manifest-edge.json"
 		}
-		if data, err := os.ReadFile(filepath.Join(repoDir, manifestName)); err == nil {
-			var m Manifest
-			if err := json.Unmarshal(data, &m); err == nil && len(m.Components) > 0 {
-				return &m, nil
+		for _, cand := range []string{
+			filepath.Join(repoDir, "internal", "config", manifestName),
+			filepath.Join(repoDir, manifestName),
+		} {
+			if data, err := os.ReadFile(cand); err == nil {
+				var m Manifest
+				if err := json.Unmarshal(data, &m); err == nil && len(m.Components) > 0 {
+					return &m, nil
+				}
 			}
 		}
 	}
