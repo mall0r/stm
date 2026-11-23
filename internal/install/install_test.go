@@ -311,8 +311,13 @@ registry.GetAboutVersions = function()
 end
 `
 	_ = os.WriteFile(filepath.Join(luaDir, "about.lua"), []byte(origAboutLua), 0644)
+	origSlsCheckLua := `
+local run = "curl -fsSL " .. shq(url) .. " | bash"
+error = "No terminal emulator found. Run the auto-fix manually: " .. "curl -fsSL " .. slscheck.AUTOFIX_URL .. " | bash"
+`
+	_ = os.WriteFile(filepath.Join(luaDir, "slscheck.lua"), []byte(origSlsCheckLua), 0644)
 	_ = os.WriteFile(filepath.Join(menuDir, "08-about-tab.js"), []byte("// old js"), 0644)
-	_ = os.WriteFile(filepath.Join(menuDir, "02-i18n.js"), []byte(`updateDesc: "Pull the latest slsteam-moon, Lumen and LuaTools, then restart Steam to apply."`), 0644)
+	_ = os.WriteFile(filepath.Join(menuDir, "02-i18n.js"), []byte(`updateDesc: "Pull the latest slsteam-moon, Lumen and LuaTools, then restart Steam to apply.", noTerm: "curl -fsSL https://raw.githubusercontent.com/swwayps/slsteam-moon/slsteam-moon/autofix.sh | bash"`), 0644)
 	_ = os.WriteFile(filepath.Join(menuDir, "10-auto-fix-status.js"), []byte(`return _moonPillUpdates ? autoFixCopy().updatesAvailable : MOON_PILL_IDLE_LABEL;`), 0644)
 
 	manifest := &config.Manifest{
@@ -349,8 +354,16 @@ end
 	// 3. Verify about.lua patched
 	patchedLua, _ := os.ReadFile(filepath.Join(luaDir, "about.lua"))
 	sLua := string(patchedLua)
-	if !strings.Contains(sLua, `local run = "stm install"`) {
+	if !strings.Contains(sLua, `local run = "stm install && stm fix"`) {
 		t.Errorf("about.lua update command was not patched: %s", sLua)
+	}
+	patchedSlsCheck, _ := os.ReadFile(filepath.Join(luaDir, "slscheck.lua"))
+	if strings.Contains(string(patchedSlsCheck), "curl -fsSL") || !strings.Contains(string(patchedSlsCheck), `local run = "stm install && stm fix"`) {
+		t.Errorf("slscheck.lua auto-fix command was not patched: %s", string(patchedSlsCheck))
+	}
+	patchedI18n, _ := os.ReadFile(filepath.Join(menuDir, "02-i18n.js"))
+	if strings.Contains(string(patchedI18n), "autofix.sh") || !strings.Contains(string(patchedI18n), "stm install && stm fix") {
+		t.Errorf("02-i18n.js autofix fallback was not patched: %s", string(patchedI18n))
 	}
 	if !strings.Contains(sLua, `/.local/share/Lumen/manifest.json`) {
 		t.Errorf("about.lua GetAboutVersions was not patched to read manifest.json: %s", sLua)

@@ -867,7 +867,18 @@ func FixEnvironment() error {
 	}
 
 	if needsCrExtraction {
-		_ = assets.ExtractCloudRedirect(targetArch, crDir)
+		if repoDir := config.FindLocalRepoDir(); repoDir != "" {
+			crKey := "cloudredirect_64"
+			if targetArch == "i686" {
+				crKey = "cloudredirect_32"
+			}
+			mLocal, _ := config.LoadManifest()
+			if err := installLocalCloudRedirect(repoDir, mLocal.Components[crKey], targetArch, crDir); err != nil {
+				_ = assets.ExtractCloudRedirect(targetArch, crDir)
+			}
+		} else {
+			_ = assets.ExtractCloudRedirect(targetArch, crDir)
+		}
 		// Restart Lumen sidecar if it is running so it detects the new hook on boot
 		_ = exec.Command("pkill", "-u", strconv.Itoa(os.Getuid()), "-xf", filepath.Join(home, ".local/share/Lumen/lumen")).Run()
 	} else {
@@ -1021,15 +1032,22 @@ func PatchLumenAbout(lumenDir string, manifest *config.Manifest, targetArch stri
 		_ = os.WriteFile(filepath.Join(lumenDir, "versions.json"), vb, 0644)
 	}
 
-	// 3. Patch lua/about.lua to serve manifest.json directly and redirect update command
+	// 3. Patch lua/about.lua to serve manifest.json directly and redirect update command to local stm
 	aboutLua := filepath.Join(lumenDir, "lua/about.lua")
 	if data, err := os.ReadFile(aboutLua); err == nil {
 		s := string(data)
 		targetCmd := `local run = "curl -fsSL " .. shq(install_url) .. " | bash"`
-		replCmd := `local run = "stm install"`
+		replCmd := `local run = "stm install && stm fix"`
 		if strings.Contains(s, targetCmd) {
 			s = strings.Replace(s, targetCmd, replCmd, 1)
 		}
+		targetFlags := `  if type(flags) == "table" and #flags > 0 then
+    run = run .. " -s -- " .. table.concat(flags, " ")
+  end`
+		if strings.Contains(s, targetFlags) {
+			s = strings.Replace(s, targetFlags, "", 1)
+		}
+		s = strings.ReplaceAll(s, `"curl -fsSL " .. about.INSTALL_URL .. " | bash"`, `"stm install && stm fix"`)
 
 		targetFunc := `registry.GetAboutVersions = function()`
 		replFunc := `registry.GetAboutVersions = function()
@@ -1071,6 +1089,19 @@ func PatchLumenAbout(lumenDir string, manifest *config.Manifest, targetArch stri
 		_ = os.WriteFile(autoFixJS, []byte(s), 0644)
 	}
 
+	// 3c. Patch lua/slscheck.lua so Lumen's Auto-fix always uses local stm instead of downloading upstream autofix.sh
+	slsCheckLua := filepath.Join(lumenDir, "lua/slscheck.lua")
+	if data, err := os.ReadFile(slsCheckLua); err == nil {
+		s := string(data)
+		oldAutofixCmd := `local run = "curl -fsSL " .. shq(url) .. " | bash"`
+		newAutofixCmd := `local run = "stm install && stm fix"`
+		if strings.Contains(s, oldAutofixCmd) {
+			s = strings.Replace(s, oldAutofixCmd, newAutofixCmd, 1)
+		}
+		s = strings.ReplaceAll(s, `"curl -fsSL " .. slscheck.AUTOFIX_URL .. " | bash"`, `"stm install && stm fix"`)
+		_ = os.WriteFile(slsCheckLua, []byte(s), 0644)
+	}
+
 	// 4. Deploy clean dynamic 08-about-tab.js
 	aboutJS := filepath.Join(lumenDir, "lua/menu/08-about-tab.js")
 	if _, err := os.Stat(filepath.Dir(aboutJS)); err == nil {
@@ -1081,7 +1112,8 @@ func PatchLumenAbout(lumenDir string, manifest *config.Manifest, targetArch stri
 	i18nJS := filepath.Join(lumenDir, "lua/menu/02-i18n.js")
 	if data, err := os.ReadFile(i18nJS); err == nil {
 		s := string(data)
-		s = strings.ReplaceAll(s, "curl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/install.sh | bash", "stm install")
+		s = strings.ReplaceAll(s, "curl -fsSL https://raw.githubusercontent.com/swwayps/luatools-moon/main/install.sh | bash", "stm install && stm fix")
+		s = strings.ReplaceAll(s, "curl -fsSL https://raw.githubusercontent.com/swwayps/slsteam-moon/slsteam-moon/autofix.sh | bash", "stm install && stm fix")
 		s = strings.ReplaceAll(s, `updateDesc: "Pull the latest slsteam-moon, Lumen and LuaTools, then restart Steam to apply."`, `updateDesc: "Safely update via stm (curated versions, snapshots & architecture validation), then restart Steam."`)
 		_ = os.WriteFile(i18nJS, []byte(s), 0644)
 	}

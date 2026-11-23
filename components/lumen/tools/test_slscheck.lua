@@ -70,12 +70,12 @@ end
 
 -- ── autofix_script content ───────────────────────────────────────────────────
 do
-  local s = slscheck.autofix_script(slscheck.AUTOFIX_URL)
-  check("script fetches autofix url", s:find(slscheck.AUTOFIX_URL, 1, true) ~= nil)
-  check("script pipes to bash", s:find("| bash", 1, true) ~= nil)
-  check("script pauses only on failure", s:find('status" %-ne 0') ~= nil)
-  check("autofix url points at slsteam-moon raw branch",
-    slscheck.AUTOFIX_URL:find("swwayps/slsteam%-moon/slsteam%-moon/autofix%.sh") ~= nil)
+  local s = slscheck.autofix_script(slscheck.AUTOFIX_CMD)
+  check("script runs local stm autofix cmd", s:find(slscheck.AUTOFIX_CMD, 1, true) ~= nil)
+  check("script never curls external autofix url", s:find("curl -fsSL", 1, true) == nil)
+  check("script never references upstream swwayps repo", s:find("swwayps", 1, true) == nil)
+  check("script relaunches via stm launch", s:find("launch", 1, true) ~= nil)
+  check("script pauses on failure", s:find("Auto-fix failed", 1, true) ~= nil)
 end
 
 -- ── run_autofix orchestration (injected effects) ─────────────────────────────
@@ -89,7 +89,7 @@ do
   })
   check("run_autofix success", res.success == true and res.terminal == "konsole")
   check("run_autofix wrote script", wrote and wrote.path == "/tmp/test-slsfix.sh")
-  check("run_autofix script has url", wrote and wrote.text:find(slscheck.AUTOFIX_URL, 1, true) ~= nil)
+  check("run_autofix script has local stm cmd", wrote and wrote.text:find(slscheck.AUTOFIX_CMD, 1, true) ~= nil)
   check("run_autofix spawned konsole detached",
     spawned and spawned:find("setsid nohup", 1, true) ~= nil and spawned:find("'konsole'", 1, true) ~= nil)
 end

@@ -437,10 +437,11 @@ do
   check("build_command quotes tokens", cmd:find("'gnome%-terminal'") ~= nil)
 end
 do
-  local s = about.update_script(about.INSTALL_URL)
-  check("script has installer url", s:find(about.INSTALL_URL, 1, true) ~= nil)
+  local s = about.update_script(about.INSTALL_CMD)
+  check("script has local stm install cmd", s:find(about.INSTALL_CMD, 1, true) ~= nil)
+  check("script never curls external url", s:find("curl -fsSL", 1, true) == nil)
   check("script pauses", s:find("Press Enter", 1, true) ~= nil)
-  check("script no flag by default", s:find("%-s %-%- ") == nil)
+  check("script no bash -s -- flags", s:find("%-s %-%- ") == nil)
 end
 
 
@@ -458,9 +459,9 @@ if flags_ready then
   }, true)
   check("noplugin keeps global beta", table.concat(np, " ") ==
     "--slsteam-channel beta --lumen-channel beta --noplugin")
-  local script = about.update_script(about.INSTALL_URL, flags)
-  check("update script forwards the global channel", script:find(
-    "| bash %-s %-%- %-%-slsteam%-channel beta %-%-plugin%-channel beta %-%-lumen%-channel beta") ~= nil)
+  local script = about.update_script(about.INSTALL_CMD, flags)
+  check("update script runs local stm without curl pipe", script:find(about.INSTALL_CMD, 1, true) ~= nil
+    and script:find("curl -fsSL", 1, true) == nil)
 end
 
 -- ── channel RPC registration ────────────────────────────────────────────────
@@ -572,13 +573,13 @@ do
   check("default: gv keeps all three", #res.components == 3)
 end
 do
-  -- update_script forwards a flag after `bash -s --`.
-  local s = about.update_script(about.INSTALL_URL, "--noplugin")
-  check("flagged script runs bash -s -- --noplugin",
-    s:find("| bash %-s %-%- %-%-noplugin") ~= nil)
+  -- update_script ignores legacy bash-pipe flags and runs local stm cmd cleanly.
+  local s = about.update_script(about.INSTALL_CMD, "--noplugin")
+  check("script uses local stm cmd without bash -s --",
+    s:find(about.INSTALL_CMD, 1, true) ~= nil and s:find("%-s %-%-") == nil)
 end
 do
-  -- update_all forwards opts.flag into the written script.
+  -- update_all writes the local stm install command.
   local wrote
   about.update_all({
     which = function() return true end,
@@ -587,8 +588,9 @@ do
     tmp_path = "/tmp/test-update-np.sh",
     flag = "--noplugin",
   })
-  check("update_all writes flagged install", wrote
-    and wrote:find("%-s %-%- %-%-noplugin") ~= nil)
+  check("update_all writes local stm cmd", wrote
+    and wrote:find(about.INSTALL_CMD, 1, true) ~= nil
+    and wrote:find("swwayps", 1, true) == nil)
 end
 
 -- ── update_all orchestration (injected effects) ──────────────────────────────

@@ -43,10 +43,9 @@ about.COMPONENTS = {
 about.MIRROR_MANIFEST_URL =
   "https://cdn.jsdelivr.net/gh/swwayps/jsdelivr@main/manifest.json"
 
--- The public one-liner the Update All button runs in a terminal. Raw-branch URL
--- (not a release asset) so installer fixes go live without a rebuild.
-about.INSTALL_URL =
-  "https://raw.githubusercontent.com/swwayps/luatools-moon/main/install.sh"
+-- Local stm repair/reinstall command used by Update All (never downloads from
+-- external upstream repositories).
+about.INSTALL_CMD = "stm install && stm fix"
 
 -- Where the installer stamps the installed release tags.
 function about.versions_path()
@@ -567,18 +566,18 @@ end
 -- input is interpolated (the URL is a constant, and `flags` contains only our
 -- fixed option strings), so this is injection-safe. Flags are appended after
 -- `bash -s --` so an update keeps the selected channels and install mode.
-function about.update_script(install_url, flag)
-  local run = "curl -fsSL " .. shq(install_url) .. " | bash"
-  local flags = flag
-  if type(flags) == "string" then flags = flags ~= "" and { flags } or {} end
-  if type(flags) == "table" and #flags > 0 then
-    run = run .. " -s -- " .. table.concat(flags, " ")
-  end
+function about.update_script(cmd, _flag)
+  local run = (type(cmd) == "string" and cmd ~= "") and cmd or about.INSTALL_CMD
   return table.concat({
     "#!/usr/bin/env bash",
     "set -u",
-    'echo "Updating slsteam-moon / Lumen / LuaTools…"',
+    'echo "Updating local stm stack (slsteam-moon / CloudRedirect / Lumen / LuaTools)…"',
     "echo",
+    'STM_BIN="$(command -v stm 2>/dev/null || true)"',
+    'if [ -z "$STM_BIN" ] && [ -x "$HOME/.local/bin/stm" ]; then',
+    '  STM_BIN="$HOME/.local/bin/stm"',
+    "fi",
+    'if [ -n "$STM_BIN" ]; then export PATH="$(dirname "$STM_BIN"):$PATH"; fi',
     run,
     "status=$?",
     "echo",
@@ -627,8 +626,8 @@ function about.update_all(opts)
   if not term then
     return {
       success = false,
-      error = "No terminal emulator found. Run the installer manually: "
-        .. "curl -fsSL " .. about.INSTALL_URL .. " | bash",
+      error = "No terminal emulator found. Run the repair manually: "
+        .. about.INSTALL_CMD,
     }
   end
 
@@ -636,7 +635,7 @@ function about.update_all(opts)
   if not script then
     return { success = false, error = "Could not create a private working directory." }
   end
-  if not write_file(script, about.update_script(about.INSTALL_URL,
+  if not write_file(script, about.update_script(about.INSTALL_CMD,
       opts.flags or opts.flag)) then
     return { success = false, error = "Could not write the update script." }
   end
