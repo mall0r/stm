@@ -1,0 +1,15 @@
+pub mod assets;
+pub mod cheevo;
+pub mod completion;
+pub mod config;
+pub mod credits;
+pub mod doctor;
+pub mod install;
+pub mod launchhook;
+pub mod proton;
+pub mod purge;
+pub mod report;
+pub mod steam;
+pub mod ui;
+pub mod updater;
+pub mod wrapper;

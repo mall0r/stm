@@ -1,0 +1,24 @@
+[package]
+name = "stm"
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Steam Tool Manager — unified CLI for SLSsteam, Lumen, LuaTools, and CloudRedirect"
+
+[[bin]]
+name = "stm"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
+hex = "0.4"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
