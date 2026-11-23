@@ -82,7 +82,7 @@ func TestCheckForUpdateFallback(t *testing.T) {
 
 func TestFetchLatestGitHubReleaseTag(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "https://github.com/theroguevigilante/stm/releases/tag/v1.5.0", http.StatusFound)
+		http.Redirect(w, r, "https://github.com/mall0r/stm/releases/tag/v2.1.0", http.StatusFound)
 	}))
 	defer server.Close()
 

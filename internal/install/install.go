@@ -113,6 +113,44 @@ func ExtractZip(zipPath, destDir string) error {
 	return nil
 }
 
+func extractSingleZipEntry(zipPath, entryBase, dstPath string, mode os.FileMode) error {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	for _, f := range r.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if filepath.Base(f.Name) != entryBase {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, copyErr := io.Copy(out, rc)
+		closeErr := out.Close()
+		rc.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+
+	return fmt.Errorf("entry %q not found in %s", entryBase, zipPath)
+}
+
 func copyFile(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -130,8 +168,316 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	}
 	defer out.Close()
 
-	_, err = io.Copy(out, in)
-	return err
+	if _, err = io.Copy(out, in); err != nil {
+		return err
+	}
+	return os.Chmod(dst, mode)
+}
+
+func copyDir(srcDir, dstDir string, skip func(rel string, info os.FileInfo) bool, execMatch func(rel string) bool) error {
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return os.MkdirAll(dstDir, 0755)
+		}
+		if skip != nil && skip(rel, info) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		dst := filepath.Join(dstDir, filepath.FromSlash(rel))
+		if info.IsDir() {
+			return os.MkdirAll(dst, 0755)
+		}
+
+		mode := os.FileMode(0644)
+		if info.Mode()&0111 != 0 || (execMatch != nil && execMatch(rel)) {
+			mode = 0755
+		}
+		return copyFile(path, dst, mode)
+	})
+}
+
+func resolveLocalComponentDir(repoDir string, comp config.Component, defaultRel string) string {
+	if repoDir == "" {
+		return ""
+	}
+	rel := strings.TrimSpace(comp.LocalPath)
+	if rel == "" {
+		rel = defaultRel
+	}
+	if filepath.IsAbs(rel) {
+		return rel
+	}
+	return filepath.Join(repoDir, filepath.FromSlash(rel))
+}
+
+func installLocalSLSsteam(repoDir string, comp config.Component, targetArch, slsDir string) error {
+	compDir := resolveLocalComponentDir(repoDir, comp, "components/slsteam-moon")
+	if fi, err := os.Stat(compDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("local slsteam-moon directory not found at %s", compDir)
+	}
+
+	var slsSoSrc string
+	prSrc := filepath.Join(compDir, "bin/pattern-refresh")
+
+	if targetArch == "i686" {
+		for _, cand := range []string{
+			filepath.Join(compDir, "bin32/SLSsteam.so"),
+			filepath.Join(compDir, "bin/SLSsteam-32.so"),
+			filepath.Join(compDir, "bin/SLSsteam.so"),
+		} {
+			if arch, err := steam.DetectElfClass(cand); err == nil && arch == 32 {
+				slsSoSrc = cand
+				break
+			}
+		}
+		if slsSoSrc == "" {
+			return fmt.Errorf("no 32-bit SLSsteam.so found in %s (local components/slsteam-moon builds 64-bit x86_64; run 'stm install x86_64')", compDir)
+		}
+	} else {
+		slsSoSrc = filepath.Join(compDir, "bin/SLSsteam.so")
+		needsBuild := false
+		if fi, err := os.Stat(slsSoSrc); err != nil || fi.Size() == 0 {
+			needsBuild = true
+		} else if arch, err := steam.DetectElfClass(slsSoSrc); err != nil || arch != 64 {
+			needsBuild = true
+		}
+		if fi, err := os.Stat(prSrc); err != nil || fi.Size() == 0 {
+			needsBuild = true
+		}
+		if needsBuild {
+			ui.Info(fmt.Sprintf("Building local slsteam-moon in %s...", compDir))
+			jobs := strconv.Itoa(runtime.NumCPU())
+			cmd := exec.Command("make", "-C", compDir, "-j"+jobs)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("failed to build local slsteam-moon: %w\n%s", err, strings.TrimSpace(string(out)))
+			}
+		}
+		if fi, err := os.Stat(slsSoSrc); err != nil || fi.Size() == 0 {
+			return fmt.Errorf("local SLSsteam.so missing after build at %s", slsSoSrc)
+		}
+	}
+
+	if err := os.MkdirAll(slsDir, 0755); err != nil {
+		return err
+	}
+
+	if err := copyFile(slsSoSrc, filepath.Join(slsDir, "SLSsteam.so"), 0755); err != nil {
+		return fmt.Errorf("failed to deploy SLSsteam.so: %w", err)
+	}
+
+	if fi, err := os.Stat(prSrc); err == nil && !fi.IsDir() {
+		if err := copyFile(prSrc, filepath.Join(slsDir, "pattern-refresh"), 0755); err != nil {
+			return fmt.Errorf("failed to deploy pattern-refresh: %w", err)
+		}
+		_ = copyFile(prSrc, filepath.Join(slsDir, "bin/pattern-refresh"), 0755)
+	}
+
+	if libInjectSrc := filepath.Join(compDir, "bin/library-inject.so"); func() bool {
+		fi, err := os.Stat(libInjectSrc)
+		return err == nil && !fi.IsDir()
+	}() {
+		_ = copyFile(libInjectSrc, filepath.Join(slsDir, "library-inject.so"), 0755)
+	}
+
+	if covSrc := filepath.Join(compDir, "ensure-desktop-coverage.sh"); func() bool {
+		fi, err := os.Stat(covSrc)
+		return err == nil && !fi.IsDir()
+	}() {
+		_ = copyFile(covSrc, filepath.Join(slsDir, "ensure-desktop-coverage.sh"), 0755)
+	}
+
+	// Preserve relative structure under tools/ so SteamStub finds:
+	//   ~/.local/share/SLSsteam/tools/steamstub-bypass/run-steamless.sh
+	//   ~/.local/share/SLSsteam/tools/steamless-bin/Steamless.CLI.exe
+	bypassSrc := filepath.Join(compDir, "tools/steamstub-bypass")
+	if fi, err := os.Stat(bypassSrc); err == nil && fi.IsDir() {
+		if err := copyDir(bypassSrc, filepath.Join(slsDir, "tools/steamstub-bypass"), nil, func(rel string) bool {
+			return strings.HasSuffix(rel, ".sh")
+		}); err != nil {
+			return fmt.Errorf("failed to deploy steamstub-bypass helpers: %w", err)
+		}
+	}
+
+	steamlessSrc := filepath.Join(compDir, "tools/steamless-bin")
+	if fi, err := os.Stat(steamlessSrc); err == nil && fi.IsDir() {
+		if err := copyDir(steamlessSrc, filepath.Join(slsDir, "tools/steamless-bin"), nil, nil); err != nil {
+			return fmt.Errorf("failed to deploy steamless-bin helpers: %w", err)
+		}
+	}
+
+	// Clean stale pattern cache files so SLSsteam / pattern-refresh stays aligned with the freshly deployed hook
+	if home := os.Getenv("HOME"); home != "" {
+		patternsDir := filepath.Join(home, ".config/SLSsteam/patterns")
+		if entries, err := os.ReadDir(patternsDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					_ = os.Remove(filepath.Join(patternsDir, e.Name()))
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func installLocalCloudRedirect(repoDir string, comp config.Component, targetArch, crDir string) error {
+	if err := os.MkdirAll(crDir, 0755); err != nil {
+		return err
+	}
+
+	// Always deploy offline embedded CloudRedirect binaries matching targetArch as baseline
+	extractErr := assets.ExtractCloudRedirect(targetArch, crDir)
+
+	targetElfClass := 64
+	if targetArch == "i686" {
+		targetElfClass = 32
+	}
+
+	compDir := resolveLocalComponentDir(repoDir, comp, "components/cloudredirect-moon")
+	if compDir != "" {
+		var candidates []string
+		if targetArch == "i686" {
+			candidates = []string{
+				filepath.Join(compDir, "build-32/cloud_redirect.so"),
+				filepath.Join(compDir, "i686/cloud_redirect.so"),
+				filepath.Join(compDir, "cloud_redirect.so"),
+			}
+		} else {
+			candidates = []string{
+				filepath.Join(compDir, "build-64/cloud_redirect.so"),
+				filepath.Join(compDir, "x86_64/cloud_redirect.so"),
+				filepath.Join(compDir, "cloud_redirect.so"),
+			}
+		}
+
+		for _, cand := range candidates {
+			if arch, err := steam.DetectElfClass(cand); err == nil && arch == targetElfClass {
+				if err := copyFile(cand, filepath.Join(crDir, "cloud_redirect.so"), 0755); err == nil {
+					cliCand := filepath.Join(filepath.Dir(cand), "cloud_redirect_cli")
+					if cliArch, err := steam.DetectElfClass(cliCand); err == nil && cliArch == targetElfClass {
+						_ = copyFile(cliCand, filepath.Join(crDir, "cloud_redirect_cli"), 0755)
+					}
+					return nil
+				}
+			}
+		}
+	}
+
+	if extractErr != nil {
+		return fmt.Errorf("failed to deploy local/embedded CloudRedirect (%s): %w", targetArch, extractErr)
+	}
+	return nil
+}
+
+func installLocalLumen(repoDir string, comp config.Component, lumenDir string) error {
+	compDir := resolveLocalComponentDir(repoDir, comp, "components/lumen")
+	if fi, err := os.Stat(compDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("local lumen directory not found at %s", compDir)
+	}
+	if err := os.MkdirAll(lumenDir, 0755); err != nil {
+		return err
+	}
+
+	binSrc := filepath.Join(compDir, "bin/lumen")
+	distZip := filepath.Join(compDir, "dist/lumen-linux.zip")
+	lumenDst := filepath.Join(lumenDir, "lumen")
+
+	deployedBin := false
+	if fi, err := os.Stat(binSrc); err == nil && !fi.IsDir() && fi.Size() > 0 {
+		if err := copyFile(binSrc, lumenDst, 0755); err != nil {
+			return fmt.Errorf("failed to copy local lumen binary: %w", err)
+		}
+		deployedBin = true
+	} else if fi, err := os.Stat(distZip); err == nil && !fi.IsDir() && fi.Size() > 0 {
+		if err := extractSingleZipEntry(distZip, "lumen", lumenDst, 0755); err == nil {
+			deployedBin = true
+		}
+	}
+
+	if !deployedBin {
+		ui.Info(fmt.Sprintf("Building local lumen in %s...", compDir))
+		cmd := exec.Command("make", "-C", compDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to build local lumen: %w\n%s", err, strings.TrimSpace(string(out)))
+		}
+		if err := copyFile(binSrc, lumenDst, 0755); err != nil {
+			return fmt.Errorf("local lumen binary missing after build at %s: %w", binSrc, err)
+		}
+	}
+
+	luaSrc := filepath.Join(compDir, "lua")
+	if fi, err := os.Stat(luaSrc); err == nil && fi.IsDir() {
+		if err := copyDir(luaSrc, filepath.Join(lumenDir, "lua"), func(rel string, info os.FileInfo) bool {
+			base := filepath.Base(rel)
+			return base == ".git" || base == ".DS_Store"
+		}, func(rel string) bool {
+			return strings.HasSuffix(rel, ".sh")
+		}); err != nil {
+			return fmt.Errorf("failed to deploy local lumen lua scripts: %w", err)
+		}
+	} else if fi, err := os.Stat(distZip); err == nil && !fi.IsDir() {
+		if err := ExtractZip(distZip, lumenDir); err != nil {
+			return fmt.Errorf("failed to extract local lumen-linux.zip: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func installLocalLuaTools(repoDir string, comp config.Component, pluginDir string) error {
+	compDir := resolveLocalComponentDir(repoDir, comp, "components/luatools-moon")
+	if fi, err := os.Stat(compDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("local luatools-moon directory not found at %s", compDir)
+	}
+
+	srcDir := filepath.Join(compDir, "plugin")
+	if fi, err := os.Stat(srcDir); err != nil || !fi.IsDir() {
+		if _, err := os.Stat(filepath.Join(compDir, "plugin.json")); err == nil {
+			srcDir = compDir
+		} else {
+			return fmt.Errorf("local LuaTools plugin source not found under %s", compDir)
+		}
+	}
+
+	if err := os.MkdirAll(pluginDir, 0755); err != nil {
+		return err
+	}
+
+	skipRuntime := func(rel string, info os.FileInfo) bool {
+		base := filepath.Base(rel)
+		if base == ".git" || base == ".DS_Store" {
+			return true
+		}
+		switch rel {
+		case "backend/data", "backend/temp_dl",
+			"backend/lua_runtime.log", "backend/loadedappids.txt", "backend/appidlogs.txt":
+			return true
+		}
+		return strings.HasPrefix(rel, "backend/data/") || strings.HasPrefix(rel, "backend/temp_dl/")
+	}
+
+	execMatch := func(rel string) bool {
+		if rel == "backend/bin/7zz" {
+			return true
+		}
+		return strings.HasPrefix(rel, "backend/scripts/") && strings.HasSuffix(rel, ".sh")
+	}
+
+	if err := copyDir(srcDir, pluginDir, skipRuntime, execMatch); err != nil {
+		return fmt.Errorf("failed to deploy local LuaTools plugin: %w", err)
+	}
+	return nil
 }
 
 func CreateSnapshot() (string, error) {
@@ -217,6 +563,7 @@ func DetectActiveSteamArch() string {
 // Install automatically configures the unified environment matching the host Steam architecture
 func Install(targetArch string, currentVersion ...string) error {
 	manifest := config.FetchLatestManifest()
+	repoDir := config.FindLocalRepoDir()
 
 	// Automatically check for stm binary updates if currentVersion is passed
 	if len(currentVersion) > 0 && currentVersion[0] != "" {
@@ -249,7 +596,11 @@ func Install(targetArch string, currentVersion ...string) error {
 	if channelLabel == "" {
 		channelLabel = "stable"
 	}
-	ui.Header(fmt.Sprintf("Steam Auto-Configuration [%s | %s channel]", targetArch, channelLabel))
+	sourceLabel := "local"
+	if repoDir == "" {
+		sourceLabel = "remote"
+	}
+	ui.Header(fmt.Sprintf("Steam Auto-Configuration [%s | %s | %s]", targetArch, channelLabel, sourceLabel))
 	ui.Step(1, 5, "Creating safety snapshot of current configs...")
 	_, _ = CreateSnapshot()
 
@@ -277,7 +628,7 @@ func Install(targetArch string, currentVersion ...string) error {
 	home := os.Getenv("HOME")
 
 	// 1. Install SLSsteam (matching architecture)
-	ui.Step(2, 5, fmt.Sprintf("Downloading & configuring SLSsteam (%s)...", targetArch))
+	slsDir := filepath.Join(home, ".local/share/SLSsteam")
 	var slsComp config.Component
 	if targetArch == "i686" {
 		slsComp = manifest.Components["slsteam_32"]
@@ -285,38 +636,51 @@ func Install(targetArch string, currentVersion ...string) error {
 		slsComp = manifest.Components["slsteam_64"]
 	}
 
-	if slsComp.PrimaryURL != "" {
+	if repoDir != "" {
+		ui.Step(2, 5, fmt.Sprintf("Deploying local SLSsteam (%s) from %s...", targetArch, filepath.Join(repoDir, "components/slsteam-moon")))
+		if err := installLocalSLSsteam(repoDir, slsComp, targetArch, slsDir); err != nil {
+			return err
+		}
+	} else if slsComp.PrimaryURL != "" {
+		ui.Step(2, 5, fmt.Sprintf("Downloading & configuring SLSsteam (%s)...", targetArch))
 		zipPath := filepath.Join(tmpDir, "sls.zip")
 		err := DownloadAndVerify(slsComp.PrimaryURL, zipPath, slsComp.SHA256)
 		if err != nil && slsComp.FallbackURL != "" {
 			err = DownloadAndVerify(slsComp.FallbackURL, zipPath, slsComp.SHA256)
 		}
-		if err == nil {
-			extractDir := filepath.Join(tmpDir, "sls_extracted")
-			if err := ExtractZip(zipPath, extractDir); err == nil {
-				slsDir := filepath.Join(home, ".local/share/SLSsteam")
-				_ = os.MkdirAll(slsDir, 0755)
-
-				// Native userspace installation: deploy libraries and tools without invoking
-				// upstream setup.sh (which prompts for sudo/system-wide changes and systemd units).
-				_ = filepath.Walk(extractDir, func(path string, info os.FileInfo, err error) error {
-					if err != nil || info == nil || info.IsDir() {
-						return nil
-					}
-					rel, _ := filepath.Rel(extractDir, path)
-					name := info.Name()
-					if name == "SLSsteam.so" {
-						_ = copyFile(path, filepath.Join(slsDir, "SLSsteam.so"), 0755)
-					} else if strings.HasPrefix(rel, "bin/") || strings.Contains(rel, "/bin/") {
-						_ = copyFile(path, filepath.Join(slsDir, name), 0755)
-						_ = copyFile(path, filepath.Join(slsDir, "bin", name), 0755)
-					} else if strings.HasPrefix(rel, "tools/") || strings.Contains(rel, "/tools/") || name == "ensure-desktop-coverage.sh" {
-						_ = copyFile(path, filepath.Join(slsDir, name), 0644)
-					}
-					return nil
-				})
-			}
+		if err != nil {
+			return fmt.Errorf("failed to download SLSsteam: %w", err)
 		}
+		extractDir := filepath.Join(tmpDir, "sls_extracted")
+		if err := ExtractZip(zipPath, extractDir); err != nil {
+			return fmt.Errorf("failed to extract SLSsteam archive: %w", err)
+		}
+		_ = os.MkdirAll(slsDir, 0755)
+		_ = filepath.Walk(extractDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info == nil || info.IsDir() {
+				return nil
+			}
+			rel, _ := filepath.Rel(extractDir, path)
+			relSlash := filepath.ToSlash(rel)
+			name := info.Name()
+			if name == "SLSsteam.so" {
+				_ = copyFile(path, filepath.Join(slsDir, "SLSsteam.so"), 0755)
+			} else if strings.HasPrefix(relSlash, "bin/") || strings.Contains(relSlash, "/bin/") {
+				_ = copyFile(path, filepath.Join(slsDir, name), 0755)
+				_ = copyFile(path, filepath.Join(slsDir, "bin", name), 0755)
+			} else if idx := strings.Index(relSlash, "tools/"); idx >= 0 {
+				mode := os.FileMode(0644)
+				if strings.HasSuffix(name, ".sh") {
+					mode = 0755
+				}
+				_ = copyFile(path, filepath.Join(slsDir, filepath.FromSlash(relSlash[idx:])), mode)
+			} else if name == "ensure-desktop-coverage.sh" {
+				_ = copyFile(path, filepath.Join(slsDir, name), 0755)
+			}
+			return nil
+		})
+	} else {
+		return fmt.Errorf("local stm repository (components/) not found; set STM_REPO_DIR or run inside the stm repository")
 	}
 
 	// 2. Install CloudRedirect (matching architecture)
@@ -330,11 +694,15 @@ func Install(targetArch string, currentVersion ...string) error {
 
 	crDir := filepath.Join(home, ".local/share/CloudRedirect")
 	_ = os.MkdirAll(crDir, 0755)
-	crSoPath := filepath.Join(crDir, "cloud_redirect.so")
-	crCliPath := filepath.Join(crDir, "cloud_redirect_cli")
 
-	downloadedSo := false
-	if crComp.SoURL != "" {
+	if repoDir != "" || crComp.SoURL == "" {
+		if err := installLocalCloudRedirect(repoDir, crComp, targetArch, crDir); err != nil {
+			return err
+		}
+	} else {
+		crSoPath := filepath.Join(crDir, "cloud_redirect.so")
+		crCliPath := filepath.Join(crDir, "cloud_redirect_cli")
+		downloadedSo := false
 		if err := DownloadAndVerify(crComp.SoURL, crSoPath, ""); err == nil {
 			_ = os.Chmod(crSoPath, 0755)
 			targetElfClass := 64
@@ -345,15 +713,15 @@ func Install(targetArch string, currentVersion ...string) error {
 				downloadedSo = true
 			}
 		}
-	}
-	if crComp.CliURL != "" {
-		_ = DownloadAndVerify(crComp.CliURL, crCliPath, "")
-		_ = os.Chmod(crCliPath, 0755)
-	}
-
-	// If download failed, 404'd, or returned mismatched ELF, deploy embedded fallback!
-	if !downloadedSo {
-		_ = assets.ExtractCloudRedirect(targetArch, crDir)
+		if crComp.CliURL != "" {
+			_ = DownloadAndVerify(crComp.CliURL, crCliPath, "")
+			_ = os.Chmod(crCliPath, 0755)
+		}
+		if !downloadedSo {
+			if err := assets.ExtractCloudRedirect(targetArch, crDir); err != nil {
+				return fmt.Errorf("failed to extract embedded CloudRedirect: %w", err)
+			}
+		}
 	}
 
 	// Ensure SLSsteam config has CloudRedirect enabled and PlayNotOwnedGames: yes for Gaming Mode
@@ -369,32 +737,53 @@ func Install(targetArch string, currentVersion ...string) error {
 		}
 	}
 
-	// 3. Install Lumen Runtime
+	// 3. Install Lumen Runtime & 4. LuaTools Plugin Assets
 	ui.Step(4, 5, "Installing Lumen runtime daemon & LuaTools plugin...")
 	lumenDir := filepath.Join(home, ".local/share/Lumen")
 	_ = os.MkdirAll(lumenDir, 0755)
 	lumenComp := manifest.Components["lumen"]
-	if lumenComp.PrimaryURL != "" {
-		lumenZip := filepath.Join(tmpDir, "lumen.zip")
-		if err := DownloadAndVerify(lumenComp.PrimaryURL, lumenZip, ""); err == nil {
-			_ = ExtractZip(lumenZip, lumenDir)
+	if repoDir != "" {
+		if err := installLocalLumen(repoDir, lumenComp, lumenDir); err != nil {
+			return err
 		}
+	} else if lumenComp.PrimaryURL != "" {
+		lumenZip := filepath.Join(tmpDir, "lumen.zip")
+		if err := DownloadAndVerify(lumenComp.PrimaryURL, lumenZip, ""); err != nil {
+			return fmt.Errorf("failed to download Lumen: %w", err)
+		}
+		if err := ExtractZip(lumenZip, lumenDir); err != nil {
+			return fmt.Errorf("failed to extract Lumen: %w", err)
+		}
+	} else {
+		return fmt.Errorf("local Lumen component not found; set STM_REPO_DIR or run inside the stm repository")
 	}
 
-	// 4. Install LuaTools Plugin Assets
 	pluginComp := manifest.Components["luatools"]
-	if pluginComp.PrimaryURL != "" {
-		pluginZip := filepath.Join(tmpDir, "plugin.zip")
-		pluginDir := filepath.Join(lumenDir, "luatools")
-		_ = os.MkdirAll(pluginDir, 0755)
-		if err := DownloadAndVerify(pluginComp.PrimaryURL, pluginZip, ""); err == nil {
-			_ = ExtractZip(pluginZip, pluginDir)
+	pluginDir := filepath.Join(lumenDir, "luatools")
+	_ = os.MkdirAll(pluginDir, 0755)
+	if repoDir != "" {
+		if err := installLocalLuaTools(repoDir, pluginComp, pluginDir); err != nil {
+			return err
 		}
+	} else if pluginComp.PrimaryURL != "" {
+		pluginZip := filepath.Join(tmpDir, "plugin.zip")
+		if err := DownloadAndVerify(pluginComp.PrimaryURL, pluginZip, ""); err != nil {
+			return fmt.Errorf("failed to download LuaTools: %w", err)
+		}
+		if err := ExtractZip(pluginZip, pluginDir); err != nil {
+			return fmt.Errorf("failed to extract LuaTools: %w", err)
+		}
+	} else {
+		return fmt.Errorf("local LuaTools component not found; set STM_REPO_DIR or run inside the stm repository")
 	}
 
 	// Patch Lumen About page & updater to route updates through stm
-	PatchLumenAbout(lumenDir, manifest, targetArch)
-	PatchLuaTools(filepath.Join(lumenDir, "luatools"))
+	archNum := "64"
+	if targetArch == "i686" {
+		archNum = "32"
+	}
+	PatchLumenAbout(lumenDir, manifest, archNum)
+	PatchLuaTools(pluginDir)
 
 	// Terminate running Lumen sidecar so it re-execs fresh with updated hooks & scripts
 	_ = exec.Command("pkill", "-u", strconv.Itoa(os.Getuid()), "-xf", filepath.Join(lumenDir, "lumen")).Run()
@@ -574,7 +963,7 @@ func GenerateLumenManifest(m *config.Manifest, arch string) LumenManifestData {
 					}
 					return "ELF 32-bit native"
 				}(),
-				Status:  "active",
+				Status: "active",
 			},
 		},
 	}

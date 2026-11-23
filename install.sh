@@ -1,9 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Steam Tool Manager (stm) installer
-# Hosted at https://naimish.xyz/static/install.sh
-# Repository: https://github.com/theroguevigilante/stm
+# Steam Tool Manager (stm) installer (unified local monorepo)
+# Repository: https://github.com/mall0r/stm
 
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -22,18 +21,31 @@ esac
 
 BIN_DIR="$HOME/.local/bin"
 DEST="$BIN_DIR/stm"
-URL="https://github.com/theroguevigilante/stm/releases/latest/download/$TARGET"
-
-printf "Downloading Steam Tool Manager (%s)...\n" "$TARGET"
 mkdir -p "$BIN_DIR"
 
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$URL" -o "$DEST"
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO "$DEST" "$URL"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/go.mod" ] && [ -d "$SCRIPT_DIR/cmd/stm" ]; then
+  if ! command -v go >/dev/null 2>&1; then
+    printf "Error: Go toolchain not found. Install 'go' to build stm locally from %s.\n" "$SCRIPT_DIR" >&2
+    exit 1
+  fi
+  printf "Building Steam Tool Manager (stm) locally from %s...\n" "$SCRIPT_DIR"
+  (
+    cd "$SCRIPT_DIR"
+    go build -ldflags "-s -w -X stm/internal/config.DefaultRepoDir=$SCRIPT_DIR" -o "$DEST" ./cmd/stm
+  )
 else
-  printf "Error: Neither curl nor wget was found. Please install either to proceed.\n" >&2
-  exit 1
+  URL="https://github.com/mall0r/stm/releases/latest/download/$TARGET"
+  printf "Downloading Steam Tool Manager (%s)...\n" "$TARGET"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$URL" -o "$DEST"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$DEST" "$URL"
+  else
+    printf "Error: Neither curl nor wget was found. Please install either to proceed.\n" >&2
+    exit 1
+  fi
 fi
 
 chmod +x "$DEST"

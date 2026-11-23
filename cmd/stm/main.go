@@ -90,6 +90,10 @@ func showStatus() {
 		ui.Row("Release Channel", fmt.Sprintf("%sstable%s", ui.Green, ui.Reset))
 	}
 
+	if repoDir := config.FindLocalRepoDir(); repoDir != "" {
+		ui.Row("Local Repository", fmt.Sprintf("%s%s%s (unified local components)", ui.Sky, repoDir, ui.Reset))
+	}
+
 	state, err := config.LoadState()
 	if err != nil || state.ActiveArch == "" || state.ActiveArch == "unmanaged" {
 		ui.Row("Status", "Not Installed (Stock Steam or Unmanaged)")
@@ -655,4 +659,3 @@ func runCompletionCommand(args []string) {
 		os.Exit(1)
 	}
 }
-

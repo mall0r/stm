@@ -1,10 +1,24 @@
-# Binaries & build outputs
-bin/
-dist/
-*.exe
+# Root binaries & build outputs
+/bin/
+/dist/
 *.o
-*.a
-*.so
+
+# Component build outputs (recompiled locally via make)
+components/slsteam-moon/obj/
+components/slsteam-moon/bin/
+components/lumen/bin/
+components/cloudredirect-moon/build/
+components/cloudredirect-moon/build-*/
+
+# Keep vendored component dependencies & assets tracked in git
+!components/slsteam-moon/lib/
+!components/slsteam-moon/lib/*.a
+!components/slsteam-moon/tools/steamless-bin/Steamless.CLI.exe
+!components/luatools-moon/plugin/backend/bin/
+!components/luatools-moon/plugin/backend/bin/*
+!components/lumen/dist/
+!components/lumen/dist/*.zip
+!components/cloudredirect-moon/cloud_redirect.so
 
 # Test & diagnostic logs
 log

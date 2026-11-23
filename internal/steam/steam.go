@@ -413,3 +413,49 @@ func ClearAppCache(steamDir string) {
 		}
 	}
 }
+
+// CheckSLSsteamLogFailure inspects the latest boot session in ~/.SLSsteam.log
+// and reports whether SLSsteam aborted due to missing patterns or Steam export/VFTable errors.
+func CheckSLSsteamLogFailure(home string) (bool, string) {
+	if home == "" {
+		home = os.Getenv("HOME")
+	}
+	if home == "" {
+		return false, ""
+	}
+
+	data, err := os.ReadFile(filepath.Join(home, ".SLSsteam.log"))
+	if err != nil || len(data) == 0 {
+		return false, ""
+	}
+
+	content := string(data)
+	startIdx := -1
+	for _, marker := range []string{"buildid: SLSsteam.so", "SLSsteam loading in steam"} {
+		if idx := strings.LastIndex(content, marker); idx > startIdx {
+			startIdx = idx
+		}
+	}
+
+	tail := content
+	if startIdx >= 0 {
+		tail = content[startIdx:]
+	}
+
+	failures := []struct {
+		needle string
+		reason string
+	}{
+		{"Failed to find all patterns", "Failed to find all patterns! Aborting..."},
+		{"Failed to find steam exports", "Failed to find steam exports"},
+		{"Failed to parse VFTables", "Failed to parse VFTables"},
+	}
+
+	for _, f := range failures {
+		if strings.Contains(tail, f.needle) {
+			return true, f.reason
+		}
+	}
+
+	return false, ""
+}

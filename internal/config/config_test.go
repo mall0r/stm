@@ -9,6 +9,9 @@ import (
 )
 
 func TestLoadManifest(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
 	m, err := LoadManifest()
 	if err != nil {
 		t.Fatalf("failed to load manifest: %v", err)
@@ -28,14 +31,20 @@ func TestLoadManifest(t *testing.T) {
 	}
 
 	for _, comp := range requiredComps {
-		if _, ok := m.Components[comp]; !ok {
+		c, ok := m.Components[comp]
+		if !ok {
 			t.Errorf("missing component '%s' in manifest", comp)
+			continue
+		}
+		if c.LocalPath == "" {
+			t.Errorf("component '%s' should declare local_path in unified repo manifest", comp)
+		}
+		if c.PrimaryURL != "" || c.FallbackURL != "" || c.SoURL != "" || c.CliURL != "" {
+			t.Errorf("component '%s' should not reference external download URLs: %+v", comp, c)
 		}
 	}
 
 	// Test user override via ~/.config/stm/manifest.json
-	tempHome := t.TempDir()
-	t.Setenv("HOME", tempHome)
 	overrideDir := filepath.Join(tempHome, ".config/stm")
 	_ = os.MkdirAll(overrideDir, 0755)
 	customJSON := `{"schema_version":"3.0","name":"custom-manifest","updated_at":"2026-11-22","components":{}}`
@@ -50,8 +59,28 @@ func TestLoadManifest(t *testing.T) {
 	}
 }
 
+func TestFindLocalRepoDir(t *testing.T) {
+	// Explicit env override
+	tmpRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmpRepo, "components"), 0755); err != nil {
+		t.Fatalf("failed to create mock components dir: %v", err)
+	}
+	t.Setenv("STM_REPO_DIR", tmpRepo)
+	if got := FindLocalRepoDir(); got != tmpRepo {
+		t.Fatalf("expected STM_REPO_DIR %q, got %q", tmpRepo, got)
+	}
+
+	// Default discovery from workspace
+	t.Setenv("STM_REPO_DIR", "")
+	if got := FindLocalRepoDir(); got == "" {
+		t.Fatal("expected FindLocalRepoDir to locate current unified repository")
+	}
+}
+
 func TestFetchLatestManifest(t *testing.T) {
-	// 1. Success case: server returns valid remote manifest
+	t.Setenv("HOME", t.TempDir())
+
+	// 1. Success case: server returns valid remote manifest when STM_MANIFEST_URL is explicitly set
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/fail" {
 			http.Error(w, "not found", http.StatusNotFound)
@@ -75,11 +104,21 @@ func TestFetchLatestManifest(t *testing.T) {
 		t.Errorf("expected remote-manifest, got %+v", m)
 	}
 
-	// 2. Failure case: server returns 404 -> falls back to embedded manifest
+	// 2. Failure case: server returns 404 -> falls back to local/embedded manifest
 	t.Setenv("STM_MANIFEST_URL", server.URL+"/fail")
 	mFallback := FetchLatestManifest()
 	if mFallback == nil || mFallback.Name != "stm-curated-manifest" {
 		t.Errorf("expected fallback to stm-curated-manifest, got %+v", mFallback)
+	}
+
+	// 3. Default case: no STM_MANIFEST_URL -> offline-safe local/embedded manifest
+	t.Setenv("STM_MANIFEST_URL", "")
+	if GetRemoteManifestURL("stable") != "" || GetRemoteManifestURL("edge") != "" {
+		t.Errorf("expected empty default remote manifest URLs in unified local repo")
+	}
+	mDefault := FetchLatestManifest()
+	if mDefault == nil || mDefault.Name != "stm-curated-manifest" {
+		t.Errorf("expected stm-curated-manifest by default, got %+v", mDefault)
 	}
 }
 
@@ -174,14 +213,14 @@ func TestChannelSwitchingAndEdgeManifest(t *testing.T) {
 	if mEdge.Name != "stm-edge-manifest" {
 		t.Errorf("expected edge manifest name 'stm-edge-manifest', got '%s'", mEdge.Name)
 	}
-	if mEdge.Components["slsteam_64"].Version != "v3.0" {
-		t.Errorf("expected slsteam_64 v3.0 in edge manifest, got '%s'", mEdge.Components["slsteam_64"].Version)
+	if mEdge.Components["slsteam_64"].LocalPath != "components/slsteam-moon" {
+		t.Errorf("expected slsteam_64 local_path in edge manifest, got '%s'", mEdge.Components["slsteam_64"].LocalPath)
 	}
-	if mEdge.Components["lumen"].Version != "v2.21" {
-		t.Errorf("expected lumen v2.21 in edge manifest, got '%s'", mEdge.Components["lumen"].Version)
+	if mEdge.Components["lumen"].LocalPath != "components/lumen" {
+		t.Errorf("expected lumen local_path in edge manifest, got '%s'", mEdge.Components["lumen"].LocalPath)
 	}
-	if mEdge.Components["luatools"].Version != "v2.16" {
-		t.Errorf("expected luatools v2.16 in edge manifest, got '%s'", mEdge.Components["luatools"].Version)
+	if mEdge.Components["luatools"].LocalPath != "components/luatools-moon" {
+		t.Errorf("expected luatools local_path in edge manifest, got '%s'", mEdge.Components["luatools"].LocalPath)
 	}
 
 	// Switch back to stable

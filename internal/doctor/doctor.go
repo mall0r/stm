@@ -103,6 +103,12 @@ func RunDoctor() int {
 		ui.Warn(fmt.Sprintf("%sSLSsteam Hook:%s Not installed", ui.Bold, ui.Reset))
 	}
 
+	if failed, reason := steam.CheckSLSsteamLogFailure(home); failed {
+		ui.Warn(fmt.Sprintf("%sSLSsteam Runtime Log:%s Hook aborted on last launch (%s)", ui.Bold, ui.Reset, reason))
+		fmt.Printf("        %s→ Run 'stm install' to rebuild/redeploy matching hooks and refresh patterns.%s\n", ui.Subtext, ui.Reset)
+		issues++
+	}
+
 	for _, pr := range []string{
 		filepath.Join(home, ".local/share/SLSsteam/pattern-refresh"),
 		filepath.Join(home, ".local/share/SLSsteam/bin/pattern-refresh"),

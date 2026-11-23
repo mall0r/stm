@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -17,8 +18,92 @@ var DefaultManifestBytes []byte
 //go:embed manifest-edge.json
 var DefaultEdgeManifestBytes []byte
 
-var DefaultRemoteManifestURL = "https://raw.githubusercontent.com/theroguevigilante/stm/master/manifest.json"
-var DefaultRemoteEdgeManifestURL = "https://raw.githubusercontent.com/theroguevigilante/stm/master/manifest-edge.json"
+// DefaultRepoDir can be injected at build time via:
+//
+//	-ldflags "-X stm/internal/config.DefaultRepoDir=/path/to/stm"
+//
+// so that stm always locates the unified local components/ directory even
+// when executed from ~/.local/bin/stm outside the repository.
+var DefaultRepoDir = ""
+
+// Remote manifest fetching is disabled by default in the unified monorepo build.
+// Set STM_MANIFEST_URL explicitly to fetch a remote manifest.
+var DefaultRemoteManifestURL = ""
+var DefaultRemoteEdgeManifestURL = ""
+
+func hasLocalComponents(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(dir, "components"))
+	return err == nil && fi.IsDir()
+}
+
+func walkUpForComponents(start string) string {
+	if start == "" {
+		return ""
+	}
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return ""
+	}
+	for {
+		if hasLocalComponents(dir) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// FindLocalRepoDir locates the unified stm repository root containing components/.
+// Search order:
+//  1. STM_REPO_DIR environment variable
+//  2. Current working directory (and parents)
+//  3. Running executable directory (and parents)
+//  4. Build-time DefaultRepoDir (-ldflags)
+//  5. Compile-time source tree path (runtime.Caller fallback for local builds)
+func FindLocalRepoDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("STM_REPO_DIR")); envDir != "" {
+		if hasLocalComponents(envDir) {
+			if abs, err := filepath.Abs(envDir); err == nil {
+				return abs
+			}
+			return envDir
+		}
+	}
+
+	if wd, err := os.Getwd(); err == nil {
+		if found := walkUpForComponents(wd); found != "" {
+			return found
+		}
+	}
+
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		if found := walkUpForComponents(filepath.Dir(exe)); found != "" {
+			return found
+		}
+	}
+
+	if DefaultRepoDir != "" && hasLocalComponents(DefaultRepoDir) {
+		return DefaultRepoDir
+	}
+
+	if _, file, _, ok := runtime.Caller(0); ok {
+		candidate := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+		if hasLocalComponents(candidate) {
+			return candidate
+		}
+	}
+
+	return ""
+}
 
 func GetActiveChannel() string {
 	if c := os.Getenv("STM_CHANNEL"); c != "" {
@@ -67,6 +152,7 @@ type Component struct {
 	Version     string `json:"version"`
 	Arch        string `json:"arch"`
 	Upstream    string `json:"upstream,omitempty"`
+	LocalPath   string `json:"local_path,omitempty"`
 	PrimaryURL  string `json:"primary_url,omitempty"`
 	FallbackURL string `json:"fallback_url,omitempty"`
 	SoURL       string `json:"so_url,omitempty"`
@@ -147,6 +233,21 @@ func LoadManifest(channel ...string) (*Manifest, error) {
 		}
 	}
 
+	// Prefer the unified local repository manifest when available so edits
+	// to manifest.json in the workspace take effect without rebuilding stm.
+	if repoDir := FindLocalRepoDir(); repoDir != "" {
+		manifestName := "manifest.json"
+		if ch == "edge" || ch == "bleeding" {
+			manifestName = "manifest-edge.json"
+		}
+		if data, err := os.ReadFile(filepath.Join(repoDir, manifestName)); err == nil {
+			var m Manifest
+			if err := json.Unmarshal(data, &m); err == nil && len(m.Components) > 0 {
+				return &m, nil
+			}
+		}
+	}
+
 	bytesToLoad := DefaultManifestBytes
 	if ch == "edge" || ch == "bleeding" {
 		bytesToLoad = DefaultEdgeManifestBytes
@@ -160,8 +261,8 @@ func LoadManifest(channel ...string) (*Manifest, error) {
 	return &m, nil
 }
 
-// FetchLatestManifest attempts to fetch the latest manifest from GitHub (3s timeout),
-// gracefully falling back to the embedded default if offline or unreachable.
+// FetchLatestManifest loads the local/embedded manifest by default.
+// Only fetches over HTTP if STM_MANIFEST_URL (or DefaultRemoteManifestURL) is explicitly configured.
 func FetchLatestManifest(channel ...string) *Manifest {
 	ch := ""
 	if len(channel) > 0 && channel[0] != "" {

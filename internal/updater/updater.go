@@ -17,6 +17,10 @@ import (
 	"stm/internal/ui"
 )
 
+// ReleaseRepo defines the GitHub repository used for self-updates when running
+// outside a local monorepo checkout.
+var ReleaseRepo = "mall0r/stm"
+
 // CompareVersions compares two semantic version strings (e.g. "v1.1.0", "1.0.0").
 // Returns 1 if v1 > v2, -1 if v1 < v2, and 0 if v1 == v2.
 func CompareVersions(v1, v2 string) int {
@@ -65,7 +69,7 @@ func FetchLatestGitHubReleaseTag(client *http.Client) (string, error) {
 		}
 	}
 
-	resp, err := client.Get("https://github.com/theroguevigilante/stm/releases/latest")
+	resp, err := client.Get(fmt.Sprintf("https://github.com/%s/releases/latest", ReleaseRepo))
 	if err != nil {
 		return "", err
 	}
@@ -167,8 +171,12 @@ func DownloadAndApplyUpdate(downloadURL string, exePath string) error {
 }
 
 // AutoUpdateIfAvailable checks for updates and re-execs the new binary if an update occurs.
+// When running from the local unified repository, remote self-updates are skipped so local builds are never overwritten.
 func AutoUpdateIfAvailable(currentVersion string, manifest *config.Manifest) (bool, error) {
 	if os.Getenv("STM_NO_SELF_UPDATE") == "1" || os.Getenv("STM_ALREADY_UPDATED") == "1" {
+		return false, nil
+	}
+	if config.FindLocalRepoDir() != "" {
 		return false, nil
 	}
 
@@ -183,7 +191,7 @@ func AutoUpdateIfAvailable(currentVersion string, manifest *config.Manifest) (bo
 	if runtime.GOARCH == "386" {
 		target = "stm-linux-i686"
 	}
-	url := fmt.Sprintf("https://github.com/theroguevigilante/stm/releases/latest/download/%s", target)
+	url := fmt.Sprintf("https://github.com/%s/releases/latest/download/%s", ReleaseRepo, target)
 
 	exePath, err := os.Executable()
 	if err == nil {
@@ -207,6 +215,12 @@ func AutoUpdateIfAvailable(currentVersion string, manifest *config.Manifest) (bo
 // RunUpdateCommand manually checks for and applies stm updates.
 func RunUpdateCommand(currentVersion string) error {
 	ui.Header("Steam Tool Manager Updater")
+	if repoDir := config.FindLocalRepoDir(); repoDir != "" {
+		ui.Pass(fmt.Sprintf("Running from unified local repository (%s, v%s)", repoDir, currentVersion))
+		ui.Info("Rebuild locally with 'make install-bin' or './install.sh' to update stm.")
+		return nil
+	}
+
 	manifest := config.FetchLatestManifest()
 
 	hasUpdate, newVer := CheckForUpdate(currentVersion, manifest)
@@ -222,7 +236,7 @@ func RunUpdateCommand(currentVersion string) error {
 	if runtime.GOARCH == "386" {
 		target = "stm-linux-i686"
 	}
-	url := fmt.Sprintf("https://github.com/theroguevigilante/stm/releases/latest/download/%s", target)
+	url := fmt.Sprintf("https://github.com/%s/releases/latest/download/%s", ReleaseRepo, target)
 
 	exePath, err := os.Executable()
 	if err == nil {
