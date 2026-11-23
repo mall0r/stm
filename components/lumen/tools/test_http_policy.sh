@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Integration test for the transport policy of the HTTP shim (src/http_binding.c).
+# Integration test for the transport policy of the HTTP shim (src/http.rs).
 #
 # The shim used to enable redirect following for every request while only
 # restricting the protocol when a caller remembered to pass https_only, and it

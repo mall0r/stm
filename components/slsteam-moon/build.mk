@@ -489,7 +489,7 @@ test-audit-symbols:
 
 test-audit-eh:
 	$(CXX) $(CXXFLAGS) tools/test_audit_eh.cpp -o /tmp/test_audit_eh.so $(LDFLAGS)
-	printf 'int main(void) { return 0; }\n' | $(CC) -x c - -o /tmp/test_audit_eh_main
+	printf 'int main() { return 0; }\n' | $(CXX) -x c++ - -o /tmp/test_audit_eh_main
 	test "$$(LD_AUDIT=/tmp/test_audit_eh.so /tmp/test_audit_eh_main)" = caught
 TIER0_TEST := /tmp/test_audit_tier0
 test-audit-tier0: obj/log.o obj/config.o obj/globals.o obj/filewatcher.o \
@@ -497,8 +497,8 @@ test-audit-tier0: obj/log.o obj/config.o obj/globals.o obj/filewatcher.o \
 		obj/sdk/steam.o obj/sdk/protobufs/steammessages_clientserver_appinfo.pb.o \
 		obj/sdk/protobufs/steammessages_base.pb.o
 	@mkdir -p $(TIER0_TEST)
-	$(CC) -shared -fPIC -DTIER0_LIB tools/test_audit_tier0.c -o $(TIER0_TEST)/libtier0_s.so
-	$(CC) tools/test_audit_tier0.c -L$(TIER0_TEST) -ltier0_s -ldl -o $(TIER0_TEST)/main
+	$(CXX) -shared -fPIC -DTIER0_LIB tools/test_audit_tier0_fixture.cpp -o $(TIER0_TEST)/libtier0_s.so
+	$(CXX) tools/test_audit_tier0_fixture.cpp -L$(TIER0_TEST) -ltier0_s -ldl -o $(TIER0_TEST)/main
 	printf '{ global: la_version; la_preinit; local: *; };\n' > $(TIER0_TEST)/audit.map
 	$(CXX) -O2 -flto=auto -std=c++20 -D_GLIBCXX_USE_CXX11_ABI=0 -fPIC -shared \
 		-I include -isysteminclude tools/test_audit_tier0.cpp \
@@ -511,7 +511,7 @@ test-audit-tier0: obj/log.o obj/config.o obj/globals.o obj/filewatcher.o \
 	cat $(TIER0_TEST)/out.txt
 	test -n "$$(sed -n 's/^main //p' $(TIER0_TEST)/out.txt)"
 	test "$$(sed -n 's/^audit //p' $(TIER0_TEST)/out.txt)" = "$$(sed -n 's/^main //p' $(TIER0_TEST)/out.txt)"
-	printf 'int main(void) { return 0; }\n' | $(CC) -x c - -o $(TIER0_TEST)/main0
+	printf 'int main() { return 0; }\n' | $(CXX) -x c++ - -o $(TIER0_TEST)/main0
 	test "$$(cd $(TIER0_TEST) && LD_LIBRARY_PATH=$(TIER0_TEST) TIER0_TEST_DIR=$(TIER0_TEST) \
 		LD_AUDIT=$(TIER0_TEST)/audit.so ./main0)" = "audit init-failed"
 
