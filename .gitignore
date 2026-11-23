@@ -1,6 +1,7 @@
 # Root binaries & build outputs
 /bin/
 /dist/
+/target/
 *.o
 
 # Component build outputs (recompiled locally via make)
@@ -19,8 +20,8 @@ components/slsteam-moon/tools/ticket-grabber/obj/
 components/slsteam-moon/tools/ticket-grabber/Sentries/
 components/slsteam-moon/tools/ticket-grabber/Tickets/
 components/lumen/bin/
+components/lumen/target/
 components/lumen/session.json
-components/lumen/vendor/_src/
 components/cloudredirect-moon/build/
 components/cloudredirect-moon/build-*/
 components/cloudredirect-moon/dist/

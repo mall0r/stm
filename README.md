@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/mall0r/stm/releases"><img src="https://img.shields.io/github/v/release/mall0r/stm?style=for-the-badge&color=89b4fa&logo=github" alt="Release"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge&color=cba6f7" alt="License: AGPL-3.0"/></a>
-  <a href="https://golang.org"><img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go 1.22+"/></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2021-DEA584?style=for-the-badge&logo=rust" alt="Rust"/></a>
   <a href="https://store.steampowered.com/steamos"><img src="https://img.shields.io/badge/SteamOS%20%7C%20Linux-Verified-a6e3a1?style=for-the-badge&logo=linux" alt="SteamOS Verified"/></a>
   <a href="https://github.com/mall0r/stm/releases"><img src="https://img.shields.io/badge/Arch-x86__64%20%7C%20i686-f38ba8?style=for-the-badge" alt="Architecture"/></a>
 </p>
@@ -22,7 +22,7 @@
 
 Managing Steam extensions on Linux (SLSsteam, Lumen, LuaTools, CloudRedirect) has traditionally meant running fragile shell scripts that break after Steam updates, fail on 32-bit / 64-bit runtime changes, crash Cloud Saves, or cause permission issues on immutable distributions like SteamOS and Bazzite.
 
-**stm** replaces messy bash scripts with a single, statically compiled Go binary that manages the entire lifecycle in user-space (`~/.local`). It handles architecture alignment, remote debugging orchestration, snapshot rollbacks, and self-healing diagnostics.
+**stm** replaces messy bash scripts with a single compiled Rust binary that manages the entire lifecycle in user-space (`~/.local`). It handles architecture alignment, remote debugging orchestration, snapshot rollbacks, and self-healing diagnostics.
 
 ---
 
@@ -64,7 +64,7 @@ Common `Makefile` targets:
 - `make` — compiles `SLSsteam`, 64-bit `CloudRedirect`, `Lumen`, and `bin/stm`.
 - `make install` — builds all components, installs `~/.local/bin/stm`, and runs `stm install`.
 - `make install-bin` — builds and installs only the `stm` CLI binary.
-- `make test` — runs `go vet` and Go unit tests.
+- `make test` — runs Rust workspace unit tests (`cargo test --workspace`).
 - `make test-lumen` — runs Lumen Lua and JS unit tests.
 - `make clean` — cleans build artifacts across all components.
 
@@ -164,10 +164,10 @@ Steam Deck users frequently face issues when modding Steam due to immutable syst
 
 | Path | Language / Build | Description |
 | :--- | :--- | :--- |
-| `cmd/stm` & `internal/` | Go 1.22+ | Core CLI, installer, launcher, doctor, proton overrides, and achievement generator |
+| `crates/stm` | Rust (`Cargo.toml`) | Core CLI, installer, launcher, doctor, proton overrides, and achievement generator |
 | `components/slsteam-moon` | C++ (`build.mk`) | Native 64-bit Steam client hook, pattern refresher, and local achievement service |
-| `components/cloudredirect-moon` | C++ (`CMakeLists.txt`) | 64-bit cloud save & achievement backup interceptor (with embedded 32/64-bit fallbacks in `internal/assets/`) |
-| `components/lumen` | C + Lua 5.4 + JS | Background CDP runtime daemon, Steam UI overlay, and Game Updates / Cloud Saves manager |
+| `components/cloudredirect-moon` | C++ (`CMakeLists.txt`) | 64-bit cloud save & achievement backup interceptor (with embedded 32/64-bit fallbacks in `crates/stm/assets/`) |
+| `components/lumen` | Rust + Lua 5.4 + JS | Background CDP runtime daemon, Steam UI overlay, and Game Updates / Cloud Saves manager |
 | `components/luatools-moon` | Lua + JS (`plugin/`) | LuaTools Steam store/library plugin assets |
 
 ### Integrated 64-bit CloudRedirect Fixes
@@ -233,7 +233,7 @@ stm cheevo 400
 1. Queries achievement definitions (names, localized descriptions, icon hashes, hidden flags) via the official Steam Web API.
 2. Encodes the definitions directly into Valve Binary VDF (`~/.local/share/Steam/appcache/stats/UserGameStatsSchema_<AppID>.bin`).
 3. Creates the initial user stat tracking cache stub (`UserGameStats_<AccountID>_<AppID>.bin`) for all discovered local Steam accounts.
-4. **100% Native & Password-Safe**: Implemented directly in Go. Never prompts for your Steam password, token, or 2FA, and requires zero Python or external virtual environment dependencies.
+4. **100% Native & Password-Safe**: Implemented directly in Rust. Never prompts for your Steam password, token, or 2FA, and requires zero Python or external virtual environment dependencies.
 
 ---
 

@@ -25,15 +25,16 @@ mkdir -p "$BIN_DIR"
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
 
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/go.mod" ] && [ -d "$SCRIPT_DIR/cmd/stm" ]; then
-  if ! command -v go >/dev/null 2>&1; then
-    printf "Error: Go toolchain not found. Install 'go' to build stm locally from %s.\n" "$SCRIPT_DIR" >&2
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ] && [ -d "$SCRIPT_DIR/crates/stm" ]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    printf "Error: Rust/Cargo toolchain not found. Install 'cargo' to build stm locally from %s.\n" "$SCRIPT_DIR" >&2
     exit 1
   fi
   printf "Building Steam Tool Manager (stm) locally from %s...\n" "$SCRIPT_DIR"
   (
     cd "$SCRIPT_DIR"
-    go build -ldflags "-s -w -X stm/internal/config.DefaultRepoDir=$SCRIPT_DIR" -o "$DEST" ./cmd/stm
+    STM_DEFAULT_REPO_DIR="$SCRIPT_DIR" cargo build --release -p stm
+    install -m 0755 "$SCRIPT_DIR/target/release/stm" "$DEST"
   )
 else
   URL="https://github.com/mall0r/stm/releases/latest/download/$TARGET"
@@ -54,10 +55,10 @@ printf "Successfully installed stm to %s\n" "$DEST"
 # 1. Automatically configure systemd user session & Gamescope environment
 ENV_DIR="$HOME/.config/environment.d"
 mkdir -p "$ENV_DIR"
-cat > "$ENV_DIR/60-stm.conf" << 'EOF'
+cat > "$ENV_DIR/60-stm.conf" << 'EOF2'
 # Managed by stm (Steam Tool Manager)
 PATH=${HOME}/.local/bin:${PATH}
-EOF
+EOF2
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   systemctl --user import-environment PATH >/dev/null 2>&1 || true
 fi

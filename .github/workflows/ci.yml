@@ -15,25 +15,27 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-          check-latest: true
-
-      - name: Go Vet
-        run: go vet ./...
-
-      - name: Run Unit Tests with Coverage
-        run: go test -v -cover -count=1 ./...
-
-      - name: Build Static Linux Binaries (64-bit and 32-bit)
+      - name: Install System Dependencies
         run: |
-          mkdir -p bin
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/stm cmd/stm/main.go
-          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -ldflags="-s -w" -o bin/stm-linux-i686 cmd/stm/main.go
-          chmod +x bin/stm bin/stm-linux-i686
-          file bin/stm bin/stm-linux-i686
+          sudo apt-get update
+          sudo apt-get install -y pkg-config liblua5.4-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust Workspace Tests
+        run: cargo test --workspace
+
+      - name: Build Release Binaries (stm & lumen)
+        run: |
+          cargo build --release --workspace
+          mkdir -p bin components/lumen/bin
+          install -m 0755 target/release/stm bin/stm
+          install -m 0755 target/release/lumen components/lumen/bin/lumen
+          file bin/stm components/lumen/bin/lumen
+
+      - name: Run Lumen Unit Tests
+        run: make test-lumen
 
       - name: Verify Binary Execution
         run: |

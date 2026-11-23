@@ -622,8 +622,3 @@ public licenses.
 Creative Commons may be contacted at creativecommons.org.
 ```
 
-## Lumen Vendored Lua Modules (`components/lumen/vendor`)
-
-- **LuaSocket** (MIT License)
-- **lua-cjson** (MIT License)
-- **LuaFileSystem** (MIT License)

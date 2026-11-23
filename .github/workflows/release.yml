@@ -17,25 +17,30 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config liblua5.4-dev gcc-multilib
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version: '1.22'
-          check-latest: true
+          targets: x86_64-unknown-linux-gnu,i686-unknown-linux-gnu
 
-      - name: Run Tests
-        run: go test -count=1 ./...
+      - name: Run Workspace Tests
+        run: cargo test --workspace
 
-      - name: Build Static Binaries & Checksums
+      - name: Build Release Binaries & Checksums
         run: |
           mkdir -p dist
           # 1. 64-bit x86 (Steam Deck & standard PCs)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/stm-linux-amd64 cmd/stm/main.go
+          cargo build --release -p stm --target x86_64-unknown-linux-gnu
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/stm dist/stm-linux-amd64
 
           # 2. 32-bit x86 (i686)
-          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -ldflags="-s -w" -o dist/stm-linux-i686 cmd/stm/main.go
+          cargo build --release -p stm --target i686-unknown-linux-gnu
+          install -m 0755 target/i686-unknown-linux-gnu/release/stm dist/stm-linux-i686
 
-          chmod +x dist/stm-linux-*
           cd dist
           sha256sum stm-linux-* > SHA256SUMS
           cd ..
