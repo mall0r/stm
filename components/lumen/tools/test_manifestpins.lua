@@ -811,25 +811,36 @@ do
   eq(reopened_by_id[638511].kind, "base",
     "build cache: depot classification survives appinfo invalidation")
 
-  -- a game whose depots have NO archived manifests is omitted (nothing to pin;
-  -- avoids an empty list serializing as {} and breaking the frontend)
+  -- A real game whose depots have NO archived manifests yet (e.g. added via
+  -- LuaTools before downloading or after a depotcache cleanup) still appears
+  -- with its non-shared content depots so Game Updates matches LuaTools' list.
   local lf2 = assert(io.open(stplug .. "/555.lua", "wb"))
   lf2:write('addappid(555)\naddappid(556,0,"k")\n'); lf2:close()
   local games2 = mp.build_games(ctx)
-  local has555 = false
-  for _, gg in ipairs(games2) do if gg.appid == 555 then has555 = true end end
-  check(not has555, "build: game with no archived versions is omitted")
+  local g555
+  for _, gg in ipairs(games2) do if gg.appid == 555 then g555 = gg end end
+  check(g555 ~= nil, "build: game with no archived versions still appears")
+  eq(g555 and #g555.depots, 1, "build: unarchived game exposes its declared content depot")
+  eq(g555 and g555.depots[1].depot, 556, "build: unarchived game depot id")
+  eq(g555 and #g555.depots[1].versions, 0, "build: unarchived game depot has empty versions")
 
   -- Steam tools / runtimes / redistributables are NOT games: even with a .lua +
   -- an archived manifest they must be dropped from the main list (same as the
-  -- Steamworks redistributables). Here the redistributables app (228980).
+  -- Steamworks redistributables). Here the redistributables app (228980), plus
+  -- a synthetic shared-only entry (557) with no game content depots.
   local lf3 = assert(io.open(stplug .. "/228980.lua", "wb"))
   lf3:write('addappid(228980)\naddappid(228990,0,"k")\n'); lf3:close()
+  local lf4 = assert(io.open(stplug .. "/557.lua", "wb"))
+  lf4:write('addappid(557)\naddappid(228990,0,"k")\n'); lf4:close()
   write_manifest(mans, 228990, "abc123", 123)
   local games3 = mp.build_games(ctx)
-  local hasTool = false
-  for _, gg in ipairs(games3) do if gg.appid == 228980 then hasTool = true end end
+  local hasTool, hasSharedOnly = false, false
+  for _, gg in ipairs(games3) do
+    if gg.appid == 228980 then hasTool = true end
+    if gg.appid == 557 then hasSharedOnly = true end
+  end
   check(not hasTool, "build: a Steam tool app (228980) is omitted from the list")
+  check(not hasSharedOnly, "build: shared-only app (557) is omitted from the list")
 
   -- Fresh install: no config/stplug-in dir at all. build_games must return an
   -- empty list (the tab shows its empty state), NOT throw "cannot open ...
@@ -841,13 +852,13 @@ do
   check(ok_fresh and #games_fresh == 0, "build: missing stplug-in dir yields no games")
 
   -- Game added (stplug-in has .lua files) but nothing archived yet: the
-  -- manifests dir doesn't exist. build_games must not throw; every game has no
-  -- archived versions so the list is empty. clear_manifests must also be safe.
+  -- manifests dir doesn't exist. build_games must not throw and still lists
+  -- added non-tool games with empty version lists. clear_manifests must be safe.
   local nomans = { config_path = cfg, stplug_dir = stplug,
                    manifests_dir = root .. "/no-manifests-here", steam_root = root }
   local ok_nm, games_nm = pcall(mp.build_games, nomans)
   check(ok_nm, "build: missing manifests dir does not throw")
-  check(ok_nm and #games_nm == 0, "build: missing manifests dir yields no games")
+  check(ok_nm and #games_nm == 2, "build: missing manifests dir still lists added non-tool games")
   check(pcall(mp.clear_manifests_rpc, nomans), "clear: missing manifests dir does not throw")
 
   -- locking the game must pin only real content depots, NEVER the workshop depot
@@ -1821,6 +1832,79 @@ do
   acf:close()
   check(mp.recommended_build_ready(ctx, 700) == true,
     "build-specific: ready once the installed depot matches the pin")
+  os.execute("rm -rf '" .. root .. "'")
+end
+
+-- depotcache discovery, pin archiving, and shared-only manifest isolation
+do
+  local function mkdir(p) os.execute("mkdir -p '" .. p .. "'") end
+  local function exists(p) local f = io.open(p, "rb"); if f then f:close(); return true end return false end
+  local function write_manifest(dir, depot, gid, ct)
+    local pb = "\x08" .. varint(depot) .. "\x18" .. varint(ct)
+    local block = "\xBE\x12\x48\x1F" .. string.pack("<I4", #pb) .. pb
+    local f = assert(io.open(dir .. "/" .. depot .. "_" .. gid .. ".manifest", "wb"))
+    f:write(string.rep("\0", 32) .. block); f:close()
+  end
+
+  local root = os.tmpname(); os.remove(root); mkdir(root)
+  local stplug = root .. "/stplug-in"; mkdir(stplug)
+  local mans = root .. "/manifests"; mkdir(mans)
+  local depotcache = root .. "/depotcache"; mkdir(depotcache)
+  local cache = root .. "/cache"; mkdir(cache)
+  mkdir(root .. "/steamapps")
+  local cfg = root .. "/config.yaml"
+  local cf = assert(io.open(cfg, "wb")); cf:write("LogLevel: 2\n"); cf:close()
+
+  -- Game 810: manifest exists ONLY in Steam's depotcache (not in manifests_dir),
+  -- plus a duplicate gid in manifests_dir to verify deduplication prefers manifests_dir.
+  local lf1 = assert(io.open(stplug .. "/810.lua", "wb"))
+  lf1:write('addappid(810)\naddappid(811,1,"' .. string.rep("a", 64) .. '")\n'); lf1:close()
+  write_manifest(depotcache, 811, "1001", 1699913700)
+  write_manifest(depotcache, 811, "1002", 1700000200)
+  write_manifest(mans, 811, "1002", 1700000250)
+
+  -- Game 820: only archived manifest is a shared redistributable (228990).
+  -- It must still appear with its non-shared base depot 821 and NEVER select
+  -- 228990 as historyDepot.
+  local lf2 = assert(io.open(stplug .. "/820.lua", "wb"))
+  lf2:write('addappid(820)\naddappid(821,1,"' .. string.rep("b", 64) .. '")\naddappid(228990,0,"k")\n'); lf2:close()
+  write_manifest(mans, 228990, "9999", 1361145600)
+  local ai = assert(io.open(cache .. "/picsbuffer_820.bin", "wb"))
+  ai:write('"appinfo" { "common" { "name" "SharedOnlyTest" "oslist" "windows" } "depots" { "821" { "config" { "oslist" "windows" } "manifests" { "public" { "size" "1000" } } } "228990" { "sharedinstall" "1" } } }')
+  ai:close()
+
+  local ctx = {
+    config_path = cfg, stplug_dir = stplug, manifests_dir = mans,
+    depotcache_dir = depotcache, cache_dir = cache, steam_root = root,
+  }
+  local games = mp.build_games(ctx)
+  local g810, g820
+  for _, g in ipairs(games) do
+    if g.appid == 810 then g810 = g
+    elseif g.appid == 820 then g820 = g end
+  end
+  check(g810 ~= nil, "depotcache: game with manifests in depotcache is discovered")
+  eq(g810 and #g810.depots[1].versions, 2, "depotcache: merges manifests_dir and depotcache without duplicates")
+  eq(g810 and g810.depots[1].versions[1].gid, "1002", "depotcache: newest version first")
+  eq(g810 and g810.depots[1].versions[1].date, 1700000250, "depotcache: manifests_dir copy wins on duplicate gid")
+  eq(g810 and g810.depots[1].versions[2].gid, "1001", "depotcache: depotcache-only manifest included")
+
+  -- Pinning a depotcache-only build archives it into manifests_dir so Steam's
+  -- depotcache cleanup cannot delete the pinned manifest.
+  check(not exists(mans .. "/811_1001.manifest"), "depotcache: 1001 not in manifests_dir before pin")
+  local pin_res = json.decode(mp.set_game_pin_rpc(ctx, json.encode({ appid = 810, gid = "1001" })))
+  eq(pin_res.success, true, "depotcache: set_game_pin succeeds on depotcache-only manifest")
+  check(exists(mans .. "/811_1001.manifest"), "depotcache: set_game_pin archives manifest into manifests_dir")
+
+  -- Same for SetDlcPin with another depotcache-only manifest.
+  write_manifest(depotcache, 811, "1003", 1700000300)
+  local dlc_res = json.decode(mp.set_dlc_pin_rpc(ctx, json.encode({ appid = 810, depot = 811, gid = "1003" })))
+  eq(dlc_res.success, true, "depotcache: set_dlc_pin succeeds on depotcache-only manifest")
+  check(exists(mans .. "/811_1003.manifest"), "depotcache: set_dlc_pin archives manifest into manifests_dir")
+
+  -- Game 820 must appear with base depot 821 as historyDepot (not shared 228990).
+  check(g820 ~= nil, "shared-only-archive: game with only shared manifest still appears")
+  eq(g820 and g820.historyDepot, 821, "shared-only-archive: historyDepot picks base depot, never shared 228990")
   os.execute("rm -rf '" .. root .. "'")
 end
 

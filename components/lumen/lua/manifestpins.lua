@@ -1155,6 +1155,7 @@ function mp.default_ctx(getenv)
     config_path = cfg_dir and (cfg_dir .. "/config.yaml") or nil,
     stplug_dir = root and (root .. "/config/stplug-in") or nil,
     manifests_dir = cfg_dir and (cfg_dir .. "/manifests") or nil,
+    depotcache_dir = root and (root .. "/depotcache") or nil,
     cache_dir = cfg_dir and (cfg_dir .. "/cache") or nil,
     metadata_cache_dir = (h ~= "" and (h .. "/.local/share/Lumen/cache/game-updates")) or nil,
     imports_path = cfg_dir and (cfg_dir .. "/lumen_lua_imports.txt") or nil,
@@ -1667,24 +1668,62 @@ function mp.index_manifest_names(names)
   return by_depot
 end
 
--- Read archived versions only for one requested depot. Directory enumeration
--- is supplied by the one-pass index above; manifest bytes stay lazy so files
--- belonging to unrelated games are never opened.
-local function archived_versions(manifests_dir, depot, manifest_index)
+-- Read archived versions only for one requested depot from both SLSsteam's
+-- persistent manifests_dir and Steam's depotcache_dir (deduplicated by gid,
+-- preferring manifests_dir). Directory enumeration is supplied by the one-pass
+-- indexes above; manifest bytes stay lazy so unrelated files are never opened.
+local function archived_versions(manifests_dir, depot, manifest_index, depotcache_dir, depotcache_index)
   local versions = {}
-  if not manifests_dir then return versions end
-  for _, entry in ipairs((manifest_index and manifest_index[depot]) or {}) do
-    local bytes = read_file(manifests_dir .. "/" .. entry.name)
-    local ct = bytes and mp.creation_time_from_bytes(bytes) or nil
-    versions[#versions + 1] = {
-      gid = entry.gid, date = ct or 0, size = bytes and #bytes or 0,
-    }
+  local seen = {}
+  local function append_from(dir, index)
+    if not dir or not index then return end
+    for _, entry in ipairs(index[depot] or {}) do
+      if not seen[entry.gid] then
+        seen[entry.gid] = true
+        local bytes = read_file(dir .. "/" .. entry.name)
+        local ct = bytes and mp.creation_time_from_bytes(bytes) or nil
+        versions[#versions + 1] = {
+          gid = entry.gid, date = ct or 0, size = bytes and #bytes or 0,
+        }
+      end
+    end
   end
+  append_from(manifests_dir, manifest_index)
+  append_from(depotcache_dir, depotcache_index)
   return versions
 end
 
+local function mkdir_p(path)
+  if not path or path == "" then return false end
+  return os.execute("mkdir -p -- " .. shell_quote(path) .. " 2>/dev/null") == true
+end
+
+local function resolved_depotcache_dir(ctx)
+  if ctx.depotcache_dir then return ctx.depotcache_dir end
+  if ctx.steam_root then return ctx.steam_root .. "/depotcache" end
+  return nil
+end
+
+-- If a pinned manifest currently exists only in Steam's depotcache, copy it
+-- into SLSsteam's persistent manifests_dir so Steam's depotcache cleanup cannot
+-- remove a user-pinned build.
+local function archive_manifest_from_depotcache(ctx, depot, gid)
+  if not ctx or not ctx.manifests_dir then return end
+  local name = tostring(depot) .. "_" .. tostring(gid) .. ".manifest"
+  local dst = ctx.manifests_dir .. "/" .. name
+  local existing = io.open(dst, "rb")
+  if existing then existing:close(); return end
+  local dc = resolved_depotcache_dir(ctx)
+  if not dc then return end
+  local bytes = read_file(dc .. "/" .. name)
+  if not bytes or #bytes == 0 then return end
+  if mkdir_p(ctx.manifests_dir) then
+    write_plain_atomic(dst, bytes)
+  end
+end
+
 -- build_games(ctx) -> array of games.
--- ctx: { config_path, stplug_dir, manifests_dir, steam_root }.
+-- ctx: { config_path, stplug_dir, manifests_dir, depotcache_dir, steam_root }.
 function mp.build_games(ctx)
   ctx = ctx or mp.default_ctx()
   local pins = mp.parse_pins(read_file(ctx.config_path) or "")
@@ -1693,6 +1732,10 @@ function mp.build_games(ctx)
   local manifest_names = ctx.list_manifest_names
     and ctx.list_manifest_names(ctx.manifests_dir) or list_dir(ctx.manifests_dir)
   local manifest_index = mp.index_manifest_names(manifest_names)
+  local depotcache_dir = resolved_depotcache_dir(ctx)
+  local depotcache_names = ctx.list_depotcache_names
+    and ctx.list_depotcache_names(depotcache_dir) or list_dir(depotcache_dir)
+  local depotcache_index = mp.index_manifest_names(depotcache_names)
 
   -- enumerate <appid>.lua in stplug-in
   local lua_files = {}
@@ -1723,17 +1766,8 @@ function mp.build_games(ctx)
         local appPins = pins[appid] or { locked = false, depots = {} }
         local has_workshop = app_has_workshop(ctx.steam_root, appid, roots)
 
-        local depots = {}
-        for depot, info in pairs(parsed.depots) do
-        local versions = archived_versions(ctx.manifests_dir, depot, manifest_index)
-        if #versions > 0 then
-          for _, v in ipairs(versions) do
-            v.fromLuaTools = (info.manifestid ~= nil and v.gid == info.manifestid)
-            v.installed = (installed[depot] ~= nil and v.gid == installed[depot])
-            v.pinned = (appPins.depots[depot] ~= nil and v.gid == appPins.depots[depot])
-          end
-          table.sort(versions, function(a, b) return (a.date or 0) > (b.date or 0) end)
-          depots[#depots + 1] = {
+        local function make_depot_entry(depot, info, versions)
+          return {
             depot = depot,
             name = mp.tool_name(depot),
             kind = appinfo.depots[depot] and appinfo.depots[depot].kind or nil,
@@ -1747,48 +1781,87 @@ function mp.build_games(ctx)
             versions = versions,
           }
         end
-      end
-      table.sort(depots, function(a, b) return a.depot < b.depot end)
 
-      -- The Steamworks Common Redistributables app (and any pure-runtime entry)
-      -- has a .lua too, so it surfaces here — but every one of its depots is a
-      -- shared runtime depot. It's not a real game (a single ancient "build",
-      -- nothing meaningful to pin), so showing it as a top-level card is
-      -- inconsistent. Drop a game whose depots are ALL shared; a real game always
-      -- has at least one non-shared content depot.
-      local all_shared = #depots > 0
-      for _, d in ipairs(depots) do
-        if not d.shared then all_shared = false; break end
-      end
-
-      -- Skip games with no archived versions at all: there's nothing to show or
-      -- pin, and an empty depot list would serialize as `{}` (not `[]`) and trip
-      -- the frontend. (Also keeps the list clean after a manifest purge.)
-      if #depots > 0 and not all_shared then
-        local available_depots = {}
-        for _, depot in ipairs(depots) do available_depots[depot.depot] = true end
-        local is_synthetic = false
-        if appid and ctx.cache_dir then
-          local sf = io.open(ctx.cache_dir .. "/synthetic_" .. appid, "r")
-          if sf then
-            sf:close()
-            is_synthetic = true
+        local depots = {}
+        local seen_depot = {}
+        local has_nonshared_archived = false
+        for depot, info in pairs(parsed.depots) do
+          local versions = archived_versions(
+            ctx.manifests_dir, depot, manifest_index, depotcache_dir, depotcache_index)
+          if #versions > 0 then
+            for _, v in ipairs(versions) do
+              v.fromLuaTools = (info.manifestid ~= nil and v.gid == info.manifestid)
+              v.installed = (installed[depot] ~= nil and v.gid == installed[depot])
+              v.pinned = (appPins.depots[depot] ~= nil and v.gid == appPins.depots[depot])
+            end
+            table.sort(versions, function(a, b) return (a.date or 0) > (b.date or 0) end)
+            local entry = make_depot_entry(depot, info, versions)
+            depots[#depots + 1] = entry
+            seen_depot[depot] = true
+            if not entry.shared then has_nonshared_archived = true end
           end
         end
 
-        games[#games + 1] = {
-          appid = appid,
-          name = appinfo.name,
-          historyDepot = mp.select_history_depot(appinfo.depots, installed, available_depots),
-          metadataAvailable = appinfo.available,
-          locked = appPins.locked or false,
-          offline = is_game_offline(appid),
-          depots = depots,
-          dlc_appids = parsed.dlc_appids,
-          fromLuaFile = imports[appid] == true,
-          synthetic = is_synthetic,
-        }
-      end
+        -- Include non-shared content depots declared in <appid>.lua even when
+        -- no manifest has been archived locally yet (e.g. added via LuaTools
+        -- before downloading, or after a depotcache cleanup), so added games
+        -- still appear in Lumen's Game Updates tab alongside LuaTools' list.
+        if not has_nonshared_archived then
+          for depot, info in pairs(parsed.depots) do
+            if not seen_depot[depot] and not mp.is_shared_depot(depot) then
+              depots[#depots + 1] = make_depot_entry(depot, info, {})
+              seen_depot[depot] = true
+            end
+          end
+        end
+
+        table.sort(depots, function(a, b) return a.depot < b.depot end)
+
+        -- Drop pure-runtime entries whose depots are ALL shared (e.g. Steamworks
+        -- Common Redistributables); a real game has at least one content depot.
+        local all_shared = #depots > 0
+        for _, d in ipairs(depots) do
+          if not d.shared then all_shared = false; break end
+        end
+
+        if #depots > 0 and not all_shared then
+          local available_depots = {}
+          local has_versioned_depot = false
+          for _, depot in ipairs(depots) do
+            if #depot.versions > 0 and not depot.shared then
+              available_depots[depot.depot] = true
+              has_versioned_depot = true
+            end
+          end
+          if not has_versioned_depot then
+            for _, depot in ipairs(depots) do
+              if not depot.shared then
+                available_depots[depot.depot] = true
+              end
+            end
+          end
+          local is_synthetic = false
+          if appid and ctx.cache_dir then
+            local sf = io.open(ctx.cache_dir .. "/synthetic_" .. appid, "r")
+            if sf then
+              sf:close()
+              is_synthetic = true
+            end
+          end
+
+          games[#games + 1] = {
+            appid = appid,
+            name = appinfo.name,
+            historyDepot = mp.select_history_depot(appinfo.depots, installed, available_depots),
+            metadataAvailable = appinfo.available,
+            locked = appPins.locked or false,
+            offline = is_game_offline(appid),
+            depots = depots,
+            dlc_appids = parsed.dlc_appids,
+            fromLuaFile = imports[appid] == true,
+            synthetic = is_synthetic,
+          }
+        end
       end
     end
   end
@@ -1917,10 +1990,6 @@ local IMPORT_MAX_CHUNK = 256 * 1024
 local IMPORT_MAX_ARCHIVE_ENTRIES = 8192
 local IMPORT_MAX_ENTRIES = 4096
 
-local function mkdir_p(path)
-  if not path or path == "" then return false end
-  return os.execute("mkdir -p -- " .. shell_quote(path) .. " 2>/dev/null") == true
-end
 
 local function import_session_dir(ctx, session)
   if type(session) ~= "string" or not session:match("^[a-z0-9]+$") then return nil end
@@ -2517,6 +2586,9 @@ function mp.set_game_pin_rpc(ctx, json_str)
   local depot_gids = mp.select_as_of(versions_by_depot, mp.end_of_day(T))
   if next(depot_gids) == nil then return err("no archived build at or before that date") end
 
+  for depot, gid in pairs(depot_gids) do
+    archive_manifest_from_depotcache(ctx, depot, gid)
+  end
   local pins = mp.parse_pins(read_file(ctx.config_path) or "")
   mp.set_game_pin(pins, appid, depot_gids)
   local wok, werr = write_pins(ctx.config_path, pins)
@@ -2535,6 +2607,7 @@ function mp.set_dlc_pin_rpc(ctx, json_str)
   if not appid or not depot or not gid then
     return err("bad request")
   end
+  archive_manifest_from_depotcache(ctx, depot, gid)
   local pins = mp.parse_pins(read_file(ctx.config_path) or "")
   mp.set_dlc_pin(pins, appid, depot, gid)
   local wok, werr = write_pins(ctx.config_path, pins)
