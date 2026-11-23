@@ -1,0 +1,160 @@
+diff --git a/src/platform/linux/cloud_hooks.cpp b/src/platform/linux/cloud_hooks.cpp
+index ab8694b..62d4a64 100644
+--- a/src/platform/linux/cloud_hooks.cpp
++++ b/src/platform/linux/cloud_hooks.cpp
+@@ -218,6 +218,37 @@ static void* ScanForPattern(void* base, size_t size, const uint8_t* pattern, siz
+ }
+ 
+ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclientSize) {
++#if defined(__x86_64__) || defined(_M_X64)
++    // 64-bit SerializeToArray (SerializeWithCachedSizesToArray) signature in steamclient.so:
++    // 48 83 ec 18 48 8b 07 48 89 74 24 08 48 89 3c 24 ff 50 50 48
++    // sub $0x18,%rsp; mov (%rdi),%rax; mov %rsi,0x8(%rsp); mov %rdi,(%rsp); call *0x50(%rax)
++    static const uint8_t kSerializeSig64[] = {
++        0x48, 0x83, 0xEC, 0x18, 0x48, 0x8B, 0x07, 0x48, 0x89, 0x74, 0x24, 0x08,
++        0x48, 0x89, 0x3C, 0x24, 0xFF, 0x50, 0x50, 0x48
++    };
++    void* serializeFound = ScanForPattern(steamclientBase, steamclientSize, kSerializeSig64, sizeof(kSerializeSig64));
++    if (serializeFound) {
++        g_serializeToArray = (SerializeToArray_t)serializeFound;
++        LOG("[Hook] Found 64-bit SerializeToArray at %p", serializeFound);
++    } else {
++        LOG("[Hook] ERROR: 64-bit SerializeToArray not found by signature");
++    }
++
++    // 64-bit ParseFromArray signature in steamclient.so:
++    // 41 55 41 54 55 48 63 ea 48 85 ed 79
++    static const uint8_t kParseSig64[] = {
++        0x41, 0x55, 0x41, 0x54, 0x55, 0x48, 0x63, 0xEA, 0x48, 0x85, 0xED, 0x79
++    };
++    void* parseFound = ScanForPattern(steamclientBase, steamclientSize, kParseSig64, sizeof(kParseSig64));
++    if (parseFound) {
++        g_parseFromArray = (ParseFromArray_t)parseFound;
++        LOG("[Hook] Found 64-bit ParseFromArray at %p", parseFound);
++    } else {
++        LOG("[Hook] ERROR: 64-bit ParseFromArray not found by signature");
++    }
++
++    return g_serializeToArray != nullptr && g_parseFromArray != nullptr;
++#else
+     // Find SerializeToArray by its unique 16-byte signature
+     void* serialize = ScanForPattern(steamclientBase, steamclientSize, kSerializeSig, sizeof(kSerializeSig));
+     if (serialize) {
+@@ -252,24 +283,31 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
+     }
+ 
+     return g_serializeToArray != nullptr && g_parseFromArray != nullptr;
++#endif
+ }
+ 
+ static std::vector<uint8_t> SerializeMessage(void* msg) {
+     if (!msg || !g_serializeToArray) return {};
+ 
+-    // vtable[9] = ByteSizeLong (offset +36 on 32-bit)
+-    uint32_t* vtable = *(uint32_t**)msg;
++    void** vtable = *(void***)msg;
+     if (!vtable || !vtable[9]) return {};
+-    using ByteSizeFn = int(__attribute__((cdecl)) *)(void*);
++
+     ProtoCrashGuard guard;
+     int sig = sigsetjmp(g_protoJmpBuf, 1);
+     if (sig != 0) {
+-        LOG("[Hook] SerializeToArray helper crashed with signal %d", sig);
++        LOG("[Hook] SerializeToArray crashed with signal %d", sig);
+         return {};
+     }
+ 
+-    int size = ((ByteSizeFn)vtable[9])(msg);
+-    if (size <= 0 || size > 64 * 1024 * 1024) return {};
++#if defined(__x86_64__) || defined(_M_X64)
++    using ByteSizeFn = size_t(*)(void*);
++    size_t size = ((ByteSizeFn)vtable[9])(msg);
++#else
++    using ByteSizeFn = int(__attribute__((cdecl)) *)(void*);
++    size_t size = (size_t)((ByteSizeFn)vtable[9])(msg);
++#endif
++
++    if (size == 0 || size > 64 * 1024 * 1024) return {};
+ 
+     std::vector<uint8_t> buf(size);
+     g_serializeToArray(msg, buf.data());
+diff --git a/src/platform/linux/init.cpp b/src/platform/linux/init.cpp
+index a968fc9..2ffa661 100644
+--- a/src/platform/linux/init.cpp
++++ b/src/platform/linux/init.cpp
+@@ -280,6 +280,9 @@ static void DoInit()
+     DebugLog("[CR] DoInit: initializing KV injector\n");
+     SteamKvInjector::Init();
+ 
++    // Clean ourselves from LD_PRELOAD so games launched by Steam don't inherit it
++    CleanLdPreload();
++
+     g_initialized.store(true, std::memory_order_release);
+     DebugLog("[CR] DoInit: SUCCESS\n");
+     Log::Info("CloudRedirect initialized successfully (all hooks active)");
+@@ -622,15 +625,35 @@ static void* DeferredInitThread(void*)
+ 
+ 
+ 
++static bool IsShellOrHelper() {
++    char exe[1024] = {};
++    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
++    if (len <= 0) return false;
++    exe[len] = '\0';
++    const char* base = strrchr(exe, '/');
++    base = base ? base + 1 : exe;
++    if (strcmp(base, "bash") == 0 || strcmp(base, "sh") == 0 ||
++        strcmp(base, "dash") == 0 || strcmp(base, "zsh") == 0 ||
++        strcmp(base, "python") == 0 || strcmp(base, "python3") == 0 ||
++        strstr(base, "srt-") != nullptr || strstr(base, "pv-") != nullptr ||
++        strstr(base, "bwrap") != nullptr) {
++        return true;
++    }
++    return false;
++}
++
+ __attribute__((constructor))
+ static void OnLoad()
+ {
++    if (IsShellOrHelper())
++        return;
++
+     std::string proc = GetProcessName();
+     if (proc != "steam" && !SteamclientMapped())
+         return;
+ 
+-    // Clean ourselves from LD_PRELOAD so child processes don't inherit us
+-    CleanLdPreload();
++    // Do NOT clean LD_PRELOAD here so pressure-vessel/container supervisor inherits it.
++    // CleanLdPreload() will be called once steamclient.so is mapped in DoInit().
+ 
+     EnsureLogInit();
+     DebugLog("[CR] OnLoad: target process (steam), spawning deferred init thread\n");
+diff --git a/src/platform/linux/vtable_hook.cpp b/src/platform/linux/vtable_hook.cpp
+index 861261e..63a41bc 100644
+--- a/src/platform/linux/vtable_hook.cpp
++++ b/src/platform/linux/vtable_hook.cpp
+@@ -520,6 +520,15 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
+ 
+     const uint8_t* p = reinterpret_cast<const uint8_t*>(fn);
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++    // 64-bit SysV ABI: BIsCloudEnabledForApp(appId)
++    // Slot 24: prologue starts with `test %esi,%esi; push %r12; push %rbp` (85 F6 41 54 55)
++    if (slotIndex == 24)
++        return true;
++    if (p[0] == 0x85 && p[1] == 0xF6 && p[2] == 0x41 && p[3] == 0x54 && p[4] == 0x55)
++        return true;
++    return false;
++#else
+     // Pattern A (older builds): args passed via esp offsets
+     //   +0:  55 57 56 53 E8 ?? ?? ?? ??  (push ebp/edi/esi/ebx + call PIC thunk)
+     //   +9:  81 C3 ?? ?? ?? ??          (add ebx, imm32)
+@@ -550,6 +559,7 @@ static bool IsLikelyAppCloudEnabledSlot(void** vtable, size_t slotIndex, uintptr
+         return true;
+ 
+     return false;
++#endif
+ }
+ 
+ static size_t ResolveCloudEnabledSlot(void** vtable, uintptr_t steamBase, size_t steamSize)

@@ -1,0 +1,55 @@
+{
+  "schema_version": "2.0",
+  "name": "stm-edge-manifest",
+  "channel": "edge",
+  "updated_at": "2026-11-23",
+  "latest_stm_version": "v2.0.0",
+  "components": {
+    "slsteam_64": {
+      "version": "v3.0",
+      "arch": "64",
+      "upstream": "swwayps/slsteam-moon",
+      "primary_url": "https://github.com/swwayps/slsteam-moon/releases/download/v3.0/slsteam-moon-linux-3.0-lumen.zip",
+      "fallback_url": "https://github.com/Rafie-kun/slsteam-moon/releases/download/v3.0/slsteam-moon-linux-3.0-lumen.zip",
+      "sha256": "f65d3798576d9b21b5516ca1827a846b0b80227aa911470ee2a675b218ef707c"
+    },
+    "slsteam_32": {
+      "version": "v2.9",
+      "arch": "32",
+      "upstream": "swwayps/slsteam-moon",
+      "primary_url": "https://github.com/swwayps/slsteam-moon/releases/download/v2.9/slsteam-moon-linux-2.9-lumen.zip",
+      "fallback_url": "https://github.com/Rafie-kun/slsteam-moon/releases/download/v2.9/slsteam-moon-linux-2.9-lumen.zip",
+      "sha256": "c05d2328c9902673295cd76c2e299dc853ab760fd470d67d15377e5c10995c72"
+    },
+    "cloudredirect_64": {
+      "version": "v2.6.x",
+      "arch": "64",
+      "upstream": "swwayps/cloudredirect-moon",
+      "so_url": "https://raw.githubusercontent.com/swwayps/cloudredirect-moon/master/x86_64/cloud_redirect.so",
+      "cli_url": "https://raw.githubusercontent.com/swwayps/cloudredirect-moon/master/x86_64/cloud_redirect_cli"
+    },
+    "cloudredirect_32": {
+      "version": "2.6.x",
+      "arch": "32",
+      "upstream": "swwayps/cloudredirect-moon",
+      "so_url": "https://raw.githubusercontent.com/swwayps/cloudredirect-moon/master/cloud_redirect.so",
+      "cli_url": "https://raw.githubusercontent.com/swwayps/cloudredirect-moon/master/cloud_redirect_cli"
+    },
+    "lumen": {
+      "version": "v2.21",
+      "arch": "64",
+      "upstream": "Rafie-kun/lumen",
+      "primary_url": "https://github.com/Rafie-kun/lumen/releases/download/v2.21/lumen-linux.zip",
+      "fallback_url": "https://github.com/swwayps/lumen/releases/download/v2.9/lumen-linux.zip",
+      "sha256": "c3ef65a70bdb73b92574b5883bc873628ab7593ea04b97cc5429e30f7a6b800e"
+    },
+    "luatools": {
+      "version": "v2.16",
+      "arch": "any",
+      "upstream": "Rafie-kun/luatools-moon",
+      "primary_url": "https://github.com/Rafie-kun/luatools-moon/releases/download/v2.16/luatools-linux.zip",
+      "fallback_url": "https://github.com/swwayps/luatools-moon/releases/download/v2.9/luatools-linux.zip",
+      "sha256": "064ba1f6f8c17eb0da2ee6a3b9929d2008bbc408677644b8db4ff53a738124e4"
+    }
+  }
+}

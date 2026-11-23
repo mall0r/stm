@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          check-latest: true
+
+      - name: Run Tests
+        run: go test -count=1 ./...
+
+      - name: Build Static Binaries & Checksums
+        run: |
+          mkdir -p dist
+          # 1. 64-bit x86 (Steam Deck & standard PCs)
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/stm-linux-amd64 cmd/stm/main.go
+
+          # 2. 32-bit x86 (i686)
+          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -ldflags="-s -w" -o dist/stm-linux-i686 cmd/stm/main.go
+
+          chmod +x dist/stm-linux-*
+          cd dist
+          sha256sum stm-linux-* > SHA256SUMS
+          cd ..
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/stm-linux-amd64
+            dist/stm-linux-i686
+            dist/SHA256SUMS
+          generate_release_notes: true

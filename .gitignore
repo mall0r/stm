@@ -1,0 +1,19 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.o
+*.a
+*.so
+
+# Test & diagnostic logs
+log
+*.log
+.stm_test_*
+
+# IDE / Editor clutter
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

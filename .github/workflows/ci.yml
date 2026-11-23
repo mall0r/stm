@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test-and-build:
+    name: Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          check-latest: true
+
+      - name: Go Vet
+        run: go vet ./...
+
+      - name: Run Unit Tests with Coverage
+        run: go test -v -cover -count=1 ./...
+
+      - name: Build Static Linux Binaries (64-bit and 32-bit)
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/stm cmd/stm/main.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -ldflags="-s -w" -o bin/stm-linux-i686 cmd/stm/main.go
+          chmod +x bin/stm bin/stm-linux-i686
+          file bin/stm bin/stm-linux-i686
+
+      - name: Verify Binary Execution
+        run: |
+          ./bin/stm version
+          ./bin/stm help
+          ./bin/stm status
+          ./bin/stm doctor || true

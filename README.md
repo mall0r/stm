@@ -1,0 +1,340 @@
+# Steam Tool Manager (`stm`)
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/theroguevigilante/stm/master/.github/logo.png" alt="stm logo" width="280" onerror="this.style.display='none'"/>
+</p>
+
+<p align="center">
+  <strong>The unified, zero-root Linux orchestrator for SLSsteam, Lumen, LuaTools, and CloudRedirect.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/theroguevigilante/stm/releases"><img src="https://img.shields.io/github/v/release/theroguevigilante/stm?style=for-the-badge&color=89b4fa&logo=github" alt="Release"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=for-the-badge&color=cba6f7" alt="License: AGPL-3.0"/></a>
+  <a href="https://golang.org"><img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go 1.22+"/></a>
+  <a href="https://store.steampowered.com/steamos"><img src="https://img.shields.io/badge/SteamOS%20%7C%20Linux-Verified-a6e3a1?style=for-the-badge&logo=linux" alt="SteamOS Verified"/></a>
+  <a href="https://github.com/theroguevigilante/stm/releases"><img src="https://img.shields.io/badge/Arch-x86__64%20%7C%20i686-f38ba8?style=for-the-badge" alt="Architecture"/></a>
+</p>
+
+---
+
+## Overview
+
+Managing Steam extensions on Linux (SLSsteam, Lumen, LuaTools, CloudRedirect) has traditionally meant running fragile shell scripts that break after Steam updates, fail on 32-bit / 64-bit runtime changes, crash Cloud Saves, or cause permission issues on immutable distributions like SteamOS and Bazzite.
+
+**stm** replaces messy bash scripts with a single, statically compiled Go binary that manages the entire lifecycle in user-space (`~/.local`). It handles architecture alignment, remote debugging orchestration, snapshot rollbacks, and self-healing diagnostics.
+
+---
+
+## Key Features
+
+- 🛡️ **Zero Root (`~/.local`)**: Installs and operates strictly within your user directory. Never touches read-only system partitions. 100% safe for **Steam Deck (SteamOS)**, **Bazzite**, and standard desktop Linux distributions.
+- ⚙️ **Automatic Architecture Alignment**: Automatically matches 64-bit (`steamrt64`) or 32-bit (`ubuntu12_32`) Steam client runtimes with matching ELF hook binaries (`.steam-enable-steamrt64-client` / `STEAM_FORCE_CLIENT`).
+- ☁️ **In-House Patched CloudRedirect**: Bundles embedded 64-bit and 32-bit native fallbacks with in-house patches for slot 24 (`BIsCloudEnabledForApp`) and container preload stripping, ensuring bidirectional cloud sync works out-of-the-box.
+- 🎮 **Steam Deck & Gaming Mode Native**:
+  - Automatically deploys systemd user overrides (`steam-launcher.service.d/60-stm.conf`) so SteamOS Gaming Mode never bypasses `stm`.
+  - Configures `PlayNotOwnedGames` in SLSsteam so the green **Play** button appears instead of Purchase in GamepadUI.
+  - Automatically handles **Decky Loader** coexistence (`SLSM_KEEP_CEF_8080=1` & `.decky_present`).
+  - Cleans legacy `steam.cfg` update-inhibition directives that trigger SteamOS system updater **Error 40**.
+- 📡 **Bleeding-Edge & Stable Channels**: Effortlessly switch between `stable` and `edge` channels (`stm channel edge`) to test cutting-edge upstream releases without editing config files.
+- 🩺 **Self-Healing Diagnostics (`stm doctor` & `stm fix`)**:
+  - Dynamically discovers active CEF remote debugging endpoints (including ephemeral ports like `60095` or standard `8080`).
+  - Verifies hook ELF architectures, path precedence, and runtime permissions.
+  - `stm fix` automatically repairs broken permissions, clears safe-mode crash loops, and re-aligns mismatched hooks.
+- 📸 **Safety Snapshots & Instant Rollback**: Auto-creates a snapshot before modifying configurations or updating components. Restore anytime with `stm rollback`.
+- 🕹️ **Vanilla Mode & Clean Purge**:
+  - Run unmodified stock Steam on-demand with `steam --vanilla` or `stm launch --vanilla`.
+  - Cleanly remove all hooks, shims, sidecars, and environment drop-ins with `stm purge` (your games and saves remain untouched).
+
+---
+
+## Quick Install
+
+### One-Line Universal Installer (Recommended)
+
+Run the universal installer in your terminal (automatically detects architecture and configures `$PATH`):
+
+```sh
+curl -fsSL https://naimish.xyz/static/install.sh | sh
+```
+
+Then configure and deploy the stack:
+
+```sh
+stm install
+```
+
+### Manual Binary Download
+
+Download the latest standalone static binary for your architecture from [GitHub Releases](https://github.com/theroguevigilante/stm/releases/latest):
+
+#### 64-bit x86 & Steam Deck (Default)
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/theroguevigilante/stm/releases/latest/download/stm-linux-amd64 -o ~/.local/bin/stm
+chmod +x ~/.local/bin/stm
+```
+
+#### 32-bit x86 (i686)
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/theroguevigilante/stm/releases/latest/download/stm-linux-i686 -o ~/.local/bin/stm
+chmod +x ~/.local/bin/stm
+```
+
+> **Note**: Ensure `~/.local/bin` is in your `$PATH`. `stm` automatically sets up `~/.config/environment.d/60-stm.conf` and profile exports on first run.
+
+---
+
+## Command Reference
+
+| Command | Description |
+| :--- | :--- |
+| `stm install` | Auto-detect architecture and deploy/update all components (`SLSsteam`, `Lumen`, `LuaTools`, `CloudRedirect`). |
+| `stm install --edge` | Install the latest components from the **bleeding-edge** channel. |
+| `stm install i686` | Force installation for 32-bit Steam client runtime. |
+| `stm update` | Check for and upgrade the `stm` binary and managed components. |
+| `stm channel [stable\|edge]` | View or switch active release channel. |
+| `stm doctor` | Run full diagnostic suite (inspect CEF debug port, ELF hooks, SteamOS integration). |
+| `stm fix` | Auto-repair package locks, permission bugs, update blockers, and hook alignment. |
+| `stm launch` | Launch Steam with hooks and sidecars attached. |
+| `stm launch --vanilla` | Launch stock Steam with all mods and hooks bypassed. |
+| `stm proton scan <appid>` | Scan game for proxy DLLs & UE4/5 binaries requiring overrides. |
+| `stm proton fix <appid>` | Auto-apply `WINEDLLOVERRIDES` and UE4/5 shipping redirection for a game. |
+| `stm proton fix-all` | Batch scan and auto-configure overrides for all installed games. |
+| `stm report` | Generate comprehensive, sanitized troubleshooting bundle (`stm-report.txt`). |
+| `stm report --copy` | Generate diagnostic bundle and copy directly to clipboard for GitHub/Discord. |
+| `stm logs [lines]` | Print sanitized recent SLSsteam hook logs directly to terminal. |
+| `stm completion <shell>` | Generate native completion scripts (`bash`, `zsh`, `fish`). |
+| `stm credits` | View upstream authors, research projects, and community testers. |
+| `stm status` | Display installed component versions, active architecture, and health status. |
+| `stm snapshot` | Create a point-in-time backup snapshot of all configurations and hooks. |
+| `stm rollback` | Instantly revert to the previous snapshot. |
+| `stm purge` | Remove all shims, sidecars, drop-ins, and hooks, cleanly restoring stock Steam. |
+| `stm cheevo` | Auto-generate achievement schemas for all installed games (powered by SLS-AH). |
+| `stm cheevo <appid>` | Generate achievement schema and stats tracking for a specific AppID. |
+| `stm cheevo set-key <key>` | Save Steam Web API key for achievement schema generation. |
+| `stm version` | Print version and active manifest information. |
+
+---
+
+## Release Channels
+
+`stm` supports dual release channels to accommodate both stable users and testers:
+
+- **`stable` (Default)**: Curated, heavily tested component versions pinned for stability and daily reliability.
+- **`edge` (Bleeding-Edge)**: Frequently updated with upstream development releases for testers who want new features early.
+
+### Switching Channels
+
+```sh
+# Switch to bleeding-edge channel
+stm channel edge
+
+# Update components to match the active channel
+stm update
+
+# Switch back to stable
+stm channel stable
+stm update
+```
+
+You can also install directly on a specific channel:
+```sh
+stm install --edge
+```
+
+---
+
+## Steam Deck & SteamOS Integration
+
+Steam Deck users frequently face issues when modding Steam due to immutable system updates and Gaming Mode bypasses. `stm` was built with first-class SteamOS support:
+
+1. **Systemd Gaming Mode Drop-in**:
+   SteamOS Gaming Mode starts Steam through `/usr/lib/steamos/steam-launcher`. `stm` automatically configures a user-level systemd drop-in (`~/.config/systemd/user/steam-launcher.service.d/60-stm.conf`) overriding `ExecStart` so Gaming Mode respects `~/.local/bin/steam`.
+2. **Updater Error 40 Auto-Fix**:
+   Legacy setup scripts left `BootStrapperInhibitAll=enable` in `steam.cfg`, which causes SteamOS **Settings -> System -> Check for Updates** to fail with Error 40 (`ERESULT_BLOCKED`). `stm` automatically strips these directives and keeps your client cleanly updatable.
+3. **Decky Loader Coexistence**:
+   `stm` detects Decky Loader installations (`homebrew/services/PluginLoader` or `~/.local/share/decky-loader`), exports `SLSM_KEEP_CEF_8080=1`, and writes `.decky_present` markers so SLSsteam does not break Decky's CEF debugging port.
+4. **GamepadUI Play Button**:
+   Ensures `PlayNotOwnedGames: yes` is enforced in `~/.config/SLSsteam/config.yaml`, activating the green **Play** button instead of "Purchase" in GamepadUI.
+5. **Steam Launch Notifications & Version Status**:
+   Whenever Steam starts (desktop or Gaming Mode), `stm` performs a lightweight version check and alerts you via desktop notification and native GamepadUI toast whether you are on the latest release or an update is available.
+6. **Automatic Game Launch Achievement Sync**:
+   Every time any game is launched, `stm`'s background watcher monitors Steam launch events and automatically generates missing achievement schemas (`UserGameStatsSchema_<AppID>.bin`) on the fly.
+
+---
+
+## Architecture & Component Matrix
+
+| Component | Stable Channel | Edge Channel | Architecture | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| **SLSsteam (64-bit)** | v3.0 | v3.12 | ELF 64-bit | Native 64-bit Steam client audit hook |
+| **SLSsteam (32-bit)** | v2.9 | v2.9 | ELF 32-bit | Native 32-bit legacy Steam hook |
+| **CloudRedirect** | v2.6.x (Patched) | v2.6.x (Patched) | ELF 64 & 32 | Cloud saves sync interceptor with in-house patches |
+| **Lumen** | v2.9 | v2.21 | Go Static | Background daemon managing CDP and LuaTools |
+| **LuaTools** | v2.9 | v2.16 | Asset bundle | Frontend & UI enhancements |
+
+### In-House 64-bit CloudRedirect Patch
+
+The upstream `swwayps/cloudredirect-moon` 64-bit release suffered from critical issues on modern 64-bit Steam (`steamrt64`):
+1. **Container Preload Stripping**: `CleanLdPreload()` prematurely stripped hooks before Steam's pressure-vessel container supervisor passed them to containerized games.
+2. **Missing `BIsCloudEnabledForApp` Hook (Slot 24)**: Steam's 64-bit client displayed "Unable to sync" with a yellow warning icon and refused to initiate cloud sync.
+3. **Protobuf ABI Signature Incompatibility**: 64-bit Protobuf RPC interception crashed during message serialization and deserialization (`SerializeWithCachedSizesToArray` and `ParseFromArray`).
+
+`stm` bundles an in-house patched build (`patches/cloud_redirect_64bit.patch` embedded in `internal/assets/cloud_redirect_64.so.gz`) resolving all three issues, enabling seamless bidirectional cloud saves on 64-bit Steam and Steam Deck.
+
+---
+
+## Diagnostics (`stm doctor`)
+
+Run `stm doctor` anytime to verify your Steam installation:
+
+```text
+ ╭─ System Diagnostics & Health Check ─────────────────────
+  ✔  Steam Root Directory: ~/.local/share/Steam
+  ✔  Package Directory: Writable (updates permitted)
+  ✔  Steam.cfg: Clean (no update inhibitors)
+  ✔  CEF Remote Debugging: Marker present (.cef-enable-remote-debugging)
+  ✔  CEF Debug Port (60095): OPEN & Responding (CDP Active)
+  ✔  SLSsteam Hook: Installed (ELF 64-bit)
+  ✔  CloudRedirect Hook: Installed (ELF 64-bit cloud sync)
+  ✔  Lumen Runtime: Present & Executable
+  ✔  LuaTools Plugin: Present
+  ✔  Universal Launcher: Installed at ~/.local/bin/steam
+  ✔  PATH Precedence: ~/.local/bin is present in $PATH
+  ✔  Gaming Mode (GamepadUI): PlayNotOwnedGames enabled (Play button active)
+  ✔  Session Environment: ~/.config/environment.d/60-stm.conf present (Gamescope/systemd support)
+  ✔  Architecture Alignment: 64-bit hooks aligned with 64-bit Steam client runtime
+ ╰────────────────────────────────────────────────────────╯
+
+ ✔  All diagnostic checks passed! Your Steam installation is healthy.
+```
+
+If any diagnostic fails, simply run:
+```sh
+stm fix
+```
+
+---
+
+## Achievement Generation (`stm cheevo`)
+
+Games unlocked via SLSsteam require local achievement schema blueprints to display achievement lists, pop toasts in the Steam overlay, and register progress in the Steam Deck GamepadUI.
+
+`stm` includes native, zero-dependency achievement schema generation based on the research and algorithms pioneered by **[niwia/SLSah](https://github.com/niwia/SLSah)**:
+
+```sh
+# 1. Save your free Steam Web API key (one-time setup)
+# (Get a free key instantly at https://steamcommunity.com/dev/apikey)
+stm cheevo set-key <YOUR_API_KEY>
+
+# 2. Batch-generate schemas for all installed games
+stm cheevo
+
+# Or generate schema for a specific AppID (e.g. Portal)
+stm cheevo 400
+```
+
+### How It Works Under the Hood
+1. Queries achievement definitions (names, localized descriptions, icon hashes, hidden flags) via the official Steam Web API.
+2. Encodes the definitions directly into Valve Binary VDF (`~/.local/share/Steam/appcache/stats/UserGameStatsSchema_<AppID>.bin`).
+3. Creates the initial user stat tracking cache stub (`UserGameStats_<AccountID>_<AppID>.bin`) for all discovered local Steam accounts.
+4. **100% Native & Password-Safe**: Implemented directly in Go. Never prompts for your Steam password, token, or 2FA, and requires zero Python or external virtual environment dependencies.
+
+---
+
+## Proton & Wine Launch Subsystem (`stm proton`)
+
+Windows proxy DLLs (such as `winmm.dll`, `version.dll`, `dxgi.dll`, OnlineFix, or Goldberg hooks) placed next to game executables are ignored by default under Proton/Wine because Wine treats them as internal built-in libraries. Games with proxy hooks will fail to load or connect unless configured with `WINEDLLOVERRIDES="...=n,b" %command%`.
+
+`stm proton` automatically detects and fixes these issues across all installed Steam libraries:
+
+```sh
+# Scan a specific game directory for proxy DLLs & UE4/5 shipping binaries
+stm proton scan <appid>
+
+# Auto-apply WINEDLLOVERRIDES and UE4/5 redirection to an AppID
+stm proton fix <appid>
+
+# Scan and fix ALL installed games across all library folders in one command
+stm proton fix-all
+
+# Set or clear custom executable redirection (e.g. for UE4/UE5 games)
+stm proton exe <appid> [relative-path-to-exe | --reset]
+
+# Toggle individual DLL overrides
+stm proton override <appid> <dll-name> [--enable | --disable]
+```
+
+### Unreal Engine 4/5 Shipping Executable Redirection
+Games like *Phantom Blade Zero Demo* and other UE4/UE5 titles crash or fail to initialize when launched via the root launcher executable. `stm proton` automatically identifies the true shipping executable (e.g. `Binaries/Win64/*-Shipping.exe`) and writes an inline wrapper script into Steam Launch Options that safely redirects execution while preserving Steam runtime container arguments.
+
+---
+
+## Troubleshooting & Support Bundle (`stm report`)
+
+When seeking help or debugging client issues, generating a sanitized diagnostic report is one command away:
+
+```sh
+# Generate diagnostic report and save to stm-report.txt
+stm report
+
+# Automatically copy the report to system clipboard (requires wl-clipboard or xclip)
+stm report --copy
+
+# View sanitized tail of SLSsteam logs directly in terminal
+stm logs 50
+```
+
+`stm report` collects distribution details, kernel, CEF remote debugging status, hook ELF architectures and checksums, and the tail of `~/.SLSsteam.log` with all sensitive Steam tokens, account IDs, and email addresses automatically redacted.
+
+---
+
+## Shell Autocompletion (`stm completion`)
+
+Generate native completion scripts for your favorite shell:
+
+```sh
+# Bash (temporary for current session or save to completions dir)
+eval "$(stm completion bash)"
+stm completion bash > ~/.local/share/bash-completion/completions/stm
+
+# Zsh
+stm completion zsh > ~/.zfunc/_stm
+
+# Fish
+stm completion fish > ~/.config/fish/completions/stm.fish
+```
+
+---
+
+## Credits & Upstream Authors
+
+Special thanks to the authors, researchers, and community contributors whose work makes this project possible:
+
+### Upstream Creators & Core Engine
+- **[Swwapys](https://github.com/swwayps)** – Creator of `slsteam-moon`, `lumen`, `cloudredirect-moon`, and `luatools-moon`.
+- **[niwia](https://github.com/niwia)** – Creator of **[SLS-AH (SLSah)](https://github.com/niwia/SLSah)**; pioneered achievement schema extraction algorithms and Binary VDF encoding.
+- **[Rafie-kun](https://github.com/Rafie-kun)** – Upstream maintainer and continuous community contributor.
+
+### Research & Linux Gaming Ecosystem
+- **[GreenVapor Linux](https://github.com/vaporgreen/greenvapor-linux)** – Pioneered research into Proton proxy DLL overrides (`WINEDLLOVERRIDES`), Unreal Engine 4/5 shipping binary redirection (*Phantom Blade Zero Demo*), and Linux gaming automation tooling.
+
+### Community Testers Roll of Honor
+Heartfelt thanks to the dedicated community testers who helped test, verify, and debug `stm` across diverse hardware and distributions:
+- **`@orbit`**
+- **`@lele`**
+- **`@re_no_one`**
+- **`@water`**
+- **`@nightmare`**
+
+---
+
+## License
+
+Distributed under the GNU Affero General Public License v3.0 ([AGPL-3.0](LICENSE)).
+
+---
+
+*PS: AI was used to build parts of this tool. Do with that information what you will.*
