@@ -83,7 +83,7 @@ function slscheck.autofix_script(cmd)
     "  echo",
     '  if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then',
     '    echo "Restarting Steam via stm launch..."',
-    '    setsid nohup "$STM_BIN" launch >/dev/null 2>&1 < /dev/null &',
+    '    setsid nohup env -u _STM_WRAPPER_ACTIVE "$STM_BIN" launch >/dev/null 2>&1 < /dev/null &',
     '  else',
     '    echo "Repair complete. Start Steam with: stm launch"',
     '  fi',

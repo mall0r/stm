@@ -6,7 +6,7 @@ CHECK_ONLY="${1:-}"
 
 # Steam's runtime variables can break system utilities and must not leak into
 # the fresh client process.
-unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT STEAM_RUNTIME_LIBRARY_PATH STEAM_ZENITY
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT STEAM_RUNTIME_LIBRARY_PATH STEAM_ZENITY _STM_WRAPPER_ACTIVE
 
 # Serialize helpers from every Lumen/UI context. flock releases automatically
 # if the helper exits unexpectedly; mkdir is a fallback for minimal systems.
@@ -61,6 +61,9 @@ fi
 # Desktop sessions require the slsteam-moon wrapper. Never close Steam when the
 # only relaunch option would omit SLSsteam/Lumen injection.
 LAUNCHER="$HOME/.local/share/SLSsteam/path/steam"
+if [ ! -x "$LAUNCHER" ] && [ -x "$HOME/.local/bin/steam" ]; then
+  LAUNCHER="$HOME/.local/bin/steam"
+fi
 if [ ! -x "$LAUNCHER" ]; then
   if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then echo "desktop:none"; fi
   exit 1
