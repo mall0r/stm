@@ -23,7 +23,8 @@ inline std::vector<std::uint32_t> selectRuntimePublishCandidates(
 	const std::vector<RefreshRequest>& requested,
 	const std::unordered_set<std::uint32_t>& managed,
 	const std::unordered_set<std::uint32_t>& synthetic,
-	const std::unordered_map<std::uint32_t, std::uint64_t>& generations)
+	const std::unordered_map<std::uint32_t, std::uint64_t>& generations,
+	const std::unordered_set<std::uint32_t>& unspliced = {})
 {
 	std::vector<std::uint32_t> selected;
 	selected.reserve(requested.size());
@@ -44,7 +45,13 @@ inline std::vector<std::uint32_t> selectRuntimePublishCandidates(
 			(request.reasons & (reasonMask(RefreshReason::PicsProductInfo) |
 			                    reasonMask(RefreshReason::PicsChanges) |
 			                    reasonMask(RefreshReason::ForceFull))) != 0;
-		if (localUpdate || suppressedSynthetic)
+		const bool unsplicedRecovery =
+			unspliced.count(request.appId) != 0 &&
+			(request.reasons & (reasonMask(RefreshReason::PicsProductInfo) |
+			                    reasonMask(RefreshReason::PicsChanges) |
+			                    reasonMask(RefreshReason::ForceFull) |
+			                    reasonMask(RefreshReason::CacheRepair))) != 0;
+		if (localUpdate || suppressedSynthetic || unsplicedRecovery)
 			selected.push_back(request.appId);
 	}
 	std::sort(selected.begin(), selected.end());

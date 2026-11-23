@@ -187,8 +187,8 @@ func TestClearAppCache(t *testing.T) {
 
 	ClearAppCache(mockSteam)
 
-	if _, err := os.Stat(appinfo); !os.IsNotExist(err) {
-		t.Error("appinfo.vdf was not removed by ClearAppCache")
+	if _, err := os.Stat(appinfo); err != nil {
+		t.Errorf("appinfo.vdf should be preserved by ClearAppCache: %v", err)
 	}
 	if _, err := os.Stat(pkginfo); !os.IsNotExist(err) {
 		t.Error("packageinfo.vdf was not removed by ClearAppCache")

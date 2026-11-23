@@ -15,6 +15,7 @@
 #include "dlcids.hpp"
 #include "dlc_metadata.hpp"
 #include "hotreload.hpp"
+#include "packagepatch.hpp"
 #include "kvtext.hpp"
 #include "manifeststore.hpp"
 #include "manifeststore_io.hpp"
@@ -2877,6 +2878,37 @@ ProvisionPassSummary provisionRequestedApps(
 			publish.push_back(request);
 	}
 
+	std::string resolvedAppInfoPath = appinfoVdfPath;
+	if (resolvedAppInfoPath.empty() && !publish.empty())
+	{
+		resolvedAppInfoPath = AppInfoVdf::findExistingPath();
+		bool hasUnsplicedBase = false;
+		if (resolvedAppInfoPath.empty())
+		{
+			for (const auto& request : publish)
+			{
+				if ((request.reasons & ~reasonMask(RefreshReason::DlcMetadata)) != 0 &&
+					!AppInfoVdf::hasSplicedEntry(request.appId))
+				{
+					hasUnsplicedBase = true;
+					break;
+				}
+			}
+		}
+		if (resolvedAppInfoPath.empty() && hasUnsplicedBase)
+		{
+			// On a cold boot where appinfo.vdf was absent, Steam creates it
+			// shortly after completing its initial PICS sync. Wait briefly
+			// off-lock on this detached worker so managed games can be spliced
+			// and reloaded live without requiring a Steam restart.
+			for (int attempt = 0; attempt < 60 && resolvedAppInfoPath.empty(); ++attempt)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				resolvedAppInfoPath = AppInfoVdf::findExistingPath();
+			}
+		}
+	}
+
 	std::vector<RefreshRequest> runtimePublished;
 	coordinator.commit([&] {
 		persistPendingProtonMappings(false);
@@ -2889,7 +2921,7 @@ ProvisionPassSummary provisionRequestedApps(
 		if (!basePublish.empty())
 		{
 			const auto publishedIds =
-				publishRuntimeAppInfo(appinfoVdfPath, basePublish);
+				publishRuntimeAppInfo(resolvedAppInfoPath, basePublish);
 			const std::unordered_set<std::uint32_t> published(
 				publishedIds.begin(), publishedIds.end());
 			for (const auto& request : basePublish)
@@ -2911,7 +2943,7 @@ ProvisionPassSummary provisionRequestedApps(
 		}
 	}
 	if (dlcEnrichmentRuns(!runtimePublished.empty(), publish))
-		enrichAndPublishDlcMetadata(appinfoVdfPath, publish);
+		enrichAndPublishDlcMetadata(resolvedAppInfoPath, publish);
 	g_pLog->info(
 		"AppInfoProvision: pass origin=targeted requested=%zu fetched=%zu "
 		"updated=%zu ready=%zu terminal=%zu failed=%zu\n",
@@ -3092,11 +3124,29 @@ std::vector<std::uint32_t> publishRuntimeAppInfo(
 			generations[request.appId] =
 				cachePublicationGenerationLocked(request.appId);
 	}
+	std::unordered_set<std::uint32_t> unspliced;
+	for (const RefreshRequest& request : requested)
+	{
+		if (request.appId != 0 && !AppInfoVdf::hasSplicedEntry(request.appId))
+			unspliced.insert(request.appId);
+	}
 	const auto selected = selectRuntimePublishCandidates(
 		requested, g_config.managedAppIds.get(), SynthMark::loadAll(getCacheDir()),
-		generations);
+		generations, unspliced);
 	if (selected.empty())
 		return {};
+
+	const std::string targetPath = appinfoVdfPath.empty()
+		? AppInfoVdf::findExistingPath()
+		: appinfoVdfPath;
+	if (targetPath.empty())
+	{
+		g_pLog->warn(
+			"AppInfoProvision: live appinfo splice deferred (appinfo.vdf not "
+			"created yet) for %zu app(s); restart remains available\n",
+			selected.size());
+		return {};
+	}
 
 	const std::unordered_set<std::uint32_t> scoped(
 		selected.begin(), selected.end());
@@ -3113,7 +3163,7 @@ std::vector<std::uint32_t> publishRuntimeAppInfo(
 	AppInfoState::publishAuthoritative(locallyAuthoritativeApps(
 		managed, g_config.addedAppIds.get()));
 
-	if (AppInfoVdf::injectCachedApps(appinfoVdfPath, scoped) == 0)
+	if (AppInfoVdf::injectCachedApps(targetPath, scoped) == 0)
 	{
 		g_pLog->warn(
 			"AppInfoProvision: live appinfo splice failed for %zu app(s); "
@@ -3158,6 +3208,11 @@ std::vector<std::uint32_t> publishRuntimeAppInfo(
 					reloaded.present);
 			}
 			AppInfoVdf::commitLiveEntries(selected);
+			if (std::any_of(selected.begin(), selected.end(),
+				[&unspliced](std::uint32_t id) { return unspliced.count(id) != 0; }))
+			{
+				PackagePatch::requestRuntimeReconcile();
+			}
 			return selected;
 	}
 	return {};

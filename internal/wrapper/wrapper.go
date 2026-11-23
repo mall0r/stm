@@ -192,7 +192,8 @@ for sroot in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"
             LAST_MTIME="$(cat "$MARKER" 2>/dev/null || echo "0")"
             CURR_MTIME="$(stat -c %Y "$CLIENT_SO" 2>/dev/null || stat -f %m "$CLIENT_SO" 2>/dev/null || echo "0")"
             if [ "$CURR_MTIME" != "$LAST_MTIME" ] && [ "$LAST_MTIME" != "0" ]; then
-                rm -f "$sroot/appcache/appinfo.vdf" "$sroot/appcache/packageinfo.vdf" 2>/dev/null || true
+                # Preserve appinfo.vdf so slsteam-moon can splice managed games before Steam opens it.
+                rm -f "$sroot/appcache/packageinfo.vdf" 2>/dev/null || true
             fi
             echo "$CURR_MTIME" > "$MARKER" 2>/dev/null || true
         fi

@@ -174,6 +174,12 @@ func TestLauncherScriptGuards(t *testing.T) {
 	if !strings.Contains(LauncherScript, "UseWhitelist") {
 		t.Error("LauncherScript missing UseWhitelist enforcement")
 	}
+	if strings.Contains(LauncherScript, `rm -f "$sroot/appcache/appinfo.vdf"`) {
+		t.Error("LauncherScript must not delete appcache/appinfo.vdf")
+	}
+	if !strings.Contains(LauncherScript, `rm -f "$sroot/appcache/packageinfo.vdf"`) {
+		t.Error("LauncherScript missing packageinfo.vdf purge on client update")
+	}
 }
 
 func TestDeployDeckyCoexistence(t *testing.T) {

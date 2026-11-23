@@ -1045,6 +1045,25 @@ namespace PackagePatch
 		return g_runtimeRefreshPendingHint.load(std::memory_order_acquire);
 	}
 
+	void requestRuntimeReconcile() noexcept
+	{
+		try
+		{
+			std::lock_guard<std::mutex> lock(g_seededMutex);
+			if (!g_hasDesiredSnapshot ||
+				g_appliedGeneration != g_desiredSnapshot.generation)
+			{
+				return;
+			}
+			g_pendingGeneration = g_appliedGeneration;
+			g_runtimeRefreshPending = true;
+			g_runtimeRefreshPendingHint.store(true, std::memory_order_release);
+		}
+		catch (...)
+		{
+		}
+	}
+
 	void reprocessCurrentState() noexcept
 	{
 		try

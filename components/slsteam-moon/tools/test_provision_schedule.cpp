@@ -69,6 +69,15 @@ int main()
               }, managed, synthetic, generations) ==
               std::vector<std::uint32_t>({777, 888, 420530}),
           "runtime publication admits current local updates and suppressed synthetic PICS only");
+
+    const std::unordered_set<std::uint32_t> unspliced{555};
+    check(selectRuntimePublishCandidates(
+              std::vector<RefreshRequest>{
+                  {555, 0, 1, reasonMask(RefreshReason::ForceFull), true, true},
+                  {666, 0, 2, reasonMask(RefreshReason::ForceFull), true, true},
+              }, managed, synthetic, generations, unspliced) ==
+              std::vector<std::uint32_t>({555}),
+          "runtime publication admits unspliced managed apps on ForceFull recovery");
     if (failures != 0)
     {
         std::fprintf(stderr, "test_provision_schedule: %d failure(s)\n", failures);

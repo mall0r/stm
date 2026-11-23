@@ -394,8 +394,11 @@ func ClearLocks(steamDir string) {
 	_ = os.WriteFile(filepath.Join(stateDir, "boot_fail_count"), []byte("0\n"), 0644)
 }
 
-// ClearAppCache removes cached package and app license information (appinfo.vdf / packageinfo.vdf)
-// forcing Steam to rebuild app ownership directly from SLSsteam on launch.
+// ClearAppCache removes cached package license information (packageinfo.vdf)
+// forcing Steam to rebuild package ownership directly from SLSsteam on launch.
+// appinfo.vdf is intentionally preserved: slsteam-moon splices managed games
+// into appcache/appinfo.vdf at pre-init before Steam reads it, and deleting it
+// makes added games invisible until Steam writes a new cache and is restarted.
 func ClearAppCache(steamDir string) {
 	home := os.Getenv("HOME")
 	roots := []string{
@@ -408,7 +411,6 @@ func ClearAppCache(steamDir string) {
 
 	for _, r := range roots {
 		if r != "" {
-			_ = os.Remove(filepath.Join(r, "appcache/appinfo.vdf"))
 			_ = os.Remove(filepath.Join(r, "appcache/packageinfo.vdf"))
 		}
 	}

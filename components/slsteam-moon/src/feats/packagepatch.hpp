@@ -52,4 +52,8 @@ namespace PackagePatch
 	// OwnerWork invokes this after consuming the lock-free appinfo-resolution
 	// signal on the owner frame.
 	void reprocessCurrentState() noexcept;
+
+	// Schedule one owner-frame license refresh after a live appinfo reload
+	// supplies metadata for managed apps that were not spliced at boot.
+	void requestRuntimeReconcile() noexcept;
 }
