@@ -361,14 +361,35 @@ func installLocalCloudRedirect(repoDir string, comp config.Component, targetArch
 			}
 		}
 
-		for _, cand := range candidates {
-			if arch, err := steam.DetectElfClass(cand); err == nil && arch == targetElfClass {
-				if err := copyFile(cand, filepath.Join(crDir, "cloud_redirect.so"), 0755); err == nil {
-					cliCand := filepath.Join(filepath.Dir(cand), "cloud_redirect_cli")
-					if cliArch, err := steam.DetectElfClass(cliCand); err == nil && cliArch == targetElfClass {
-						_ = copyFile(cliCand, filepath.Join(crDir, "cloud_redirect_cli"), 0755)
+		tryCopy := func() bool {
+			for _, cand := range candidates {
+				if arch, err := steam.DetectElfClass(cand); err == nil && arch == targetElfClass {
+					if err := copyFile(cand, filepath.Join(crDir, "cloud_redirect.so"), 0755); err == nil {
+						cliCand := filepath.Join(filepath.Dir(cand), "cloud_redirect_cli")
+						if cliArch, err := steam.DetectElfClass(cliCand); err == nil && cliArch == targetElfClass {
+							_ = copyFile(cliCand, filepath.Join(crDir, "cloud_redirect_cli"), 0755)
+						}
+						return true
 					}
-					return nil
+				}
+			}
+			return false
+		}
+		if tryCopy() {
+			return nil
+		}
+
+		// Auto-build 64-bit CloudRedirect from local sources if cmake is available
+		if targetArch != "i686" {
+			if _, err := os.Stat(filepath.Join(compDir, "CMakeLists.txt")); err == nil {
+				buildDir := filepath.Join(compDir, "build-64")
+				ui.Info(fmt.Sprintf("Building local CloudRedirect (%s) in %s...", targetArch, buildDir))
+				cfgCmd := exec.Command("cmake", "-S", compDir, "-B", buildDir, "-DCMAKE_BUILD_TYPE=Release")
+				if err := cfgCmd.Run(); err == nil {
+					buildCmd := exec.Command("cmake", "--build", buildDir, "--target", "cloud_redirect", "cloud_redirect_cli", "-j", strconv.Itoa(runtime.NumCPU()))
+					if err := buildCmd.Run(); err == nil && tryCopy() {
+						return nil
+					}
 				}
 			}
 		}
@@ -1166,6 +1187,14 @@ UseWhitelist: no
 		content = reWhitelist.ReplaceAllString(content, "${1}no")
 	} else {
 		content = strings.TrimRight(content, "\n") + "\nUseWhitelist: no\n"
+	}
+
+	// Ensure Achievements: yes (enables achievement schema rewrite & local stats bridge)
+	reAchievements := regexp.MustCompile(`(?mi)^([ \t]*Achievements[ \t]*:[ \t]*).*$`)
+	if reAchievements.MatchString(content) {
+		content = reAchievements.ReplaceAllString(content, "${1}yes")
+	} else {
+		content = strings.TrimRight(content, "\n") + "\nAchievements: yes\n"
 	}
 
 	return os.WriteFile(cfgFile, []byte(content), 0644)

@@ -122,6 +122,10 @@ func TestFindInstalledAppIDs(t *testing.T) {
 	_ = os.MkdirAll(primaryApps, 0755)
 	_ = os.WriteFile(filepath.Join(primaryApps, "appmanifest_440.acf"), []byte(""), 0644)
 	_ = os.WriteFile(filepath.Join(primaryApps, "appmanifest_730.acf"), []byte(""), 0644)
+	// Runtimes / compatibility tools should be filtered out
+	_ = os.WriteFile(filepath.Join(primaryApps, "appmanifest_228980.acf"), []byte(`"AppState" { "name" "Steamworks Common Redistributables" }`), 0644)
+	_ = os.WriteFile(filepath.Join(primaryApps, "appmanifest_1493710.acf"), []byte(`"AppState" { "name" "Proton Experimental" }`), 0644)
+	_ = os.WriteFile(filepath.Join(primaryApps, "appmanifest_1628350.acf"), []byte(`"AppState" { "name" "Steam Linux Runtime 3.0 (sniper)" }`), 0644)
 
 	// Create secondary library
 	secondaryLib := filepath.Join(tempDir, "secondary")

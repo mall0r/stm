@@ -67,8 +67,9 @@ func FindInstalledAppIDs(steamDir string) ([]int, error) {
 			m := reManifest.FindStringSubmatch(e.Name())
 			if len(m) > 1 {
 				if id, err := strconv.Atoi(m[1]); err == nil && id > 0 {
-					// Filter out common Steam runtimes/tools like Steam Linux Runtime, Proton, etc. if desired,
-					// or keep everything
+					if isSteamRuntimeOrTool(filepath.Join(lDir, e.Name()), id) {
+						continue
+					}
 					appIDSet[id] = true
 				}
 			}
@@ -81,6 +82,39 @@ func FindInstalledAppIDs(steamDir string) ([]int, error) {
 	}
 	sort.Ints(result)
 	return result, nil
+}
+
+// isSteamRuntimeOrTool filters out non-game Steam compatibility tools and runtimes
+// (Proton, Steam Linux Runtime, Steamworks Common Redistributables, Dedicated Servers)
+// so 'stm doctor' and 'stm cheevo' only evaluate real games.
+func isSteamRuntimeOrTool(manifestPath string, appID int) bool {
+	if appID == 228980 { // Steamworks Common Redistributables
+		return true
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	reName := regexp.MustCompile(`(?i)"name"\s+"([^"]+)"`)
+	m := reName.FindSubmatch(data)
+	if len(m) < 2 {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(string(m[1])))
+	for _, prefix := range []string{
+		"proton ",
+		"proton-",
+		"steam linux runtime",
+		"steamworks common redistributables",
+	} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	if strings.HasSuffix(name, "dedicated server") {
+		return true
+	}
+	return false
 }
 
 // FindSteamAccountIDs locates active Steam 32-bit AccountIDs from userdata/ and loginusers.vdf.

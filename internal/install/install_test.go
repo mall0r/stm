@@ -204,7 +204,8 @@ func TestFixEnvironment(t *testing.T) {
 
 	appcacheDir := filepath.Join(mockSteam, "appcache")
 	_ = os.MkdirAll(appcacheDir, 0755)
-	_ = os.WriteFile(filepath.Join(appcacheDir, "appinfo.vdf"), []byte("stale"), 0644)
+	_ = os.WriteFile(filepath.Join(appcacheDir, "appinfo.vdf"), []byte("valid"), 0644)
+	_ = os.WriteFile(filepath.Join(appcacheDir, "packageinfo.vdf"), []byte("stale"), 0644)
 
 	pkgDir := filepath.Join(mockSteam, "package")
 	_ = os.Mkdir(pkgDir, 0755)
@@ -214,9 +215,12 @@ func TestFixEnvironment(t *testing.T) {
 		t.Fatalf("FixEnvironment failed: %v", err)
 	}
 
-	// Verify appcache cleared
-	if _, err := os.Stat(filepath.Join(appcacheDir, "appinfo.vdf")); !os.IsNotExist(err) {
-		t.Error("appinfo.vdf was not cleared by FixEnvironment")
+	// Verify packageinfo.vdf cleared while appinfo.vdf is preserved for SLSsteam pre-init splice
+	if _, err := os.Stat(filepath.Join(appcacheDir, "packageinfo.vdf")); !os.IsNotExist(err) {
+		t.Error("packageinfo.vdf was not cleared by FixEnvironment")
+	}
+	if _, err := os.Stat(filepath.Join(appcacheDir, "appinfo.vdf")); err != nil {
+		t.Errorf("appinfo.vdf should be preserved by FixEnvironment: %v", err)
 	}
 
 	// Verify Steam.cfg removed
@@ -510,7 +514,7 @@ DisableFamilyShareLock: no
 DisableCloud: yes
 PlayNotOwnedGames: no
 UseWhitelist: yes
-Achievements: yes
+Achievements: no
 `
 	if err := os.WriteFile(cfgFile, []byte(oppositeContent), 0644); err != nil {
 		t.Fatal(err)
@@ -542,6 +546,12 @@ Achievements: yes
 	if strings.Contains(s, "UseWhitelist: yes") {
 		t.Fatalf("found old UseWhitelist: yes after update: %s", s)
 	}
+	if !strings.Contains(s, "Achievements: yes") {
+		t.Fatalf("expected Achievements: yes after update, got: %s", s)
+	}
+	if strings.Contains(s, "Achievements: no") {
+		t.Fatalf("found old Achievements: no after update: %s", s)
+	}
 
 	// 3. Existing file without PlayNotOwnedGames key
 	missingKeyContent := `DisableFamilyShareLock: yes
@@ -558,6 +568,9 @@ Notifications: yes
 	s = string(data)
 	if !strings.Contains(s, "PlayNotOwnedGames: yes") {
 		t.Fatalf("expected PlayNotOwnedGames: yes appended: %s", s)
+	}
+	if !strings.Contains(s, "Achievements: yes") {
+		t.Fatalf("expected Achievements: yes appended: %s", s)
 	}
 
 	// 4. Idempotency
