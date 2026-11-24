@@ -36,11 +36,24 @@ inline std::size_t curlBodySinkWrite(const char* data, std::size_t size,
 	return bytes;
 }
 
-// CURLOPT_REDIR_PROTOCOLS for `url`: a redirect never takes an https request
-// to plain http.
-inline long curlRedirectProtocols(std::string_view url) noexcept
+// Only follow redirects once the protocol allowlist is set, so HTTPS requests
+// cannot be redirected to plain HTTP.
+inline void curlEnableSafeRedirects(CURL* handle, auto&& setopt, std::string_view url) noexcept
 {
-	return url.substr(0, 8) == "https://"
-		? static_cast<long>(CURLPROTO_HTTPS)
-		: static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS);
+	const bool https = url.starts_with("https://");
+	CURLcode result = CURLE_UNKNOWN_OPTION;
+#if LIBCURL_VERSION_NUM >= 0x075500 // 7.85.0
+	result = setopt(handle, CURLOPT_REDIR_PROTOCOLS_STR, https ? "https" : "http,https");
+#endif
+	// Steam can load a libcurl older than the headers used for this build.
+	if (result == CURLE_UNKNOWN_OPTION)
+	{
+		const long mask = https ? CURLPROTO_HTTPS : (CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+		result = setopt(handle, CURLOPT_REDIR_PROTOCOLS, mask);
+#pragma GCC diagnostic pop
+	}
+	if (result == CURLE_OK)
+		setopt(handle, CURLOPT_FOLLOWLOCATION, 1L);
 }

@@ -125,8 +125,7 @@ AppInfoProvision::NetworkFailure httpsGet(const std::string& url,
 	// The CM list is a few KB.
 	CurlBodySink sink{&body, 1u << 20};
 	curlApi()->easy_setopt(c, CURLOPT_URL, url.c_str());
-	curlApi()->easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-	curlApi()->easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, curlRedirectProtocols(url));
+	curlEnableSafeRedirects(c, curlApi()->easy_setopt, url);
 	curlApi()->easy_setopt(c, CURLOPT_WRITEFUNCTION, curlBodySinkWrite);
 	curlApi()->easy_setopt(c, CURLOPT_WRITEDATA, &sink);
 	curlApi()->easy_setopt(c, CURLOPT_TIMEOUT_MS, timeoutMs);

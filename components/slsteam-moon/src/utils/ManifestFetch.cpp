@@ -254,8 +254,7 @@ HttpResponse httpGetHere(const std::string& url, const JobBudget* budget,
 		curlApi()->easy_setopt(c, CURLOPT_HTTPHEADER, requestHeaders);
 	}
 	curlApi()->easy_setopt(c, CURLOPT_URL, url.c_str());
-	curlApi()->easy_setopt(c, CURLOPT_FOLLOWLOCATION, method == "POST" ? 0L : 1L);
-	curlApi()->easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, curlRedirectProtocols(url));
+	if (method != "POST") curlEnableSafeRedirects(c, curlApi()->easy_setopt, url);
 	curlApi()->easy_setopt(c, CURLOPT_WRITEFUNCTION, curlBodySinkWrite);
 	curlApi()->easy_setopt(c, CURLOPT_WRITEDATA, &sink);
 	curlApi()->easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");

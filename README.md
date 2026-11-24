@@ -54,11 +54,21 @@ All components (`stm`, `SLSsteam`, `CloudRedirect`, `Lumen`, and `LuaTools`) liv
 
 ### Build & Deploy Everything Locally (Recommended)
 
+Building from source requires GNU Make, GCC/G++ with C++20 support, CMake 3.20+, a current Rust toolchain (Cargo), `pkg-config`, and the development packages for Lua 5.4, libcurl, and OpenSSL. For example, on Debian/Ubuntu, install the system dependencies with:
+
+```sh
+sudo apt install build-essential cmake pkg-config liblua5.4-dev libcurl4-openssl-dev libssl-dev
+```
+
+Run the build and installation as your regular user, without `sudo`:
+
 ```sh
 git clone https://github.com/mall0r/stm.git
 cd stm
 make install
 ```
+
+If a native compiler process is killed during the build, try `make install JOBS=2` to reduce the number of parallel C/C++ build jobs.
 
 Common `Makefile` targets:
 - `make` — compiles `SLSsteam`, 64-bit `CloudRedirect`, `Lumen`, and `bin/stm`.

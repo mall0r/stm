@@ -241,8 +241,7 @@ NetworkFailure httpGetJsonHere(const std::string& url, std::string& body,
 	// A provider answer becomes a cache pair, which is at most 16 MiB.
 	CurlBodySink sink{&body, 16u << 20};
 	curlApi()->easy_setopt(c, CURLOPT_URL, url.c_str());
-	curlApi()->easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-	curlApi()->easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, curlRedirectProtocols(url));
+	curlEnableSafeRedirects(c, curlApi()->easy_setopt, url);
 	curlApi()->easy_setopt(c, CURLOPT_WRITEFUNCTION, curlBodySinkWrite);
 	curlApi()->easy_setopt(c, CURLOPT_WRITEDATA, &sink);
 	// Bounded timeouts.  AppInfoProvision runs in setup() on the startup

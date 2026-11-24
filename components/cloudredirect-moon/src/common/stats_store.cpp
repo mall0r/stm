@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <condition_variable>
+#include <atomic>
 #include <memory>
 
 namespace fs = std::filesystem;
@@ -85,7 +86,11 @@ static AccountIdProvider g_accountIdProvider;
 static SchemaMissingCallback g_schemaMissingCb;
 // True for apps we manage; reconcile seeds their playtime from localconfig.vdf.
 static NamespacePredicate g_isNamespaceApp;
+#ifdef __cpp_lib_atomic_shared_ptr
+static std::atomic<std::shared_ptr<NamespacePredicate>> g_isEligible;
+#else
 static std::shared_ptr<NamespacePredicate> g_isEligible;
+#endif
 static bool IsEligible(uint32_t appId) {
     const auto pred = std::atomic_load(&g_isEligible);
 #ifdef __linux__
