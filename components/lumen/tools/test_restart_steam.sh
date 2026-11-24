@@ -77,6 +77,18 @@ result="$(
   exit 1
 }
 
+# Sandbox mode must never delegate to host systemd even if systemctl reports a unit.
+write_systemctl steamos
+result="$(
+  STM_SANDBOX=1 HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" SLS_RESTART_DRYRUN=1 \
+    bash "$RESTART_SH"
+)"
+[[ "$result" == "desktop:$TMP/home/.local/share/SLSsteam/path/steam" ]] || {
+  echo "FAIL: sandboxed restart must bypass host systemctl: $result" >&2
+  exit 1
+}
+write_systemctl desktop
+
 # Exercise the desktop signal state machine without touching a real Steam.
 STEAM_ROOT="$TMP/home/.steam/debian-installation"
 mkdir -p "$STEAM_ROOT/logs" "$TMP/home/.local/state" "$TMP/run"
@@ -240,6 +252,21 @@ grep -q ' already-gone$' "$TMP/home/.local/state/slsteam-moon/restart.log" || {
   echo "FAIL: already-gone restart outcome was not recorded" >&2
   exit 1
 }
+
+# Sandboxed restart places its lock inside HOME/.cache/lumen-private rather than XDG_RUNTIME_DIR.
+rm -rf "$TMP/run-sb"
+mkdir -p "$TMP/run-sb"
+: >"$EVENTS"
+STM_SANDBOX=1 HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$TMP/run-sb" \
+  TEST_EVENTS="$EVENTS" SLS_RESTART_GRACE_SECS=1 bash "$RESTART_SH"
+if [ -n "$(ls -A "$TMP/run-sb" 2>/dev/null || true)" ]; then
+  echo "FAIL: sandboxed restart touched shared XDG_RUNTIME_DIR" >&2
+  exit 1
+fi
+if [ -z "$(ls -A "$TMP/home/.cache/lumen-private" 2>/dev/null || true)" ]; then
+  echo "FAIL: sandboxed restart did not create lock in HOME/.cache/lumen-private" >&2
+  exit 1
+fi
 
 unlink "$TMP/home/.local/share/SLSsteam/path/steam"
 if HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" \

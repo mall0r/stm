@@ -10,6 +10,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -20,15 +22,79 @@ namespace RuntimeDir
 	// Relative directory used under whichever base is chosen.
 	inline const char* kSubdir = "SLSsteam";
 
-	// resolveBase(xdgRuntimeDir, home) -> the directory that should hold our
-	// private files, or "" when neither input is usable.
-	//
-	// Prefer $XDG_RUNTIME_DIR; without it (a bare session, a container) use
-	// $HOME/.cache. Never /tmp: it is shared with every other local user, so
-	// anyone could pre-create or replace these files there.
-	inline std::string resolveBase(const char* xdgRuntimeDir, const char* home)
+	inline bool envFlagTrue(const char* val)
 	{
-		if (xdgRuntimeDir != nullptr && xdgRuntimeDir[0] == '/')
+		if (val == nullptr || val[0] == '\0')
+		{
+			return false;
+		}
+		return std::strcmp(val, "1") == 0
+		    || std::strcmp(val, "true") == 0
+		    || std::strcmp(val, "TRUE") == 0
+		    || std::strcmp(val, "yes") == 0
+		    || std::strcmp(val, "YES") == 0;
+	}
+
+	// Detect an isolated-HOME sandbox (such as Twinverse's bwrap instances) where
+	// $XDG_RUNTIME_DIR is still bind-mounted from the host and shared across all
+	// concurrent instances. Pure overload so tests can exercise every signal.
+	inline bool isSandboxedEnv(const char* stmSandbox,
+	                           const char* twinverseKwin,
+	                           const char* twinverseUinputDir,
+	                           const char* twinverseVirtualUinput,
+	                           const char* bashEnv)
+	{
+		if (envFlagTrue(stmSandbox))
+		{
+			return true;
+		}
+		if (twinverseKwin != nullptr && twinverseKwin[0] != '\0')
+		{
+			return true;
+		}
+		if (twinverseUinputDir != nullptr && twinverseUinputDir[0] != '\0')
+		{
+			return true;
+		}
+		if (twinverseVirtualUinput != nullptr && twinverseVirtualUinput[0] != '\0')
+		{
+			return true;
+		}
+		if (bashEnv != nullptr && std::strstr(bashEnv, "/twinverse") != nullptr)
+		{
+			return true;
+		}
+		return false;
+	}
+
+	inline bool isSandboxed()
+	{
+		return isSandboxedEnv(std::getenv("STM_SANDBOX"),
+		                      std::getenv("TWINVERSE_KWIN_INSTANCE"),
+		                      std::getenv("TWINVERSE_UINPUT_SOCKET_DIR"),
+		                      std::getenv("TWINVERSE_VIRTUAL_UINPUT"),
+		                      std::getenv("BASH_ENV"));
+	}
+
+	// resolveBase(xdgRuntimeDir, home, overrideDir, sandboxed) -> the directory
+	// that should hold our private files, or "" when no input is usable.
+	//
+	// Priority:
+	//   1. Explicit absolute SLSSTEAM_RUNTIME_DIR override.
+	//   2. On a normal host session, $XDG_RUNTIME_DIR/SLSsteam.
+	//   3. Inside a sandbox (where $XDG_RUNTIME_DIR is shared with the host and
+	//      sibling instances) or without $XDG_RUNTIME_DIR, $HOME/.cache/SLSsteam.
+	// Never /tmp: it is shared with every other local user.
+	inline std::string resolveBase(const char* xdgRuntimeDir,
+	                               const char* home,
+	                               const char* overrideDir,
+	                               bool sandboxed)
+	{
+		if (overrideDir != nullptr && overrideDir[0] == '/')
+		{
+			return std::string(overrideDir);
+		}
+		if (!sandboxed && xdgRuntimeDir != nullptr && xdgRuntimeDir[0] == '/')
 		{
 			return std::string(xdgRuntimeDir) + "/" + kSubdir;
 		}
@@ -37,6 +103,21 @@ namespace RuntimeDir
 			return std::string(home) + "/.cache/" + kSubdir;
 		}
 		return std::string();
+	}
+
+	// Two-argument overload kept for existing callers and tests.
+	inline std::string resolveBase(const char* xdgRuntimeDir, const char* home)
+	{
+		return resolveBase(xdgRuntimeDir, home, nullptr, false);
+	}
+
+	// Resolve directly from the current process environment (sandbox-aware).
+	inline std::string resolveFromEnv()
+	{
+		return resolveBase(std::getenv("XDG_RUNTIME_DIR"),
+		                   std::getenv("HOME"),
+		                   std::getenv("SLSSTEAM_RUNTIME_DIR"),
+		                   isSandboxed());
 	}
 
 	// isPrivateDir(mode, uid, euid) -> true when a directory with this stat data

@@ -112,7 +112,7 @@ private:
 };
 
 // Per-process lock path "<dir>/<prefix>.<pid>" inside the user's PRIVATE
-// runtime directory (RuntimeDir::resolveBase).
+// runtime directory (RuntimeDir::resolveFromEnv).
 //
 // The lock must not live in a shared directory such as /tmp: any local process
 // could pre-create it and hold an exclusive flock on it, and since a caller
@@ -122,8 +122,7 @@ private:
 // as "no lock available" and PROCEED rather than skip.
 inline std::string perProcessPath(const char* prefix, pid_t pid = ::getpid())
 {
-	const std::string dir = RuntimeDir::resolveBase(::getenv("XDG_RUNTIME_DIR"),
-	                                                ::getenv("HOME"));
+	const std::string dir = RuntimeDir::resolveFromEnv();
 	if (dir.empty() || !RuntimeDir::ensureDir(dir)) return std::string();
 	char name[128];
 	std::snprintf(name, sizeof(name), "/%s.%d", prefix,

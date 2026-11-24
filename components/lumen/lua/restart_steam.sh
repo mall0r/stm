@@ -8,10 +8,251 @@ CHECK_ONLY="${1:-}"
 # the fresh client process.
 unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT STEAM_RUNTIME_LIBRARY_PATH STEAM_ZENITY _STM_WRAPPER_ACTIVE
 
+_stm_canonical_home() {
+  readlink -f "$HOME" 2>/dev/null || printf '%s' "$HOME"
+}
+
+_stm_home_mount_key() {
+  local pid="$1" target="$2"
+  [ -r "/proc/$pid/mountinfo" ] || return 1
+  awk -v target="$target" '
+    function unesc(s) {
+      gsub(/\\040/, " ", s)
+      gsub(/\\011/, "\t", s)
+      gsub(/\\134/, "\\", s)
+      return s
+    }
+    BEGIN {
+      sub(/\/+$/, "", target)
+      if (target == "") target = "/"
+      best_len = -1
+      best_key = ""
+    }
+    {
+      dev = $3
+      root = unesc($4)
+      mp = unesc($5)
+      sub(/\/+$/, "", mp)
+      if (mp == "") mp = "/"
+      mlen = -1
+      rem = ""
+      if (mp == "/") {
+        mlen = 1
+        rem = substr(target, 2)
+      } else if (target == mp) {
+        mlen = length(mp)
+        rem = ""
+      } else if (substr(target, 1, length(mp) + 1) == mp "/") {
+        mlen = length(mp)
+        rem = substr(target, length(mp) + 2)
+      }
+      if (mlen >= 0 && mlen >= best_len) {
+        best_len = mlen
+        sub(/\/+$/, "", root)
+        backing = (rem == "" ? (root == "" ? "/" : root) : root "/" rem)
+        best_key = dev "|" backing
+      }
+    }
+    END { if (best_key != "") print best_key }
+  ' "/proc/$pid/mountinfo" 2>/dev/null
+}
+
+_stm_is_sandboxed() {
+  case "${STM_SANDBOX:-}" in
+    1|true|TRUE|yes|YES) return 0 ;;
+  esac
+  if [ -n "${TWINVERSE_KWIN_INSTANCE:-}" ] \
+      || [ -n "${TWINVERSE_UINPUT_SOCKET_DIR:-}" ] \
+      || [ -n "${TWINVERSE_VIRTUAL_UINPUT:-}" ]; then
+    return 0
+  fi
+  case "${BASH_ENV:-}" in
+    */twinverse*) return 0 ;;
+  esac
+  if [ -r /proc/self/uid_map ] && [ -r /proc/self/mountinfo ]; then
+    if awk '
+      { saw=1; if ($1 == 0 && $2 == 0 && $3 >= 65536) full=1 }
+      END { exit (saw && !full) ? 0 : 1 }
+    ' /proc/self/uid_map 2>/dev/null; then
+      local chome
+      chome="$(_stm_canonical_home)"
+      if awk -v target="$chome" '
+        function unesc(s) { gsub(/\\040/, " ", s); gsub(/\\011/, "\t", s); gsub(/\\134/, "\\", s); return s }
+        BEGIN { sub(/\/+$/, "", target) }
+        { mp = unesc($5); sub(/\/+$/, "", mp); if (mp == target) found = 1 }
+        END { exit found ? 0 : 1 }
+      ' /proc/self/mountinfo 2>/dev/null; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+SANDBOXED=0
+if _stm_is_sandboxed; then
+  SANDBOXED=1
+fi
+
+CANON_HOME="$(_stm_canonical_home)"
+SELF_MOUNT_KEY="$(_stm_home_mount_key self "$CANON_HOME" 2>/dev/null || true)"
+
+_stm_filter_same_home_pids() {
+  local pid k
+  for pid in "$@"; do
+    case "$pid" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if [ -n "$SELF_MOUNT_KEY" ]; then
+      k="$(_stm_home_mount_key "$pid" "$CANON_HOME" 2>/dev/null || true)"
+      [ "$k" = "$SELF_MOUNT_KEY" ] || continue
+    fi
+    printf '%s\n' "$pid"
+  done
+}
+
+# Match exact comm in our HOME mount. Returns 0 if at least one matching PID
+# exists (or in non-sandboxed mock-pgrep test mode when pgrep exits 0 with no
+# PIDs). Prints matched PIDs to stdout.
+_stm_find_comm_pids() {
+  local want="$1"
+  if [ "$SANDBOXED" -eq 1 ]; then
+    local p comm k
+    for p in /proc/[0-9]*; do
+      p="${p#/proc/}"
+      read -r comm <"/proc/$p/comm" 2>/dev/null || continue
+      [ "$comm" = "$want" ] || continue
+      if [ -n "$SELF_MOUNT_KEY" ]; then
+        k="$(_stm_home_mount_key "$p" "$CANON_HOME" 2>/dev/null || true)"
+        [ "$k" = "$SELF_MOUNT_KEY" ] || continue
+      fi
+      printf '%s\n' "$p"
+    done
+    return 0
+  fi
+  local raw filtered
+  raw="$(pgrep -x "$want" 2>/dev/null)" || return 1
+  if [ -z "$raw" ]; then
+    # Mock pgrep in unit tests exits 0 with empty stdout.
+    return 0
+  fi
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ] || return 1
+  printf '%s\n' "$filtered"
+}
+
+_stm_find_pattern_pids() {
+  local pattern="$1"
+  if [ "$SANDBOXED" -eq 1 ]; then
+    local p cmdline k
+    for p in /proc/[0-9]*; do
+      p="${p#/proc/}"
+      [ "$p" = "$$" ] && continue
+      cmdline="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null || true)"
+      [ -n "$cmdline" ] || continue
+      printf '%s\n' "$cmdline" | grep -Eq "$pattern" || continue
+      if [ -n "$SELF_MOUNT_KEY" ]; then
+        k="$(_stm_home_mount_key "$p" "$CANON_HOME" 2>/dev/null || true)"
+        [ "$k" = "$SELF_MOUNT_KEY" ] || continue
+      fi
+      printf '%s\n' "$p"
+    done
+    return 0
+  fi
+  local raw filtered
+  raw="$(pgrep -f "$pattern" 2>/dev/null)" || return 1
+  if [ -z "$raw" ]; then
+    return 0
+  fi
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ] || return 1
+  printf '%s\n' "$filtered"
+}
+
+_stm_comm_alive() {
+  local pids
+  if [ "$SANDBOXED" -eq 1 ]; then
+    pids="$(_stm_find_comm_pids "$1")"
+    [ -n "$pids" ]
+    return $?
+  fi
+  _stm_find_comm_pids "$1" >/dev/null
+}
+
+_stm_pattern_alive() {
+  local pids
+  if [ "$SANDBOXED" -eq 1 ]; then
+    pids="$(_stm_find_pattern_pids "$1")"
+    [ -n "$pids" ]
+    return $?
+  fi
+  _stm_find_pattern_pids "$1" >/dev/null
+}
+
+_stm_steam_sh_alive() {
+  if [ "$SANDBOXED" -eq 1 ]; then
+    [ -n "$(_stm_find_pattern_pids '/steam.sh([[:space:]]|$)')" ]
+    return $?
+  fi
+  local raw filtered
+  raw="$(pgrep -f '/steam.sh([[:space:]]|$)' 2>/dev/null)" || return 1
+  [ -z "$raw" ] && return 0
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ]
+}
+
+_stm_srt_logger_alive() {
+  if [ "$SANDBOXED" -eq 1 ]; then
+    [ -n "$(_stm_find_pattern_pids 'srt-logger')" ]
+    return $?
+  fi
+  local raw filtered
+  raw="$(pgrep -f 'srt-logger' 2>/dev/null)" || return 1
+  [ -z "$raw" ] && return 0
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ]
+}
+
+_stm_kill_steam_term() {
+  local pids
+  pids="$(_stm_find_comm_pids steam 2>/dev/null)" || return 0
+  if [ -n "$pids" ]; then
+    kill -TERM $pids 2>/dev/null || true
+  elif [ "$SANDBOXED" -eq 0 ]; then
+    pkill -TERM -x steam >/dev/null 2>&1 || true
+  fi
+}
+
+_stm_kill_steam_kill() {
+  local pids
+  pids="$(_stm_find_comm_pids steam 2>/dev/null)" || return 0
+  if [ -n "$pids" ]; then
+    kill -KILL $pids 2>/dev/null || true
+  elif [ "$SANDBOXED" -eq 0 ]; then
+    pkill -KILL -x steam >/dev/null 2>&1 || true
+  fi
+}
+
+_stm_kill_pattern() {
+  local sig="$1" pattern="$2" pids
+  pids="$(_stm_find_pattern_pids "$pattern" 2>/dev/null)" || return 0
+  if [ -n "$pids" ]; then
+    kill "-$sig" $pids 2>/dev/null || true
+  elif [ "$SANDBOXED" -eq 0 ]; then
+    pkill "-$sig" -f "$pattern" >/dev/null 2>&1 || true
+  fi
+}
+
 # Serialize helpers from every Lumen/UI context. flock releases automatically
 # if the helper exits unexpectedly; mkdir is a fallback for minimal systems.
 if [ "$CHECK_ONLY" != "--check" ] && [ -z "${SLS_RESTART_DRYRUN:-}" ]; then
-  lock_base="${XDG_RUNTIME_DIR:-/tmp}"
+  if [ "$SANDBOXED" -eq 1 ]; then
+    lock_base="${LUMEN_RUNTIME_DIR:-$HOME/.cache/lumen-private}"
+    mkdir -p "$lock_base" 2>/dev/null || true
+    chmod 700 "$lock_base" 2>/dev/null || true
+  else
+    lock_base="${XDG_RUNTIME_DIR:-/tmp}"
+  fi
   [ -d "$lock_base" ] || lock_base="/tmp"
   lock_file="$lock_base/lumen-restart-${UID:-$(id -u)}.lock"
   if command -v flock >/dev/null 2>&1; then
@@ -25,8 +266,9 @@ if [ "$CHECK_ONLY" != "--check" ] && [ -z "${SLS_RESTART_DRYRUN:-}" ]; then
 fi
 
 # Game Mode sessions supervise Steam with a user service. Restarting that
-# service is safer than fighting its process supervisor.
-if command -v systemctl >/dev/null 2>&1; then
+# service is safer than fighting its process supervisor. Never call host
+# systemd from inside an isolated sandbox.
+if [ "$SANDBOXED" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
   : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
   export XDG_RUNTIME_DIR
 
@@ -104,9 +346,9 @@ if [ -f "$BOOTSTRAP_LOG" ]; then
 fi
 
 restart_outcome="already-gone"
-if pgrep -x steam >/dev/null 2>&1; then
+if _stm_comm_alive steam; then
   restart_outcome="escalated"
-  pkill -TERM -x steam >/dev/null 2>&1 || true
+  _stm_kill_steam_term
 
   grace="${SLS_RESTART_GRACE_SECS:-15}"
   case "$grace" in
@@ -124,7 +366,7 @@ if pgrep -x steam >/dev/null 2>&1; then
           | grep -q 'Shutdown'; then
         restart_outcome="clean"
       fi
-      if ! pgrep -x steam >/dev/null 2>&1; then
+      if ! _stm_comm_alive steam; then
         [ "$restart_outcome" = "escalated" ] && restart_outcome="already-gone"
         break
       fi
@@ -132,8 +374,8 @@ if pgrep -x steam >/dev/null 2>&1; then
     done
   fi
 
-  if pgrep -x steam >/dev/null 2>&1; then
-    pkill -KILL -x steam >/dev/null 2>&1 || true
+  if _stm_comm_alive steam; then
+    _stm_kill_steam_kill
     restart_outcome="escalated"
   fi
 fi
@@ -146,27 +388,27 @@ printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || printf unknown)" \
 # This polling exists only inside an explicit restart; it is not part of
 # Lumen's steady-state loop.
 for _ in $(seq 1 75); do
-  if ! pgrep -x steam >/dev/null 2>&1 \
-      && ! pgrep -f 'steamwebhelper' >/dev/null 2>&1 \
-      && ! pgrep -f '/steam.sh([[:space:]]|$)' >/dev/null 2>&1 \
-      && ! pgrep -f 'srt-logger' >/dev/null 2>&1; then
+  if ! _stm_comm_alive steam \
+      && ! _stm_pattern_alive 'steamwebhelper' \
+      && ! _stm_steam_sh_alive \
+      && ! _stm_srt_logger_alive; then
     break
   fi
   sleep 0.2
 done
 
-if pgrep -x steam >/dev/null 2>&1 \
-    || pgrep -f 'steamwebhelper' >/dev/null 2>&1 \
-    || pgrep -f '/steam.sh([[:space:]]|$)' >/dev/null 2>&1 \
-    || pgrep -f 'srt-logger' >/dev/null 2>&1; then
+if _stm_comm_alive steam \
+    || _stm_pattern_alive 'steamwebhelper' \
+    || _stm_steam_sh_alive \
+    || _stm_srt_logger_alive; then
   printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || printf unknown)" \
     "failed" >>"$restart_state_dir/restart.log" 2>/dev/null || true
   exit 1
 fi
 
 # Clean up only residual children from the client that is already gone.
-pkill -KILL -f 'steamwebhelper' >/dev/null 2>&1 || true
-pkill -KILL -f 'srt-logger' >/dev/null 2>&1 || true
+_stm_kill_pattern KILL 'steamwebhelper'
+_stm_kill_pattern KILL 'srt-logger'
 
 # A short quiescence period keeps the complete gap comfortably inside Lumen's
 # 45-second grace window while avoiding stale Steam IPC/session state.

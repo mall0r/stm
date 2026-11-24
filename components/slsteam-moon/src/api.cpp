@@ -190,8 +190,7 @@ void SLSAPI::init()
 	//
 	// Preparing it costs one 0600 file in a 0700 per-user directory and no
 	// thread beyond the watcher this function already created before.
-	const std::string dir = RuntimeDir::resolveBase(getenv("XDG_RUNTIME_DIR"),
-	                                                getenv("HOME"));
+	const std::string dir = RuntimeDir::resolveFromEnv();
 	if (dir.empty() || !RuntimeDir::ensureDir(dir))
 	{
 		g_pLog->info("API could not prepare a private runtime directory -> API unavailable\n");

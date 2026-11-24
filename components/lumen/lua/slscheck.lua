@@ -32,7 +32,7 @@ slscheck.AUTOFIX_CMD = "stm install && stm fix"
 
 -- Single-quote a token for safe POSIX-shell interpolation.
 local function shq(s)
-  return "'" .. tostring(s):gsub("'", "'\''") .. "'"
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
 -- is_loaded(opts) -> boolean. opts.mapped is injectable for tests; by default it
@@ -49,7 +49,8 @@ function slscheck.get_loaded(opts)
   return json.encode({ success = true, loaded = slscheck.is_loaded(opts) })
 end
 
--- The bash script the terminal runs: stops Steam cleanly, runs local stm
+-- The bash script the terminal runs: stops Steam cleanly (scoped to the current
+-- HOME mount so host / sibling sandboxes are never killed), runs local stm
 -- install + fix (using our local repository components), and relaunches Steam
 -- through stm launch. Pauses on failure so the error stays visible.
 function slscheck.autofix_script(cmd)
@@ -69,11 +70,49 @@ function slscheck.autofix_script(cmd)
     "  exit 1",
     "fi",
     'export PATH="$(dirname "$STM_BIN"):$PATH"',
-    'if pgrep -x steam >/dev/null 2>&1; then',
+    '_home_mount_key() {',
+    '  local pid="$1" target="$2"',
+    '  [ -r "/proc/$pid/mountinfo" ] || return 1',
+    '  awk -v target="$target" \'',
+    '    function unesc(s) { gsub(/\\\\040/, " ", s); gsub(/\\\\011/, "\\t", s); gsub(/\\\\134/, "\\\\", s); return s }',
+    '    BEGIN { sub(/\\/+$/, "", target); if (target == "") target = "/"; best_len = -1; best_key = "" }',
+    '    {',
+    '      dev = $3; root = unesc($4); mp = unesc($5); sub(/\\/+$/, "", mp); if (mp == "") mp = "/"',
+    '      mlen = -1; rem = ""',
+    '      if (mp == "/") { mlen = 1; rem = substr(target, 2) }',
+    '      else if (target == mp) { mlen = length(mp); rem = "" }',
+    '      else if (substr(target, 1, length(mp) + 1) == mp "/") { mlen = length(mp); rem = substr(target, length(mp) + 2) }',
+    '      if (mlen >= 0 && mlen >= best_len) {',
+    '        best_len = mlen',
+    '        sub(/\\/+$/, "", root)',
+    '        backing = (rem == "" ? (root == "" ? "/" : root) : root "/" rem)',
+    '        best_key = dev "|" backing',
+    '      }',
+    '    }',
+    '    END { if (best_key != "") print best_key }',
+    '  \' "/proc/$pid/mountinfo" 2>/dev/null',
+    '}',
+    '_scoped_steam_pids() {',
+    '  local canon_home self_key pid comm k',
+    '  canon_home="$(readlink -f "$HOME" 2>/dev/null || printf "%s" "$HOME")"',
+    '  self_key="$(_home_mount_key self "$canon_home")"',
+    '  for pid in /proc/[0-9]*; do',
+    '    pid="${pid#/proc/}"',
+    '    read -r comm <"/proc/$pid/comm" 2>/dev/null || continue',
+    '    [ "$comm" = "steam" ] || continue',
+    '    if [ -n "$self_key" ]; then',
+    '      k="$(_home_mount_key "$pid" "$canon_home")"',
+    '      [ "$k" = "$self_key" ] || continue',
+    '    fi',
+    '    printf "%s\\n" "$pid"',
+    '  done',
+    '}',
+    'STEAM_PIDS="$(_scoped_steam_pids)"',
+    'if [ -n "$STEAM_PIDS" ]; then',
     '  echo "Stopping Steam before repairing local hooks..."',
-    '  pkill -x steam 2>/dev/null || true',
+    '  kill -TERM $STEAM_PIDS 2>/dev/null || true',
     '  for _ in 1 2 3 4 5; do',
-    '    pgrep -x steam >/dev/null 2>&1 || break',
+    '    [ -n "$(_scoped_steam_pids)" ] || break',
     '    sleep 1',
     '  done',
     'fi',

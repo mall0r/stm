@@ -1,4 +1,4 @@
-use crate::{cheevo, config, install, proton, steam};
+use crate::{cheevo, config, install, proton, sandbox, steam};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -29,27 +29,29 @@ pub fn send_notification(title: &str, body: &str, timeout_seconds: u64) {
         timeout_seconds
     };
 
-    let mut cmd = Command::new("notify-send");
-    cmd.args([
-        "-a",
-        "Steam Tool Manager",
-        "-i",
-        "steam",
-        "-t",
-        &(timeout * 1000).to_string(),
-        title,
-        body,
-    ]);
-    if env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
-        let uid = unsafe { libc::geteuid() };
-        let bus_path = format!("/run/user/{uid}/bus");
-        if let Ok(meta) = fs::metadata(&bus_path) {
-            if meta.file_type().is_socket() {
-                cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus_path}"));
+    if !sandbox::is_sandboxed() {
+        let mut cmd = Command::new("notify-send");
+        cmd.args([
+            "-a",
+            "Steam Tool Manager",
+            "-i",
+            "steam",
+            "-t",
+            &(timeout * 1000).to_string(),
+            title,
+            body,
+        ]);
+        if env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
+            let uid = unsafe { libc::geteuid() };
+            let bus_path = format!("/run/user/{uid}/bus");
+            if let Ok(meta) = fs::metadata(&bus_path) {
+                if meta.file_type().is_socket() {
+                    cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus_path}"));
+                }
             }
         }
+        let _ = cmd.status();
     }
-    let _ = cmd.status();
 
     let home = env::var("HOME").unwrap_or_default();
     if !home.is_empty() {
@@ -201,7 +203,8 @@ fn acquire_lock() -> Option<LockGuard> {
     if let Ok(data) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = data.trim().parse::<libc::pid_t>() {
             if pid > 0 {
-                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                let alive = unsafe { libc::kill(pid, 0) } == 0
+                    && sandbox::pid_matches_current_home(pid as u32);
                 if alive {
                     return None;
                 }

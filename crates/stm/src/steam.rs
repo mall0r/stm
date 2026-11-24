@@ -1,3 +1,4 @@
+use crate::sandbox;
 use regex::Regex;
 use std::collections::HashSet;
 use std::env;
@@ -5,7 +6,6 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -116,44 +116,30 @@ pub fn detect_active_steam_arch() -> String {
 }
 
 pub fn is_steam_running() -> bool {
-    if let Ok(out) = Command::new("pgrep").args(["-x", "steam"]).output() {
-        if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-            return true;
-        }
-    }
-    if let Ok(out) = Command::new("pgrep").args(["-x", "steamwebhelper"]).output() {
-        if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-            return true;
-        }
-    }
-    false
+    !sandbox::find_pids_in_home(Some("steam"), None).is_empty()
+        || !sandbox::find_pids_in_home(Some("steamwebhelper"), None).is_empty()
 }
 
 pub fn is_steam_web_helper_running() -> bool {
-    if let Ok(out) = Command::new("pgrep").args(["-f", "steamwebhelper"]).output() {
-        return out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty();
-    }
-    false
+    !sandbox::find_pids_in_home(None, Some("steamwebhelper")).is_empty()
 }
 
 pub fn kill_steam() {
-    let _ = Command::new("pkill").args(["-9", "-x", "steam"]).status();
-    let _ = Command::new("pkill")
-        .args(["-9", "-x", "steamwebhelper"])
-        .status();
-    let _ = Command::new("pkill").args(["-9", "-x", "lumen"]).status();
+    sandbox::kill_pids_in_home(Some("steam"), None, libc::SIGKILL);
+    sandbox::kill_pids_in_home(Some("steamwebhelper"), None, libc::SIGKILL);
+    sandbox::kill_pids_in_home(Some("lumen"), None, libc::SIGKILL);
     thread::sleep(Duration::from_secs(1));
 }
 
 pub fn discover_steam_web_helper_port() -> u16 {
-    if let Ok(out) = Command::new("pgrep").args(["-a", "steamwebhelper"]).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Ok(re) = Regex::new(r"--remote-debugging-port=(\d+)") {
-                if let Some(caps) = re.captures(&text) {
-                    if let Ok(p) = caps[1].parse::<u16>() {
-                        return p;
-                    }
+    let Ok(re) = Regex::new(r"--remote-debugging-port=(\d+)") else {
+        return 0;
+    };
+    for pid in sandbox::find_pids_in_home(None, Some("steamwebhelper")) {
+        if let Some(cmd) = sandbox::read_cmdline(pid) {
+            if let Some(caps) = re.captures(&cmd) {
+                if let Ok(p) = caps[1].parse::<u16>() {
+                    return p;
                 }
             }
         }
@@ -171,7 +157,10 @@ pub fn check_cef_port() -> (bool, u16) {
         }
     };
 
-    for rel in [".local/share/Lumen/cef_port", ".local/share/SLSsteam/cef_port"] {
+    for rel in [
+        ".local/share/Lumen/cef_port",
+        ".local/share/SLSsteam/cef_port",
+    ] {
         if let Ok(data) = fs::read_to_string(PathBuf::from(&home).join(rel)) {
             if let Some(first) = data.split_whitespace().next() {
                 if let Ok(p) = first.parse::<u16>() {
@@ -186,7 +175,16 @@ pub fn check_cef_port() -> (bool, u16) {
         add_port(discovered);
     }
 
-    add_port(8080);
+    // Outside an isolated sandbox, probe default CEF port 8080 as a fallback.
+    // Inside an isolated sandbox, avoid falsely matching host Steam's 8080 when
+    // this instance either already published a dynamic port or has no local
+    // steamwebhelper running.
+    drop(add_port);
+    if !sandbox::is_isolated_env() || (ports.is_empty() && is_steam_web_helper_running()) {
+        if seen.insert(8080) {
+            ports.push(8080);
+        }
+    }
 
     if let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1200))
@@ -425,11 +423,7 @@ mod tests {
         assert!(clean_blocking_steam_cfg(dir.path()).unwrap());
         assert!(!cfg.exists());
 
-        fs::write(
-            &cfg,
-            "BootStrapperInhibitAll=enable\nCustomKey=1\n",
-        )
-        .unwrap();
+        fs::write(&cfg, "BootStrapperInhibitAll=enable\nCustomKey=1\n").unwrap();
         assert!(clean_blocking_steam_cfg(dir.path()).unwrap());
         assert_eq!(fs::read_to_string(&cfg).unwrap(), "CustomKey=1\n");
     }
@@ -443,7 +437,10 @@ mod tests {
             "buildid: SLSsteam.so old\nFailed to find all patterns\nbuildid: SLSsteam.so new\nAll hooks OK\n",
         )
         .unwrap();
-        assert_eq!(check_slsteam_log_failure(dir.path().to_str().unwrap()).0, false);
+        assert_eq!(
+            check_slsteam_log_failure(dir.path().to_str().unwrap()).0,
+            false
+        );
 
         fs::write(
             &log,

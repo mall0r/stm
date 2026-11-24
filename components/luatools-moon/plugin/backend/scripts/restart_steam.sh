@@ -1,197 +1,418 @@
 #!/usr/bin/env bash
-# restart_steam.sh — Linux restart helper for luatools-moon.
-#
-# Upstream's auto_update.restart_steam() runs `killall steam && steam &`
-# on Linux. That has two problems for slsteam-moon:
-#   1. It relaunches the bare `steam` binary, NOT the slsteam-moon
-#      wrapper, so SLSsteam.so is never injected (LD_AUDIT missing) and
-#      the freshly-added game is not provisioned -> it doesn't appear in
-#      the library.
-#   2. `killall steam` matches only an exact "steam" process and the
-#      `&&` means the relaunch is skipped whenever it returns non-zero
-#      (common: the process is steam.sh / steamwebhelper), and there is
-#      no wait, so the new client races the dying one.
-#
-# This script terminates Steam cleanly, waits for it to fully exit, then
-# relaunches through the slsteam-moon wrapper (installed on PATH at
-# ~/.local/share/SLSsteam/path/steam by slsteam-moon's setup.sh) so the
-# injection + provisioning happen on the next start.
-#
-# Detached via setsid+nohup so it survives the dying Steam session.
-
+# Restart Steam through the slsteam-moon launcher while surviving Steam's exit.
 set -u
 
-# Steam exports LD_LIBRARY_PATH/LD_AUDIT pointing at its runtime; strip
-# them so our relaunch and any child binaries use system libraries.
-unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT STEAM_RUNTIME_LIBRARY_PATH STEAM_ZENITY
+CHECK_ONLY="${1:-}"
 
-# --- Game Mode (gamescope session) fast path --------------------------------
-# On a handheld/Deck-class session Steam is NOT launched from a .desktop; it is
-# supervised by a gamescope-session systemd *user* unit (Bazzite/ChimeraOS:
-# gamescope-session-plus@steam.service). A plain kill+relaunch fights that
-# supervisor, so when such a unit is active we just restart it — the session
-# re-sources its config (incl. our STEAMCMD override) and brings Steam back
-# through the slsteam-moon wrapper, so injection is preserved.
-#
-# Discovered generically (NOT hardcoded to "-plus") so it adapts to any distro
-# that exposes a "gamescope-session*" user unit. If none is active we fall
-# through to the desktop kill+relaunch path below.
-if command -v systemctl >/dev/null 2>&1; then
+# Steam's runtime variables can break system utilities and must not leak into
+# the fresh client process.
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT STEAM_RUNTIME_LIBRARY_PATH STEAM_ZENITY _STM_WRAPPER_ACTIVE
+
+_stm_canonical_home() {
+  readlink -f "$HOME" 2>/dev/null || printf '%s' "$HOME"
+}
+
+_stm_home_mount_key() {
+  local pid="$1" target="$2"
+  [ -r "/proc/$pid/mountinfo" ] || return 1
+  awk -v target="$target" '
+    function unesc(s) {
+      gsub(/\\040/, " ", s)
+      gsub(/\\011/, "\t", s)
+      gsub(/\\134/, "\\", s)
+      return s
+    }
+    BEGIN {
+      sub(/\/+$/, "", target)
+      if (target == "") target = "/"
+      best_len = -1
+      best_key = ""
+    }
+    {
+      dev = $3
+      root = unesc($4)
+      mp = unesc($5)
+      sub(/\/+$/, "", mp)
+      if (mp == "") mp = "/"
+      mlen = -1
+      rem = ""
+      if (mp == "/") {
+        mlen = 1
+        rem = substr(target, 2)
+      } else if (target == mp) {
+        mlen = length(mp)
+        rem = ""
+      } else if (substr(target, 1, length(mp) + 1) == mp "/") {
+        mlen = length(mp)
+        rem = substr(target, length(mp) + 2)
+      }
+      if (mlen >= 0 && mlen >= best_len) {
+        best_len = mlen
+        sub(/\/+$/, "", root)
+        backing = (rem == "" ? (root == "" ? "/" : root) : root "/" rem)
+        best_key = dev "|" backing
+      }
+    }
+    END { if (best_key != "") print best_key }
+  ' "/proc/$pid/mountinfo" 2>/dev/null
+}
+
+_stm_is_sandboxed() {
+  case "${STM_SANDBOX:-}" in
+    1|true|TRUE|yes|YES) return 0 ;;
+  esac
+  if [ -n "${TWINVERSE_KWIN_INSTANCE:-}" ] \
+      || [ -n "${TWINVERSE_UINPUT_SOCKET_DIR:-}" ] \
+      || [ -n "${TWINVERSE_VIRTUAL_UINPUT:-}" ]; then
+    return 0
+  fi
+  case "${BASH_ENV:-}" in
+    */twinverse*) return 0 ;;
+  esac
+  if [ -r /proc/self/uid_map ] && [ -r /proc/self/mountinfo ]; then
+    if awk '
+      { saw=1; if ($1 == 0 && $2 == 0 && $3 >= 65536) full=1 }
+      END { exit (saw && !full) ? 0 : 1 }
+    ' /proc/self/uid_map 2>/dev/null; then
+      local chome
+      chome="$(_stm_canonical_home)"
+      if awk -v target="$chome" '
+        function unesc(s) { gsub(/\\040/, " ", s); gsub(/\\011/, "\t", s); gsub(/\\134/, "\\", s); return s }
+        BEGIN { sub(/\/+$/, "", target) }
+        { mp = unesc($5); sub(/\/+$/, "", mp); if (mp == target) found = 1 }
+        END { exit found ? 0 : 1 }
+      ' /proc/self/mountinfo 2>/dev/null; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+SANDBOXED=0
+if _stm_is_sandboxed; then
+  SANDBOXED=1
+fi
+
+CANON_HOME="$(_stm_canonical_home)"
+SELF_MOUNT_KEY="$(_stm_home_mount_key self "$CANON_HOME" 2>/dev/null || true)"
+
+_stm_filter_same_home_pids() {
+  local pid k
+  for pid in "$@"; do
+    case "$pid" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if [ -n "$SELF_MOUNT_KEY" ]; then
+      k="$(_stm_home_mount_key "$pid" "$CANON_HOME" 2>/dev/null || true)"
+      [ "$k" = "$SELF_MOUNT_KEY" ] || continue
+    fi
+    printf '%s\n' "$pid"
+  done
+}
+
+# Match exact comm in our HOME mount. Returns 0 if at least one matching PID
+# exists (or in non-sandboxed mock-pgrep test mode when pgrep exits 0 with no
+# PIDs). Prints matched PIDs to stdout.
+_stm_find_comm_pids() {
+  local want="$1"
+  if [ "$SANDBOXED" -eq 1 ]; then
+    local p comm k
+    for p in /proc/[0-9]*; do
+      p="${p#/proc/}"
+      read -r comm <"/proc/$p/comm" 2>/dev/null || continue
+      [ "$comm" = "$want" ] || continue
+      if [ -n "$SELF_MOUNT_KEY" ]; then
+        k="$(_stm_home_mount_key "$p" "$CANON_HOME" 2>/dev/null || true)"
+        [ "$k" = "$SELF_MOUNT_KEY" ] || continue
+      fi
+      printf '%s\n' "$p"
+    done
+    return 0
+  fi
+  local raw filtered
+  raw="$(pgrep -x "$want" 2>/dev/null)" || return 1
+  if [ -z "$raw" ]; then
+    # Mock pgrep in unit tests exits 0 with empty stdout.
+    return 0
+  fi
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ] || return 1
+  printf '%s\n' "$filtered"
+}
+
+_stm_find_pattern_pids() {
+  local pattern="$1"
+  if [ "$SANDBOXED" -eq 1 ]; then
+    local p cmdline k
+    for p in /proc/[0-9]*; do
+      p="${p#/proc/}"
+      [ "$p" = "$$" ] && continue
+      cmdline="$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null || true)"
+      [ -n "$cmdline" ] || continue
+      printf '%s\n' "$cmdline" | grep -Eq "$pattern" || continue
+      if [ -n "$SELF_MOUNT_KEY" ]; then
+        k="$(_stm_home_mount_key "$p" "$CANON_HOME" 2>/dev/null || true)"
+        [ "$k" = "$SELF_MOUNT_KEY" ] || continue
+      fi
+      printf '%s\n' "$p"
+    done
+    return 0
+  fi
+  local raw filtered
+  raw="$(pgrep -f "$pattern" 2>/dev/null)" || return 1
+  if [ -z "$raw" ]; then
+    return 0
+  fi
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ] || return 1
+  printf '%s\n' "$filtered"
+}
+
+_stm_comm_alive() {
+  local pids
+  if [ "$SANDBOXED" -eq 1 ]; then
+    pids="$(_stm_find_comm_pids "$1")"
+    [ -n "$pids" ]
+    return $?
+  fi
+  _stm_find_comm_pids "$1" >/dev/null
+}
+
+_stm_pattern_alive() {
+  local pids
+  if [ "$SANDBOXED" -eq 1 ]; then
+    pids="$(_stm_find_pattern_pids "$1")"
+    [ -n "$pids" ]
+    return $?
+  fi
+  _stm_find_pattern_pids "$1" >/dev/null
+}
+
+_stm_steam_sh_alive() {
+  if [ "$SANDBOXED" -eq 1 ]; then
+    [ -n "$(_stm_find_pattern_pids '/steam.sh([[:space:]]|$)')" ]
+    return $?
+  fi
+  local raw filtered
+  raw="$(pgrep -f '/steam.sh([[:space:]]|$)' 2>/dev/null)" || return 1
+  [ -z "$raw" ] && return 0
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ]
+}
+
+_stm_srt_logger_alive() {
+  if [ "$SANDBOXED" -eq 1 ]; then
+    [ -n "$(_stm_find_pattern_pids 'srt-logger')" ]
+    return $?
+  fi
+  local raw filtered
+  raw="$(pgrep -f 'srt-logger' 2>/dev/null)" || return 1
+  [ -z "$raw" ] && return 0
+  filtered="$(_stm_filter_same_home_pids $raw)"
+  [ -n "$filtered" ]
+}
+
+_stm_kill_steam_term() {
+  local pids
+  pids="$(_stm_find_comm_pids steam 2>/dev/null)" || return 0
+  if [ -n "$pids" ]; then
+    kill -TERM $pids 2>/dev/null || true
+  elif [ "$SANDBOXED" -eq 0 ]; then
+    pkill -TERM -x steam >/dev/null 2>&1 || true
+  fi
+}
+
+_stm_kill_steam_kill() {
+  local pids
+  pids="$(_stm_find_comm_pids steam 2>/dev/null)" || return 0
+  if [ -n "$pids" ]; then
+    kill -KILL $pids 2>/dev/null || true
+  elif [ "$SANDBOXED" -eq 0 ]; then
+    pkill -KILL -x steam >/dev/null 2>&1 || true
+  fi
+}
+
+_stm_kill_pattern() {
+  local sig="$1" pattern="$2" pids
+  pids="$(_stm_find_pattern_pids "$pattern" 2>/dev/null)" || return 0
+  if [ -n "$pids" ]; then
+    kill "-$sig" $pids 2>/dev/null || true
+  elif [ "$SANDBOXED" -eq 0 ]; then
+    pkill "-$sig" -f "$pattern" >/dev/null 2>&1 || true
+  fi
+}
+
+# Serialize helpers from every Lumen/UI context. flock releases automatically
+# if the helper exits unexpectedly; mkdir is a fallback for minimal systems.
+if [ "$CHECK_ONLY" != "--check" ] && [ -z "${SLS_RESTART_DRYRUN:-}" ]; then
+  if [ "$SANDBOXED" -eq 1 ]; then
+    lock_base="${LUMEN_RUNTIME_DIR:-$HOME/.cache/lumen-private}"
+    mkdir -p "$lock_base" 2>/dev/null || true
+    chmod 700 "$lock_base" 2>/dev/null || true
+  else
+    lock_base="${XDG_RUNTIME_DIR:-/tmp}"
+  fi
+  [ -d "$lock_base" ] || lock_base="/tmp"
+  lock_file="$lock_base/lumen-restart-${UID:-$(id -u)}.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$lock_file" || exit 1
+    flock -n 9 || exit 0
+  else
+    lock_dir="${lock_file}.d"
+    mkdir "$lock_dir" 2>/dev/null || exit 0
+    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT HUP INT TERM
+  fi
+fi
+
+# Game Mode sessions supervise Steam with a user service. Restarting that
+# service is safer than fighting its process supervisor. Never call host
+# systemd from inside an isolated sandbox.
+if [ "$SANDBOXED" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
   : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
   export XDG_RUNTIME_DIR
 
-  # SteamOS Game Mode: Steam runs as its OWN user unit (steam-launcher.service),
-  # separate from the gamescope compositor (gamescope-session.service, which is
-  # RefuseManualStart=yes and therefore CANNOT be restarted directly — that is
-  # exactly why the button did nothing on SteamOS: the glob below matched the
-  # un-restartable compositor). Restart just Steam: it comes back through our
-  # steam-launcher.service.d drop-in (slsteam-moon wrapper on PATH, injection
-  # preserved) while the compositor stays up. Checked BEFORE the gamescope glob.
   if systemctl --user is-active --quiet steam-launcher.service 2>/dev/null; then
-    if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then echo "unit:steam-launcher.service"; exit 0; fi
-    setsid nohup systemctl --user restart steam-launcher.service </dev/null >/dev/null 2>&1 &
+    if [ "$CHECK_ONLY" = "--check" ]; then exit 0; fi
+    if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then
+      echo "unit:steam-launcher.service"
+      exit 0
+    fi
+    setsid nohup systemctl --user restart steam-launcher.service 9>&- \
+      </dev/null >/dev/null 2>&1 &
     exit 0
   fi
 
-  # Bazzite/ChimeraOS Game Mode: Steam is supervised by a gamescope-session*
-  # service (e.g. gamescope-session-plus@steam.service). Restart that unit — it
-  # re-sources its config (incl. our STEAMCMD override) and brings Steam back
-  # through the wrapper. Discovered generically (NOT hardcoded to "-plus").
   gs_unit="$(
     systemctl --user list-units --type=service --state=active \
       --plain --no-legend 'gamescope-session*' 2>/dev/null \
       | awk '{print $1}' | head -n1
   )"
   if [ -n "${gs_unit:-}" ]; then
-    if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then echo "unit:$gs_unit"; exit 0; fi
-    setsid nohup systemctl --user restart "$gs_unit" </dev/null >/dev/null 2>&1 &
+    if [ "$CHECK_ONLY" = "--check" ]; then exit 0; fi
+    if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then
+      echo "unit:$gs_unit"
+      exit 0
+    fi
+    setsid nohup systemctl --user restart "$gs_unit" 9>&- \
+      </dev/null >/dev/null 2>&1 &
     exit 0
   fi
 fi
-# --- end Game Mode fast path ------------------------------------------------
 
-# Resolve a launcher, preferring the slsteam-moon wrapper so injection
-# is honoured. Fall back to the distro launcher only if the wrapper is
-# absent (degraded: no injection, but at least Steam restarts).
-LAUNCHER=""
-for candidate in \
-  "$HOME/.local/share/SLSsteam/path/steam" \
-  "/usr/bin/steam" \
-  "/usr/games/steam" \
-  "/usr/local/bin/steam"; do
-  if [ -x "$candidate" ]; then
-    LAUNCHER="$candidate"
-    break
-  fi
-done
-if [ -z "$LAUNCHER" ] && command -v steam >/dev/null 2>&1; then
-  LAUNCHER="$(command -v steam)"
+# Desktop sessions require the slsteam-moon wrapper. Never close Steam when the
+# only relaunch option would omit SLSsteam/Lumen injection.
+LAUNCHER="$HOME/.local/share/SLSsteam/path/steam"
+if [ ! -x "$LAUNCHER" ] && [ -x "$HOME/.local/bin/steam" ]; then
+  LAUNCHER="$HOME/.local/bin/steam"
 fi
+if [ ! -x "$LAUNCHER" ]; then
+  if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then echo "desktop:none"; fi
+  exit 1
+fi
+if [ "$CHECK_ONLY" = "--check" ]; then exit 0; fi
 
-# Dry-run seam (tests): report the desktop decision and exit BEFORE touching
-# the running Steam, so the strategy can be pinned without killing anything.
 if [ -n "${SLS_RESTART_DRYRUN:-}" ]; then
-  echo "desktop:${LAUNCHER:-none}"
+  echo "desktop:$LAUNCHER"
   exit 0
 fi
 
-# --- Shutdown + relaunch ----------------------------------------------------
-# This path is on the user's critical path: they watch the window close and wait
-# for the next client. A measured restart spent 15s between Steam's own
-# `Shutdown` line and the relaunch, so every wait here ends the instant its
-# condition is met, and nothing is waited on that cannot actually block a new
-# client.
-#
-# Two invariants this must not trade away:
-#   1. The quit has to be the CLEAN one. Steam writes `Shutdown` to
-#      bootstrap_log.txt from the bootstrapper's normal exit path; without that
-#      line the next startup runs `Checking for update on startup` plus
-#      `Verifying all executable checksums` (measured median 3s, p90 4s, max
-#      28s, plus an HTTPS manifest round-trip). SIGKILL skips the write, so
-#      signals stay a last resort rather than the default.
-#   2. Never start a second client over a live one.
+# Steam's normal exit path performs a user-initiated account logoff. Relaunching
+# from the same desktop session then leaves this client at SharedJSContext and
+# it never calls LogOn(). Flush pending writes first, request a normal client
+# shutdown, and use the bootstrapper's Shutdown record as the clean-exit
+# evidence. If TERM does not produce that evidence within the grace window,
+# preserve the old authenticated-session fallback and escalate to KILL.
+sync
 
-restart_trace() {
-  printf '%s [restart_steam] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" \
-    >> "$HOME/.lumen.log" 2>/dev/null || true
-}
-
-now_ms() {
-  local value
-  value="$(date +%s%3N 2>/dev/null)"
-  case "$value" in
-    ''|*[!0-9]*) echo 0 ;;
-    *)           echo "$value" ;;
-  esac
-}
-
-since_ms() { # $1 start stamp from now_ms
-  local end
-  end="$(now_ms)"
-  if [ "$1" = 0 ] || [ "$end" = 0 ]; then echo '?'; else echo $(( end - $1 )); fi
-}
-
-# The client and its webhelper are the only processes that gate a relaunch:
-# Steam's single-instance guard is the client's own IPC endpoint. `steam.sh` is
-# the client's PARENT, so it always outlives it, and the srt-logger helpers are
-# reparented to init and merely hold log FDs. Waiting on either of those only
-# postpones the restart — and refusing over them cancelled restarts outright.
-client_alive() {
-  pgrep -x steam >/dev/null 2>&1 && return 0
-  pgrep -x steamwebhelper >/dev/null 2>&1 && return 0
+resolve_bootstrap_log() {
+  local steam_root
+  for steam_root in \
+    "$HOME/.steam/steam" \
+    "$HOME/.local/share/Steam" \
+    "$HOME/.steam/debian-installation"; do
+    if [ -f "$steam_root/logs/bootstrap_log.txt" ]; then
+      printf '%s\n' "$steam_root/logs/bootstrap_log.txt"
+      return 0
+    fi
+  done
   return 1
 }
 
-# Poll until the client is gone. $1 = number of 100ms slices to allow.
-await_client_exit() {
-  local slices="$1" i=0
-  while [ "$i" -lt "$slices" ]; do
-    client_alive || return 0
-    sleep 0.1
-    i=$(( i + 1 ))
-  done
-  ! client_alive
-}
-
-restart_begin="$(now_ms)"
-
-# Only ask a RUNNING client to quit. With nothing to answer the request,
-# `steam -shutdown` boots an entire bootstrapper just to deliver it: measured at
-# ~10s, ending in `Verifying all executable checksums` and no `Shutdown` line —
-# precisely the cost this path exists to avoid.
-if client_alive; then
-  shutdown_begin="$(now_ms)"
-  if command -v steam >/dev/null 2>&1; then
-    steam -shutdown >/dev/null 2>&1 || true
-  fi
-
-  if ! await_client_exit 120; then  # up to ~12s for the clean quit
-    restart_trace 'clean shutdown unfinished after 12s, escalating to SIGTERM'
-    pkill -TERM -x steam >/dev/null 2>&1 || true
-    pkill -TERM -x steamwebhelper >/dev/null 2>&1 || true
-    if ! await_client_exit 30; then  # up to ~3s
-      restart_trace 'SIGTERM did not stop Steam, escalating to SIGKILL (next start will re-verify)'
-      pkill -KILL -x steam >/dev/null 2>&1 || true
-      pkill -KILL -x steamwebhelper >/dev/null 2>&1 || true
-      await_client_exit 20 || true
-    fi
-  fi
-  restart_trace "shutdown completed in $(since_ms "$shutdown_begin")ms"
+BOOTSTRAP_LOG="$(resolve_bootstrap_log 2>/dev/null || true)"
+bootstrap_offset=0
+if [ -f "$BOOTSTRAP_LOG" ]; then
+  bootstrap_offset="$(wc -c <"$BOOTSTRAP_LOG" 2>/dev/null || printf '0')"
 fi
 
-if client_alive; then
-  # Report it: the caller detaches this script and discards the exit code, so a
-  # silent abort is indistinguishable from Steam never coming back.
-  restart_trace 'aborted: Steam is still running, refusing to start a second client'
+restart_outcome="already-gone"
+if _stm_comm_alive steam; then
+  restart_outcome="escalated"
+  _stm_kill_steam_term
+
+  grace="${SLS_RESTART_GRACE_SECS:-15}"
+  case "$grace" in
+    ''|*[!0-9]*) grace=15 ;;
+  esac
+  polls=$((grace * 5))
+  if [ "$polls" -gt 0 ]; then
+    for _ in $(seq 1 "$polls"); do
+      bootstrap_size=0
+      if [ -f "$BOOTSTRAP_LOG" ]; then
+        bootstrap_size="$(wc -c <"$BOOTSTRAP_LOG" 2>/dev/null || printf '0')"
+      fi
+      if [ "$bootstrap_size" -gt "$bootstrap_offset" ] \
+          && tail -c "+$((bootstrap_offset + 1))" "$BOOTSTRAP_LOG" 2>/dev/null \
+          | grep -q 'Shutdown'; then
+        restart_outcome="clean"
+      fi
+      if ! _stm_comm_alive steam; then
+        [ "$restart_outcome" = "escalated" ] && restart_outcome="already-gone"
+        break
+      fi
+      sleep 0.2
+    done
+  fi
+
+  if _stm_comm_alive steam; then
+    _stm_kill_steam_kill
+    restart_outcome="escalated"
+  fi
+fi
+
+restart_state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/slsteam-moon"
+mkdir -p "$restart_state_dir" 2>/dev/null || true
+printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || printf unknown)" \
+  "$restart_outcome" >>"$restart_state_dir/restart.log" 2>/dev/null || true
+
+# This polling exists only inside an explicit restart; it is not part of
+# Lumen's steady-state loop.
+for _ in $(seq 1 75); do
+  if ! _stm_comm_alive steam \
+      && ! _stm_pattern_alive 'steamwebhelper' \
+      && ! _stm_steam_sh_alive \
+      && ! _stm_srt_logger_alive; then
+    break
+  fi
+  sleep 0.2
+done
+
+if _stm_comm_alive steam \
+    || _stm_pattern_alive 'steamwebhelper' \
+    || _stm_steam_sh_alive \
+    || _stm_srt_logger_alive; then
+  printf '%s %s\n' "$(date '+%F %T' 2>/dev/null || printf unknown)" \
+    "failed" >>"$restart_state_dir/restart.log" 2>/dev/null || true
   exit 1
 fi
 
-# Brief settle so the exiting client's socket and pipe files are reaped before a
-# new client probes them. The old fixed 1s was pure latency on every restart.
-sleep 0.3
+# Clean up only residual children from the client that is already gone.
+_stm_kill_pattern KILL 'steamwebhelper'
+_stm_kill_pattern KILL 'srt-logger'
 
-if [ -n "$LAUNCHER" ]; then
-  setsid nohup "$LAUNCHER" </dev/null >/dev/null 2>&1 &
-fi
-restart_trace "relaunch issued $(since_ms "$restart_begin")ms after the request"
+# A short quiescence period keeps the complete gap comfortably inside Lumen's
+# 45-second grace window while avoiding stale Steam IPC/session state.
+sleep 12
+cd "$HOME" || exit 1
+nohup "$LAUNCHER" 9>&- </dev/null >/dev/null 2>&1 &
 exit 0

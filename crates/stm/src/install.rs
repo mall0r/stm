@@ -1,4 +1,4 @@
-use crate::{assets, config, steam, ui, updater, wrapper};
+use crate::{assets, config, sandbox, steam, ui, updater, wrapper};
 use chrono::Local;
 use config::{Component, Manifest};
 use regex::Regex;
@@ -926,14 +926,25 @@ pub fn install(target_arch_arg: &str, current_version: Option<&str>) -> Result<(
     patch_lumen_about(&lumen_dir, Some(&manifest), arch_num);
     patch_lua_tools(&plugin_dir);
 
-    let uid = unsafe { libc::geteuid() }.to_string();
-    let _ = Command::new("pkill")
-        .args(["-u", &uid, "-xf", &lumen_dir.join("lumen").to_string_lossy()])
-        .status();
+    let lumen_bin = lumen_dir.join("lumen");
+    sandbox::kill_pids_in_home(
+        Some("lumen"),
+        Some(&lumen_bin.to_string_lossy()),
+        libc::SIGTERM,
+    );
 
     ui::step(5, 5, "Deploying universal launcher (~/.local/bin/steam)...");
     let _ = ensure_cloud_redirect_config();
     wrapper::deploy_user_launcher()?;
+    if sandbox::is_isolated_env() {
+        if let Ok(cur_exe) = env::current_exe() {
+            let dst_stm = home.join(".local/bin/stm");
+            let same_file = fs::canonicalize(&cur_exe).ok() == fs::canonicalize(&dst_stm).ok();
+            if !same_file {
+                let _ = copy_file(&cur_exe, &dst_stm, 0o755);
+            }
+        }
+    }
     ui::footer();
 
     let mut state = config::load_state();
@@ -976,7 +987,6 @@ pub fn fix_environment() -> Result<(), String> {
         _ => true,
     };
 
-    let uid = unsafe { libc::geteuid() }.to_string();
     if needs_cr_extraction {
         if let Some(repo_dir) = config::find_local_repo_dir() {
             let cr_key = if target_arch == "i686" {
@@ -993,9 +1003,11 @@ pub fn fix_environment() -> Result<(), String> {
         } else {
             let _ = assets::extract_cloud_redirect(&target_arch, &cr_dir);
         }
-        let _ = Command::new("pkill")
-            .args(["-u", &uid, "-xf", &lumen_bin.to_string_lossy()])
-            .status();
+        sandbox::kill_pids_in_home(
+            Some("lumen"),
+            Some(&lumen_bin.to_string_lossy()),
+            libc::SIGTERM,
+        );
     } else {
         let _ = fs::set_permissions(&cr_so, fs::Permissions::from_mode(0o755));
     }
@@ -1034,9 +1046,11 @@ pub fn fix_environment() -> Result<(), String> {
     patch_lumen_about(&lumen_dir, m.as_ref(), arch_str);
     patch_lua_tools(&lumen_dir.join("luatools"));
 
-    let _ = Command::new("pkill")
-        .args(["-u", &uid, "-xf", &lumen_bin.to_string_lossy()])
-        .status();
+    sandbox::kill_pids_in_home(
+        Some("lumen"),
+        Some(&lumen_bin.to_string_lossy()),
+        libc::SIGTERM,
+    );
 
     wrapper::deploy_user_launcher()
 }

@@ -1,4 +1,4 @@
-use crate::{cheevo, steam, ui, wrapper};
+use crate::{cheevo, sandbox, steam, ui, wrapper};
 use regex::Regex;
 use std::env;
 use std::fs;
@@ -10,6 +10,23 @@ pub fn run_doctor() -> usize {
     let mut issues = 0usize;
     let home = env::var("HOME").unwrap_or_default();
     let home_path = PathBuf::from(&home);
+
+    if sandbox::is_isolated_env() {
+        let mode = if sandbox::is_sandboxed() {
+            "Sandboxed (Twinverse / bwrap)"
+        } else {
+            "Isolated HOME override"
+        };
+        ui::pass(&format!(
+            "{}Sandbox Isolation:{} {} (HOME: {}{}{})",
+            ui::BOLD,
+            ui::RESET,
+            mode,
+            ui::SKY,
+            home_path.display(),
+            ui::RESET
+        ));
+    }
 
     let sdir = match steam::find_steam_dir() {
         Ok(dir) => {
@@ -184,7 +201,11 @@ pub fn run_doctor() -> usize {
             }
         }
     } else {
-        ui::warn(&format!("{}SLSsteam Hook:{} Not installed", ui::BOLD, ui::RESET));
+        ui::warn(&format!(
+            "{}SLSsteam Hook:{} Not installed",
+            ui::BOLD,
+            ui::RESET
+        ));
     }
 
     let (failed, reason) = steam::check_slsteam_log_failure(&home);
@@ -299,7 +320,11 @@ pub fn run_doctor() -> usize {
         .join(".local/share/Lumen/luatools/plugin.json")
         .exists()
     {
-        ui::pass(&format!("{}LuaTools Plugin:{} Present", ui::BOLD, ui::RESET));
+        ui::pass(&format!(
+            "{}LuaTools Plugin:{} Present",
+            ui::BOLD,
+            ui::RESET
+        ));
     } else {
         ui::warn(&format!(
             "{}LuaTools Plugin:{} Missing (~/.local/share/Lumen/luatools)",
@@ -481,39 +506,44 @@ pub fn run_doctor() -> usize {
         }
     }
 
-    let decky_present = [
-        home_path.join("homebrew/services/PluginLoader"),
-        home_path.join(".local/share/decky-loader"),
-    ]
-    .iter()
-    .any(|p| p.exists());
-    if decky_present {
-        let marker_found = [
-            home_path.join(".local/share/SLSsteam/.decky_present"),
-            home_path.join(".local/share/Lumen/.decky_present"),
+    if !sandbox::is_isolated_env() {
+        let decky_present = [
+            home_path.join("homebrew/services/PluginLoader"),
+            home_path.join(".local/share/decky-loader"),
         ]
         .iter()
         .any(|p| p.exists());
-        if marker_found {
-            ui::pass(&format!(
-                "{}Decky Coexistence:{} Configured (.decky_present active)",
-                ui::BOLD,
-                ui::RESET
-            ));
-        } else {
-            ui::warn(&format!(
-                "{}Decky Coexistence:{} Marker missing (run 'stm fix' to configure)",
-                ui::BOLD,
-                ui::RESET
-            ));
-            issues += 1;
+        if decky_present {
+            let marker_found = [
+                home_path.join(".local/share/SLSsteam/.decky_present"),
+                home_path.join(".local/share/Lumen/.decky_present"),
+            ]
+            .iter()
+            .any(|p| p.exists());
+            if marker_found {
+                ui::pass(&format!(
+                    "{}Decky Coexistence:{} Configured (.decky_present active)",
+                    ui::BOLD,
+                    ui::RESET
+                ));
+            } else {
+                ui::warn(&format!(
+                    "{}Decky Coexistence:{} Marker missing (run 'stm fix' to configure)",
+                    ui::BOLD,
+                    ui::RESET
+                ));
+                issues += 1;
+            }
         }
     }
 
     let lib_inject = home_path.join(".local/share/SLSsteam/library-inject.so");
     if lib_inject.is_file() && steam::detect_elf_class(&lib_inject).ok() == Some(64) {
         if let Ok(data) = fs::read(&lib_inject) {
-            if data.windows(b"/usr/lib32".len()).any(|w| w == b"/usr/lib32") {
+            if data
+                .windows(b"/usr/lib32".len())
+                .any(|w| w == b"/usr/lib32")
+            {
                 ui::warn(&format!(
                     "{}Library Inject Hook:{} 64-bit binary references /usr/lib32 (may crash child desktop processes)",
                     ui::BOLD,
@@ -576,7 +606,11 @@ pub fn run_doctor() -> usize {
                 let stats_dir = sd.join("appcache/stats");
                 let missing = app_ids
                     .iter()
-                    .filter(|id| !stats_dir.join(format!("UserGameStatsSchema_{id}.bin")).exists())
+                    .filter(|id| {
+                        !stats_dir
+                            .join(format!("UserGameStatsSchema_{id}.bin"))
+                            .exists()
+                    })
                     .count();
                 if missing > 0 {
                     ui::info(&format!(

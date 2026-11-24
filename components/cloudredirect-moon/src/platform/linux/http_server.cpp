@@ -196,53 +196,36 @@ static bool IsConnectionFromSteam(int clientFd) {
         return false;
     }
     
-    // Find which PID owns this socket inode
-    pid_t myPid = getpid();
+    // Verify our own process holds this socket inode directly via /proc/self/fd.
+    // Checking only /proc/self/fd avoids scanning host and sibling-sandbox PIDs
+    // when running in a shared PID namespace (e.g. Twinverse bwrap sandboxes).
     char inodeTarget[64];
     snprintf(inodeTarget, sizeof(inodeTarget), "socket:[%lu]", socketInode);
-    
-    DIR* procDir = opendir("/proc");
-    if (!procDir) return false;
-    
-    pid_t ownerPid = 0;
-    struct dirent* procEntry;
-    while ((procEntry = readdir(procDir)) != nullptr) {
-        char* endptr;
-        long pid = strtol(procEntry->d_name, &endptr, 10);
-        if (*endptr != '\0' || pid <= 0) continue;
-        
-        char fdPath[64];
-        snprintf(fdPath, sizeof(fdPath), "/proc/%ld/fd", pid);
-        DIR* fdDir = opendir(fdPath);
-        if (!fdDir) continue;
-        
-        struct dirent* fdEntry;
-        while ((fdEntry = readdir(fdDir)) != nullptr) {
-            char linkPath[128];
-            char linkTarget[128];
-            snprintf(linkPath, sizeof(linkPath), "/proc/%ld/fd/%s", pid, fdEntry->d_name);
-            ssize_t len = readlink(linkPath, linkTarget, sizeof(linkTarget) - 1);
-            if (len > 0) {
-                linkTarget[len] = '\0';
-                if (strcmp(linkTarget, inodeTarget) == 0) {
-                    ownerPid = static_cast<pid_t>(pid);
-                    break;
-                }
+
+    DIR* fdDir = opendir("/proc/self/fd");
+    if (!fdDir) return false;
+
+    bool ownedBySelf = false;
+    struct dirent* fdEntry;
+    while ((fdEntry = readdir(fdDir)) != nullptr) {
+        if (fdEntry->d_name[0] == '.') continue;
+        char linkPath[128];
+        char linkTarget[128];
+        snprintf(linkPath, sizeof(linkPath), "/proc/self/fd/%s", fdEntry->d_name);
+        ssize_t len = readlink(linkPath, linkTarget, sizeof(linkTarget) - 1);
+        if (len > 0) {
+            linkTarget[len] = '\0';
+            if (strcmp(linkTarget, inodeTarget) == 0) {
+                ownedBySelf = true;
+                break;
             }
         }
-        closedir(fdDir);
-        if (ownerPid != 0) break;
     }
-    closedir(procDir);
-    
-    if (ownerPid == 0) {
-        LOG("[HttpServer] PID check: owner not found for inode %lu", socketInode);
-        return false;
-    }
-    
-    if (ownerPid != myPid) {
-        LOG("[HttpServer] BLOCKED connection from PID %d (expected %d) on port %u",
-            ownerPid, myPid, peerPort);
+    closedir(fdDir);
+
+    if (!ownedBySelf) {
+        LOG("[HttpServer] BLOCKED connection from non-self process on port %u (inode %lu)",
+            peerPort, socketInode);
         return false;
     }
     

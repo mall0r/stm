@@ -1,4 +1,4 @@
-use crate::{config, steam, ui, wrapper};
+use crate::{config, sandbox, steam, ui, wrapper};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -15,11 +15,15 @@ pub fn do_purge() -> Result<(), String> {
 
     let w_path = wrapper::get_wrapper_path();
     let bin_dir = wrapper::get_local_bin_dir();
-    for f in [
+    let mut launcher_files = vec![
         w_path,
         bin_dir.join("steam-jupiter"),
         bin_dir.join("bazzite-steam"),
-    ] {
+    ];
+    if sandbox::is_isolated_env() {
+        launcher_files.push(bin_dir.join("stm"));
+    }
+    for f in launcher_files {
         if fs::symlink_metadata(&f).is_ok() {
             ui::info(&format!("Removing launcher/alias: {}", f.display()));
             let _ = fs::remove_file(&f);
@@ -28,11 +32,15 @@ pub fn do_purge() -> Result<(), String> {
 
     let env_conf = home_path.join(".config/environment.d/60-stm.conf");
     if env_conf.exists() {
-        ui::info(&format!("Removing environment drop-in: {}", env_conf.display()));
+        ui::info(&format!(
+            "Removing environment drop-in: {}",
+            env_conf.display()
+        ));
         let _ = fs::remove_file(&env_conf);
     }
 
-    let steamos_dropin = home_path.join(".config/systemd/user/steam-launcher.service.d/60-stm.conf");
+    let steamos_dropin =
+        home_path.join(".config/systemd/user/steam-launcher.service.d/60-stm.conf");
     if steamos_dropin.exists() {
         ui::info(&format!(
             "Removing SteamOS launcher drop-in: {}",
@@ -96,6 +104,8 @@ pub fn do_purge() -> Result<(), String> {
         home_path.join(".local/state/slsteam-moon"),
         home_path.join(".config/SLSsteam"),
         home_path.join(".config/CloudRedirect"),
+        home_path.join(".cache/SLSsteam"),
+        home_path.join(".cache/lumen-private"),
     ] {
         if d.exists() {
             ui::info(&format!("Deleting {}", d.display()));
@@ -127,7 +137,10 @@ pub fn do_purge() -> Result<(), String> {
     }
 
     if let Ok(real_steam) = steam::find_real_steam_binary("") {
-        ui::info(&format!("Distro Steam binary found: {}", real_steam.display()));
+        ui::info(&format!(
+            "Distro Steam binary found: {}",
+            real_steam.display()
+        ));
     }
 
     let mut state = config::load_state();
@@ -138,11 +151,16 @@ pub fn do_purge() -> Result<(), String> {
 
     println!(
         " {}✔{}  {}{}Stock Steam successfully restored!{}",
-        ui::GREEN, ui::RESET, ui::BOLD, ui::GREEN, ui::RESET
+        ui::GREEN,
+        ui::RESET,
+        ui::BOLD,
+        ui::GREEN,
+        ui::RESET
     );
     println!(
         "    {}All shims, sidecars, and environment modifications have been removed.{}\n",
-        ui::SUBTEXT, ui::RESET
+        ui::SUBTEXT,
+        ui::RESET
     );
     Ok(())
 }

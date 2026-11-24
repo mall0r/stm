@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::{self, Command, Stdio};
 
 use stm::{
-    cheevo, completion, config, credits, doctor, install, launchhook, proton, purge, report,
-    steam, ui, updater, wrapper,
+    cheevo, completion, config, credits, doctor, install, launchhook, proton, purge, report, steam,
+    twinverse, ui, updater, wrapper,
 };
 
 pub const VERSION: &str = "2.0.0";
@@ -25,38 +25,114 @@ fn print_help() {
 
     println!(" {}COMMANDS{}", ui::BOLD, ui::RESET);
     let commands: &[(&str, &str)] = &[
-        ("doctor", "Run diagnostic checks on Steam, CEF debug port & ELF architecture"),
-        ("install", "Auto-detect architecture & deploy SLSsteam, CloudRedirect, Lumen"),
-        ("channel", "View or switch release channel (stable vs edge/bleeding)"),
-        ("cheevo", "Generate achievement schemas & stats (powered by SLS-AH by niwia)"),
-        ("proton", "Proton auto-fix: WINEDLLOVERRIDES & UE4/5 shipping redirects"),
-        ("report", "Generate diagnostic support bundle for troubleshooting"),
+        (
+            "doctor",
+            "Run diagnostic checks on Steam, CEF debug port & ELF architecture",
+        ),
+        (
+            "install",
+            "Auto-detect architecture & deploy SLSsteam, CloudRedirect, Lumen",
+        ),
+        (
+            "twinverse",
+            "Manage isolated SLSsteam/Lumen/CloudRedirect in Twinverse sandboxes",
+        ),
+        (
+            "channel",
+            "View or switch release channel (stable vs edge/bleeding)",
+        ),
+        (
+            "cheevo",
+            "Generate achievement schemas & stats (powered by SLS-AH by niwia)",
+        ),
+        (
+            "proton",
+            "Proton auto-fix: WINEDLLOVERRIDES & UE4/5 shipping redirects",
+        ),
+        (
+            "report",
+            "Generate diagnostic support bundle for troubleshooting",
+        ),
         ("logs", "View sanitized recent SLSsteam hooks log tail"),
         ("update", "Check for and install stm binary updates"),
-        ("fix", "Auto-repair permissions, clear lockouts & restore CEF debug flags"),
-        ("status", "Display active architecture, snapshot status & launcher state"),
-        ("launch", "Launch Steam via managed universal wrapper (starts Lumen sidecar)"),
-        ("snapshot", "Create an instant backup snapshot of current hooks and configs"),
+        (
+            "fix",
+            "Auto-repair permissions, clear lockouts & restore CEF debug flags",
+        ),
+        (
+            "status",
+            "Display active architecture, snapshot status & launcher state",
+        ),
+        (
+            "launch",
+            "Launch Steam via managed universal wrapper (starts Lumen sidecar)",
+        ),
+        (
+            "snapshot",
+            "Create an instant backup snapshot of current hooks and configs",
+        ),
         ("rollback", "Restore previous working snapshot in 1 second"),
-        ("purge", "Completely remove all hooks, shims & restore vanilla stock Steam"),
-        ("completion", "Generate shell completion script (bash, zsh, fish)"),
-        ("credits", "Display upstream authors, research projects & community testers"),
-        ("version", "Display stm CLI version and curated manifest metadata"),
+        (
+            "purge",
+            "Completely remove all hooks, shims & restore vanilla stock Steam",
+        ),
+        (
+            "completion",
+            "Generate shell completion script (bash, zsh, fish)",
+        ),
+        (
+            "credits",
+            "Display upstream authors, research projects & community testers",
+        ),
+        (
+            "version",
+            "Display stm CLI version and curated manifest metadata",
+        ),
         ("help", "Show this help screen"),
     ];
 
     for (name, desc) in commands {
         println!(
             "   {}{:<12}{} {}{}{}",
-            ui::CYAN, name, ui::RESET, ui::SUBTEXT, desc, ui::RESET
+            ui::CYAN,
+            name,
+            ui::RESET,
+            ui::SUBTEXT,
+            desc,
+            ui::RESET
         );
     }
 
     println!("\n {}EXAMPLES{}", ui::BOLD, ui::RESET);
-    println!("   {}$ stm doctor{}         {}# Inspect current environment health{}", ui::MUTED, ui::RESET, ui::SUBTEXT, ui::RESET);
-    println!("   {}$ stm install{}        {}# Auto-detect architecture & setup everything{}", ui::MUTED, ui::RESET, ui::SUBTEXT, ui::RESET);
-    println!("   {}$ stm launch{}         {}# Start Steam with Lumen & hooks active{}", ui::MUTED, ui::RESET, ui::SUBTEXT, ui::RESET);
-    println!("   {}$ stm rollback{}       {}# Revert to previous snapshot if anything goes wrong{}\n", ui::MUTED, ui::RESET, ui::SUBTEXT, ui::RESET);
+    println!(
+        "   {}$ stm doctor{}             {}# Inspect current environment health{}",
+        ui::MUTED,
+        ui::RESET,
+        ui::SUBTEXT,
+        ui::RESET
+    );
+    println!(
+        "   {}$ stm install{}            {}# Auto-detect architecture & setup everything{}",
+        ui::MUTED,
+        ui::RESET,
+        ui::SUBTEXT,
+        ui::RESET
+    );
+    println!(
+        "   {}$ stm twinverse install{}  {}# Deploy isolated hooks into all Twinverse instances{}",
+        ui::MUTED,
+        ui::RESET,
+        ui::SUBTEXT,
+        ui::RESET
+    );
+    println!(
+        "   {}$ stm launch{}             {}# Start Steam with Lumen & hooks active{}",
+        ui::MUTED,
+        ui::RESET,
+        ui::SUBTEXT,
+        ui::RESET
+    );
+    println!("   {}$ stm rollback{}           {}# Revert to previous snapshot if anything goes wrong{}\n", ui::MUTED, ui::RESET, ui::SUBTEXT, ui::RESET);
 }
 
 fn print_version() {
@@ -70,7 +146,12 @@ fn print_version() {
         };
         println!(
             "   {}Curated Manifest:{} {} (schema v{}, channel: {}, updated {})\n",
-            ui::BOLD, ui::RESET, m.name, m.schema_version, ch_label, m.updated_at
+            ui::BOLD,
+            ui::RESET,
+            m.name,
+            m.schema_version,
+            ch_label,
+            m.updated_at
         );
     }
 }
@@ -79,15 +160,26 @@ fn show_status() {
     ui::header("Steam Tool Manager Status");
     let ch = config::get_active_channel();
     if ch == "edge" || ch == "bleeding" {
-        ui::row("Release Channel", &format!("{}edge{} (bleeding-edge updates)", ui::MAUVE, ui::RESET));
+        ui::row(
+            "Release Channel",
+            &format!("{}edge{} (bleeding-edge updates)", ui::MAUVE, ui::RESET),
+        );
     } else {
-        ui::row("Release Channel", &format!("{}stable{}", ui::GREEN, ui::RESET));
+        ui::row(
+            "Release Channel",
+            &format!("{}stable{}", ui::GREEN, ui::RESET),
+        );
     }
 
     if let Some(repo_dir) = config::find_local_repo_dir() {
         ui::row(
             "Local Repository",
-            &format!("{}{}{} (unified local components)", ui::SKY, repo_dir.display(), ui::RESET),
+            &format!(
+                "{}{}{} (unified local components)",
+                ui::SKY,
+                repo_dir.display(),
+                ui::RESET
+            ),
         );
     }
 
@@ -97,14 +189,23 @@ fn show_status() {
     } else {
         ui::row(
             "Architecture",
-            &format!("{}{}{} (installed {})", ui::GREEN, state.active_arch, ui::RESET, state.installed_at),
+            &format!(
+                "{}{}{} (installed {})",
+                ui::GREEN,
+                state.active_arch,
+                ui::RESET,
+                state.installed_at
+            ),
         );
     }
 
     let latest_snap = config::get_snapshot_dir().join("latest");
     if latest_snap.is_dir() {
         let real = fs::canonicalize(&latest_snap).unwrap_or(latest_snap);
-        let base = real.file_name().and_then(|s| s.to_str()).unwrap_or("latest");
+        let base = real
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("latest");
         ui::row("Latest Snapshot", base);
     } else {
         ui::row("Latest Snapshot", "None");
@@ -112,19 +213,39 @@ fn show_status() {
 
     let w_path = wrapper::get_wrapper_path();
     if w_path.exists() {
-        ui::row("Universal Wrapper", &format!("{}Active{} ({})", ui::GREEN, ui::RESET, w_path.display()));
+        ui::row(
+            "Universal Wrapper",
+            &format!("{}Active{} ({})", ui::GREEN, ui::RESET, w_path.display()),
+        );
     } else {
-        ui::row("Universal Wrapper", &format!("{}Not Deployed{}", ui::YELLOW, ui::RESET));
+        ui::row(
+            "Universal Wrapper",
+            &format!("{}Not Deployed{}", ui::YELLOW, ui::RESET),
+        );
     }
 
     if wrapper::is_local_bin_in_path() {
-        ui::row("PATH Precedence", &format!("{}OK{} (~/.local/bin is in $PATH)", ui::GREEN, ui::RESET));
+        ui::row(
+            "PATH Precedence",
+            &format!("{}OK{} (~/.local/bin is in $PATH)", ui::GREEN, ui::RESET),
+        );
     } else {
-        ui::row("PATH Precedence", &format!("{}WARNING{} (~/.local/bin missing from $PATH)", ui::YELLOW, ui::RESET));
+        ui::row(
+            "PATH Precedence",
+            &format!(
+                "{}WARNING{} (~/.local/bin missing from $PATH)",
+                ui::YELLOW,
+                ui::RESET
+            ),
+        );
     }
 
     ui::footer();
-    println!("  {}Run 'stm doctor' for detailed diagnostic health checks.{}\n", ui::SUBTEXT, ui::RESET);
+    println!(
+        "  {}Run 'stm doctor' for detailed diagnostic health checks.{}\n",
+        ui::SUBTEXT,
+        ui::RESET
+    );
 }
 
 fn main() {
@@ -159,11 +280,25 @@ fn main() {
                 let ch = config::get_active_channel();
                 ui::header("Release Channel");
                 if ch == "edge" || ch == "bleeding" {
-                    ui::row("Active Channel", &format!("{}edge{} (bleeding-edge)", ui::MAUVE, ui::RESET));
-                    println!("\n  {}To switch to stable: stm channel stable{}\n", ui::SUBTEXT, ui::RESET);
+                    ui::row(
+                        "Active Channel",
+                        &format!("{}edge{} (bleeding-edge)", ui::MAUVE, ui::RESET),
+                    );
+                    println!(
+                        "\n  {}To switch to stable: stm channel stable{}\n",
+                        ui::SUBTEXT,
+                        ui::RESET
+                    );
                 } else {
-                    ui::row("Active Channel", &format!("{}stable{}", ui::GREEN, ui::RESET));
-                    println!("\n  {}To switch to bleeding-edge: stm channel edge{}\n", ui::SUBTEXT, ui::RESET);
+                    ui::row(
+                        "Active Channel",
+                        &format!("{}stable{}", ui::GREEN, ui::RESET),
+                    );
+                    println!(
+                        "\n  {}To switch to bleeding-edge: stm channel edge{}\n",
+                        ui::SUBTEXT,
+                        ui::RESET
+                    );
                 }
                 ui::footer();
             } else {
@@ -173,17 +308,32 @@ fn main() {
                         ui::fail(&format!("Failed to set channel: {err}"));
                         process::exit(1);
                     }
-                    ui::pass(&format!("Switched to {}edge{} (bleeding-edge) channel!", ui::MAUVE, ui::RESET));
+                    ui::pass(&format!(
+                        "Switched to {}edge{} (bleeding-edge) channel!",
+                        ui::MAUVE,
+                        ui::RESET
+                    ));
                     println!("     {}Run 'stm install' or 'stm update' to apply the latest edge components.{}\n", ui::SUBTEXT, ui::RESET);
                 } else if target_ch == "stable" {
                     if let Err(err) = config::set_active_channel("stable") {
                         ui::fail(&format!("Failed to set channel: {err}"));
                         process::exit(1);
                     }
-                    ui::pass(&format!("Switched to {}stable{} channel!", ui::GREEN, ui::RESET));
-                    println!("     {}Run 'stm install' to align with stable curated components.{}\n", ui::SUBTEXT, ui::RESET);
+                    ui::pass(&format!(
+                        "Switched to {}stable{} channel!",
+                        ui::GREEN,
+                        ui::RESET
+                    ));
+                    println!(
+                        "     {}Run 'stm install' to align with stable curated components.{}\n",
+                        ui::SUBTEXT,
+                        ui::RESET
+                    );
                 } else {
-                    ui::fail(&format!("Unknown channel '{}'. Choose 'stable' or 'edge'.", args[0]));
+                    ui::fail(&format!(
+                        "Unknown channel '{}'. Choose 'stable' or 'edge'.",
+                        args[0]
+                    ));
                     process::exit(1);
                 }
             }
@@ -211,9 +361,18 @@ fn main() {
             println!("     {}You can now launch Steam via 'stm launch' or from your application menu.{}\n", ui::SUBTEXT, ui::RESET);
             credits::print_credits();
         }
+        "twinverse" | "tv" => {
+            if let Err(err) = twinverse::run_command(args) {
+                ui::fail(&err);
+                process::exit(1);
+            }
+        }
         "update" | "upgrade" => {
             for a in args {
-                if matches!(a.as_str(), "--edge" | "-e" | "edge" | "--bleeding" | "bleeding") {
+                if matches!(
+                    a.as_str(),
+                    "--edge" | "-e" | "edge" | "--bleeding" | "bleeding"
+                ) {
                     let _ = config::set_active_channel("edge");
                 } else if matches!(a.as_str(), "--stable" | "stable") {
                     let _ = config::set_active_channel("stable");
@@ -300,7 +459,11 @@ fn run_cheevo_command(args: &[String]) {
             process::exit(1);
         }
         ui::pass("Steam Web API key saved successfully!");
-        println!("     {}Key persisted in ~/.local/share/stm/state.json{}\n", ui::SUBTEXT, ui::RESET);
+        println!(
+            "     {}Key persisted in ~/.local/share/stm/state.json{}\n",
+            ui::SUBTEXT,
+            ui::RESET
+        );
         return;
     }
 
@@ -337,9 +500,27 @@ fn run_cheevo_command(args: &[String]) {
     if api_key.is_empty() {
         ui::header("Steam Achievement Schema Generator");
         ui::warn("A free Steam Web API key is required to query achievement definitions.");
-        println!("        {}→ Get your free key at:{} {}https://steamcommunity.com/dev/apikey{}", ui::SUBTEXT, ui::RESET, ui::SKY, ui::RESET);
-        println!("        {}→ Save it using:{} {}stm cheevo set-key <YOUR_API_KEY>{}", ui::SUBTEXT, ui::RESET, ui::BOLD, ui::RESET);
-        println!("        {}→ Or run with:{}   {}stm cheevo --api-key=<KEY>{}\n", ui::SUBTEXT, ui::RESET, ui::BOLD, ui::RESET);
+        println!(
+            "        {}→ Get your free key at:{} {}https://steamcommunity.com/dev/apikey{}",
+            ui::SUBTEXT,
+            ui::RESET,
+            ui::SKY,
+            ui::RESET
+        );
+        println!(
+            "        {}→ Save it using:{} {}stm cheevo set-key <YOUR_API_KEY>{}",
+            ui::SUBTEXT,
+            ui::RESET,
+            ui::BOLD,
+            ui::RESET
+        );
+        println!(
+            "        {}→ Or run with:{}   {}stm cheevo --api-key=<KEY>{}\n",
+            ui::SUBTEXT,
+            ui::RESET,
+            ui::BOLD,
+            ui::RESET
+        );
         process::exit(1);
     }
 
@@ -355,12 +536,22 @@ fn run_cheevo_command(args: &[String]) {
             Ok(res) => {
                 ui::footer();
                 if res.skipped {
-                    ui::pass(&format!("AppID {app_id} schema is already up-to-date (use --force to overwrite)"));
+                    ui::pass(&format!(
+                        "AppID {app_id} schema is already up-to-date (use --force to overwrite)"
+                    ));
                 } else {
-                    ui::pass(&format!("Generated {} achievement(s) for {} ({app_id})", res.achievement_count, res.game_name));
+                    ui::pass(&format!(
+                        "Generated {} achievement(s) for {} ({app_id})",
+                        res.achievement_count, res.game_name
+                    ));
                     println!("     {}Schema written to appcache/stats/UserGameStatsSchema_{app_id}.bin{}", ui::SUBTEXT, ui::RESET);
                     if res.stats_written_count > 0 {
-                        println!("     {}Created {} user stat tracking file(s){}", ui::SUBTEXT, res.stats_written_count, ui::RESET);
+                        println!(
+                            "     {}Created {} user stat tracking file(s){}",
+                            ui::SUBTEXT,
+                            res.stats_written_count,
+                            ui::RESET
+                        );
                     }
                 }
                 println!();
@@ -385,12 +576,22 @@ fn run_cheevo_command(args: &[String]) {
                         println!("  ●  AppID {}: already up-to-date", res.app_id);
                     } else {
                         generated_count += 1;
-                        println!("  ✔  {} ({}): {} achievements generated", res.game_name, res.app_id, res.achievement_count);
+                        println!(
+                            "  ✔  {} ({}): {} achievements generated",
+                            res.game_name, res.app_id, res.achievement_count
+                        );
                     }
                 }
                 println!();
-                ui::pass(&format!("Processed {} game(s): {generated_count} generated, {skipped_count} up-to-date", results.len()));
-                println!("     {}Restart Steam ('stm launch') to reload achievement caches.{}\n", ui::SUBTEXT, ui::RESET);
+                ui::pass(&format!(
+                    "Processed {} game(s): {generated_count} generated, {skipped_count} up-to-date",
+                    results.len()
+                ));
+                println!(
+                    "     {}Restart Steam ('stm launch') to reload achievement caches.{}\n",
+                    ui::SUBTEXT,
+                    ui::RESET
+                );
             }
             Err(err) => {
                 ui::fail(&format!("Batch generation failed: {err}"));
@@ -433,7 +634,10 @@ fn run_proton_command(args: &[String]) {
                             ui::pass(&format!("AppID {}: {}", s.app_id, s.added.join(", ")));
                         }
                         println!();
-                        ui::pass(&format!("Successfully applied Proton fixes to {} of {scanned} game(s)!", summaries.len()));
+                        ui::pass(&format!(
+                            "Successfully applied Proton fixes to {} of {scanned} game(s)!",
+                            summaries.len()
+                        ));
                     }
                     ui::footer();
                 }
@@ -467,15 +671,37 @@ fn run_proton_command(args: &[String]) {
                 ui::row("Candidate .exes", &info.executables.join(", "));
             }
             if !info.suggested_exe.is_empty() {
-                ui::row("Suggested Executable", &format!("{}{}{} (UE4/5 shipping binary)", ui::GREEN, info.suggested_exe, ui::RESET));
+                ui::row(
+                    "Suggested Executable",
+                    &format!(
+                        "{}{}{} (UE4/5 shipping binary)",
+                        ui::GREEN,
+                        info.suggested_exe,
+                        ui::RESET
+                    ),
+                );
             }
             if !info.detected_dlls.is_empty() {
-                let stems: Vec<String> = info.detected_dlls.iter().map(|d| format!("{} ({})", d.name, d.rel_dir)).collect();
+                let stems: Vec<String> = info
+                    .detected_dlls
+                    .iter()
+                    .map(|d| format!("{} ({})", d.name, d.rel_dir))
+                    .collect();
                 ui::row("Detected Proxy DLLs", &stems.join(", "));
             }
             if !info.missing_overrides.is_empty() {
-                ui::row("Missing Overrides", &format!("{}{}{}", ui::YELLOW, info.missing_overrides.join(", "), ui::RESET));
-                ui::warn("Proton loads these DLLs as built-in by default; WINEDLLOVERRIDES required!");
+                ui::row(
+                    "Missing Overrides",
+                    &format!(
+                        "{}{}{}",
+                        ui::YELLOW,
+                        info.missing_overrides.join(", "),
+                        ui::RESET
+                    ),
+                );
+                ui::warn(
+                    "Proton loads these DLLs as built-in by default; WINEDLLOVERRIDES required!",
+                );
             } else {
                 ui::pass("All detected proxy DLLs configured properly.");
             }
@@ -503,7 +729,9 @@ fn run_proton_command(args: &[String]) {
                             ui::pass(&format!("Applied: {act}"));
                         }
                         println!();
-                        ui::pass(&format!("Successfully configured launch options for AppID {app_id}!"));
+                        ui::pass(&format!(
+                            "Successfully configured launch options for AppID {app_id}!"
+                        ));
                     } else {
                         ui::pass("Game already properly configured. No changes required.");
                     }
@@ -537,7 +765,11 @@ fn run_proton_command(args: &[String]) {
             } else {
                 ""
             };
-            let opts = match proton::set_exec_redirect_option("", &install_dir.to_string_lossy(), target) {
+            let opts = match proton::set_exec_redirect_option(
+                "",
+                &install_dir.to_string_lossy(),
+                target,
+            ) {
                 Ok(o) => o,
                 Err(err) => {
                     ui::fail(&format!("Failed to configure redirect: {err}"));
@@ -548,7 +780,9 @@ fn run_proton_command(args: &[String]) {
             if target.is_empty() {
                 ui::pass(&format!("Cleared executable redirect for AppID {app_id}."));
             } else {
-                ui::pass(&format!("Set executable redirect for AppID {app_id} -> {target}"));
+                ui::pass(&format!(
+                    "Set executable redirect for AppID {app_id} -> {target}"
+                ));
             }
         }
         "override" | "dll" => {
@@ -562,7 +796,8 @@ fn run_proton_command(args: &[String]) {
                 process::exit(1);
             }
             let dll = &sub_args[1];
-            let enable = !(sub_args.len() > 2 && matches!(sub_args[2].as_str(), "--disable" | "off" | "disable"));
+            let enable = !(sub_args.len() > 2
+                && matches!(sub_args[2].as_str(), "--disable" | "off" | "disable"));
             let opts = match proton::set_dll_override_option("", dll, enable) {
                 Ok(o) => o,
                 Err(err) => {
@@ -572,9 +807,13 @@ fn run_proton_command(args: &[String]) {
             };
             let _ = proton::set_live_launch_options(&sdir, app_id, &opts);
             if enable {
-                ui::pass(&format!("Enabled WINEDLLOVERRIDES for {dll} on AppID {app_id}"));
+                ui::pass(&format!(
+                    "Enabled WINEDLLOVERRIDES for {dll} on AppID {app_id}"
+                ));
             } else {
-                ui::pass(&format!("Disabled WINEDLLOVERRIDES for {dll} on AppID {app_id}"));
+                ui::pass(&format!(
+                    "Disabled WINEDLLOVERRIDES for {dll} on AppID {app_id}"
+                ));
             }
         }
         _ => {
@@ -614,16 +853,27 @@ fn run_report_command(args: &[String]) {
 
     let abs_path = fs::canonicalize(Path::new(&out_path))
         .unwrap_or_else(|_| env::current_dir().unwrap_or_default().join(&out_path));
-    ui::pass(&format!("Report saved successfully to: {}{}{}", ui::BOLD, abs_path.display(), ui::RESET));
+    ui::pass(&format!(
+        "Report saved successfully to: {}{}{}",
+        ui::BOLD,
+        abs_path.display(),
+        ui::RESET
+    ));
 
     if copy_to_clip {
         if let Err(err) = report::copy_to_clipboard(&rep) {
             ui::warn(&format!("Clipboard copy skipped: {err}"));
         } else {
-            ui::pass("Diagnostic report copied to clipboard! (Ready to paste on GitHub or Discord)");
+            ui::pass(
+                "Diagnostic report copied to clipboard! (Ready to paste on GitHub or Discord)",
+            );
         }
     } else {
-        println!("     {}Tip: Run 'stm report --copy' to automatically copy to clipboard.{}", ui::SUBTEXT, ui::RESET);
+        println!(
+            "     {}Tip: Run 'stm report --copy' to automatically copy to clipboard.{}",
+            ui::SUBTEXT,
+            ui::RESET
+        );
     }
     ui::footer();
 }
@@ -643,7 +893,11 @@ fn run_logs_command(args: &[String]) {
 fn run_completion_command(args: &[String]) {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         ui::header("Shell Autocompletion Scripts");
-        println!("   {}Usage:{} stm completion <bash|zsh|fish>\n", ui::BOLD, ui::RESET);
+        println!(
+            "   {}Usage:{} stm completion <bash|zsh|fish>\n",
+            ui::BOLD,
+            ui::RESET
+        );
         println!("   {}Bash:{}", ui::CYAN, ui::RESET);
         println!("     eval \"$(stm completion bash)\"   # Temporary for current session");
         println!("     stm completion bash > ~/.local/share/bash-completion/completions/stm\n");
@@ -660,7 +914,9 @@ fn run_completion_command(args: &[String]) {
         "zsh" => print!("{}", completion::gen_zsh_completion()),
         "fish" => print!("{}", completion::gen_fish_completion()),
         other => {
-            ui::fail(&format!("Unsupported shell: {other}. Supported: bash, zsh, fish"));
+            ui::fail(&format!(
+                "Unsupported shell: {other}. Supported: bash, zsh, fish"
+            ));
             process::exit(1);
         }
     }

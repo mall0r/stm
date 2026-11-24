@@ -1,3 +1,4 @@
+use crate::sandbox;
 use std::env;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -8,14 +9,15 @@ pub const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
 # ==============================================================================
 #  Steam Universal Wrapper (Managed by stm)
 #  Auto-detects 64-bit vs 32-bit client at runtime.
-#  Safe for terminal, window managers (i3, Sway, Hyprland), dmenu, rofi & desktop.
+#  Safe for terminal, window managers (i3, Sway, Hyprland), dmenu, rofi,
+#  desktop, and Twinverse/bwrap multi-instance sandboxes.
 # ==============================================================================
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 
 # 0a. Check for CLI command confusion (e.g. user ran 'steam purge' instead of 'stm purge')
 case "${1:-}" in
-    purge|doctor|fix|install|update|rollback|snapshot|status|cheevo|launch-hook)
+    purge|doctor|fix|install|update|rollback|snapshot|status|cheevo|launch-hook|twinverse)
         CMD="$1"
         shift
         if command -v stm >/dev/null 2>&1; then
@@ -38,6 +40,119 @@ if [ "${_STM_WRAPPER_ACTIVE:-0}" = "1" ]; then
     exit 127
 fi
 export _STM_WRAPPER_ACTIVE=1
+
+# 0c. Sandbox detection & mountinfo-scoped process helpers (Twinverse / bwrap)
+_stm_canonical_home() {
+    readlink -f "$HOME" 2>/dev/null || printf '%s' "$HOME"
+}
+
+_stm_home_mount_key() {
+    _stm_pid="$1"
+    _stm_target="$2"
+    [ -r "/proc/$_stm_pid/mountinfo" ] || return 1
+    awk -v target="$_stm_target" '
+        function unesc(s) {
+            gsub(/\\040/, " ", s)
+            gsub(/\\011/, "\t", s)
+            gsub(/\\134/, "\\", s)
+            return s
+        }
+        BEGIN {
+            sub(/\/+$/, "", target)
+            if (target == "") target = "/"
+            best_len = -1
+            best_key = ""
+        }
+        {
+            dev = $3
+            root = unesc($4)
+            mp = unesc($5)
+            sub(/\/+$/, "", mp)
+            if (mp == "") mp = "/"
+            mlen = -1
+            rem = ""
+            if (mp == "/") {
+                mlen = 1
+                rem = substr(target, 2)
+            } else if (target == mp) {
+                mlen = length(mp)
+                rem = ""
+            } else if (substr(target, 1, length(mp) + 1) == mp "/") {
+                mlen = length(mp)
+                rem = substr(target, length(mp) + 2)
+            }
+            if (mlen >= 0 && mlen >= best_len) {
+                best_len = mlen
+                sub(/\/+$/, "", root)
+                backing = (rem == "" ? (root == "" ? "/" : root) : root "/" rem)
+                best_key = dev "|" backing
+            }
+        }
+        END { if (best_key != "") print best_key }
+    ' "/proc/$_stm_pid/mountinfo" 2>/dev/null
+}
+
+_stm_is_sandboxed() {
+    case "${STM_SANDBOX:-}" in
+        1|true|TRUE|yes|YES) return 0 ;;
+    esac
+    if [ -n "${TWINVERSE_KWIN_INSTANCE:-}" ] \
+        || [ -n "${TWINVERSE_UINPUT_SOCKET_DIR:-}" ] \
+        || [ -n "${TWINVERSE_VIRTUAL_UINPUT:-}" ]; then
+        return 0
+    fi
+    case "${BASH_ENV:-}" in
+        */twinverse*) return 0 ;;
+    esac
+    if [ -r /proc/self/uid_map ] && [ -r /proc/self/mountinfo ]; then
+        if awk '
+            { saw=1; if ($1 == 0 && $2 == 0 && $3 >= 65536) full=1 }
+            END { exit (saw && !full) ? 0 : 1 }
+        ' /proc/self/uid_map 2>/dev/null; then
+            _stm_ch="$(_stm_canonical_home)"
+            if awk -v target="$_stm_ch" '
+                function unesc(s) { gsub(/\\040/, " ", s); gsub(/\\011/, "\t", s); gsub(/\\134/, "\\", s); return s }
+                BEGIN { sub(/\/+$/, "", target) }
+                { mp = unesc($5); sub(/\/+$/, "", mp); if (mp == target) found = 1 }
+                END { exit found ? 0 : 1 }
+            ' /proc/self/mountinfo 2>/dev/null; then
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+_STM_SANDBOXED=0
+if _stm_is_sandboxed; then
+    _STM_SANDBOXED=1
+    export STM_SANDBOX=1
+    export SLSSTEAM_RUNTIME_DIR="${SLSSTEAM_RUNTIME_DIR:-$HOME/.cache/SLSsteam}"
+    export LUMEN_RUNTIME_DIR="${LUMEN_RUNTIME_DIR:-$HOME/.cache/lumen-private}"
+fi
+_STM_CANON_HOME="$(_stm_canonical_home)"
+_STM_SELF_MOUNT_KEY="$(_stm_home_mount_key self "$_STM_CANON_HOME" 2>/dev/null || true)"
+
+_stm_lumen_running() {
+    _stm_bin="$1"
+    for _stm_p in /proc/[0-9]*; do
+        _stm_pid="${_stm_p#/proc/}"
+        [ -r "/proc/$_stm_pid/comm" ] || continue
+        read -r _stm_comm <"/proc/$_stm_pid/comm" 2>/dev/null || continue
+        [ "$_stm_comm" = "lumen" ] || continue
+        _stm_cmd="$(tr '\0' ' ' <"/proc/$_stm_pid/cmdline" 2>/dev/null || true)"
+        case "$_stm_cmd" in
+            *"$_stm_bin"*) ;;
+            *) continue ;;
+        esac
+        if [ -n "$_STM_SELF_MOUNT_KEY" ]; then
+            _stm_pk="$(_stm_home_mount_key "$_stm_pid" "$_STM_CANON_HOME" 2>/dev/null || true)"
+            [ "$_stm_pk" = "$_STM_SELF_MOUNT_KEY" ] || continue
+        fi
+        return 0
+    done
+    return 1
+}
 
 REAL_STEAM=""
 
@@ -108,16 +223,22 @@ for sroot in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"
     fi
 done
 
-# 3b. Decky Loader coexistence: preserve CEF port 8080 across child namespaces
-export SLSM_KEEP_CEF_8080=1
-for dpath in "$HOME/homebrew/services/PluginLoader" "$HOME/.local/share/decky-loader"; do
-    if [ -e "$dpath" ]; then
-        for ddir in "$HOME/.local/share/SLSsteam" "$HOME/.local/share/Lumen"; do
-            [ -d "$ddir" ] && touch "$ddir/.decky_present" 2>/dev/null || true
-        done
-        break
-    fi
-done
+# 3b. Decky Loader coexistence: preserve CEF port 8080 on host sessions only.
+# Sandboxed instances must always let SLSsteam allocate a unique ephemeral CEF port
+# so multiple instances and host Steam never collide on 127.0.0.1:8080.
+if [ "$_STM_SANDBOXED" -eq 0 ]; then
+    export SLSM_KEEP_CEF_8080=1
+    for dpath in "$HOME/homebrew/services/PluginLoader" "$HOME/.local/share/decky-loader"; do
+        if [ -e "$dpath" ]; then
+            for ddir in "$HOME/.local/share/SLSsteam" "$HOME/.local/share/Lumen"; do
+                [ -d "$ddir" ] && touch "$ddir/.decky_present" 2>/dev/null || true
+            done
+            break
+        fi
+    done
+else
+    unset SLSM_KEEP_CEF_8080
+fi
 
 # 3c. Pre-initialize SLSsteam config if missing and enforce PlayNotOwnedGames: yes
 # Guarantees that neither Lumen nor SLSsteam ever default PlayNotOwnedGames to false.
@@ -196,13 +317,22 @@ for sroot in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"
     fi
 done
 
-# 4. Launch Lumen sidecar detached if installed and not running
+# 4. Launch Lumen sidecar if installed and not already running in this HOME mount.
+# Inside a sandbox, keep Lumen in the caller's process group (no setsid) so
+# Twinverse's killpg teardown terminates Lumen together with the instance.
 LUMEN_DIR="$HOME/.local/share/Lumen"
-if [ -x "$LUMEN_DIR/lumen" ] && ! pgrep -u "$(id -u)" -xf "$LUMEN_DIR/lumen" >/dev/null 2>&1; then
-    env -u LD_AUDIT -u LD_PRELOAD -u LD_LIBRARY_PATH -u _STM_WRAPPER_ACTIVE \
-        LUMEN_BACKEND_DIR="$LUMEN_DIR/luatools/backend" \
-        LUMEN_LUA_DIR="$LUMEN_DIR/lua" \
-        setsid "$LUMEN_DIR/lumen" >/dev/null 2>&1 < /dev/null &
+if [ -x "$LUMEN_DIR/lumen" ] && ! _stm_lumen_running "$LUMEN_DIR/lumen"; then
+    if [ "$_STM_SANDBOXED" -eq 1 ]; then
+        env -u LD_AUDIT -u LD_PRELOAD -u LD_LIBRARY_PATH -u _STM_WRAPPER_ACTIVE \
+            LUMEN_BACKEND_DIR="$LUMEN_DIR/luatools/backend" \
+            LUMEN_LUA_DIR="$LUMEN_DIR/lua" \
+            "$LUMEN_DIR/lumen" >/dev/null 2>&1 < /dev/null &
+    else
+        env -u LD_AUDIT -u LD_PRELOAD -u LD_LIBRARY_PATH -u _STM_WRAPPER_ACTIVE \
+            LUMEN_BACKEND_DIR="$LUMEN_DIR/luatools/backend" \
+            LUMEN_LUA_DIR="$LUMEN_DIR/lua" \
+            setsid "$LUMEN_DIR/lumen" >/dev/null 2>&1 < /dev/null &
+    fi
 fi
 
 # 5. extest (Steam Input on Wayland / Gamescope)
@@ -339,6 +469,9 @@ pub fn get_wrapper_path() -> PathBuf {
 }
 
 pub fn is_systemd_running() -> bool {
+    if sandbox::is_isolated_env() {
+        return false;
+    }
     Path::new("/run/systemd/system").exists()
 }
 
@@ -408,6 +541,9 @@ pub fn deploy_steamos_launcher_dropin() -> Result<(), String> {
 }
 
 pub fn deploy_decky_coexistence() {
+    if sandbox::is_isolated_env() {
+        return;
+    }
     let home = env::var("HOME").unwrap_or_default();
     if home.is_empty() {
         return;
@@ -496,8 +632,7 @@ pub fn deploy_user_launcher() -> Result<(), String> {
 
     let target = get_wrapper_path();
     fs::write(&target, LAUNCHER_SCRIPT).map_err(|e| e.to_string())?;
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
 
     for alias in ["steam-jupiter", "bazzite-steam"] {
         let alias_path = bin_dir.join(alias);
@@ -539,5 +674,25 @@ mod tests {
         assert!(LAUNCHER_SCRIPT.contains("LD_PRELOAD"));
         assert!(LAUNCHER_SCRIPT.contains("LUMEN_LUA_DIR"));
         assert!(LAUNCHER_SCRIPT.contains("-u _STM_WRAPPER_ACTIVE"));
+        assert!(LAUNCHER_SCRIPT.contains("_stm_is_sandboxed"));
+        assert!(LAUNCHER_SCRIPT.contains("_stm_lumen_running"));
+        assert!(LAUNCHER_SCRIPT.contains("SLSSTEAM_RUNTIME_DIR"));
+        assert!(LAUNCHER_SCRIPT.contains("LUMEN_RUNTIME_DIR"));
+        assert!(LAUNCHER_SCRIPT.contains("unset SLSM_KEEP_CEF_8080"));
+    }
+
+    #[test]
+    fn launcher_script_is_valid_posix_sh() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), LAUNCHER_SCRIPT).unwrap();
+        let out = Command::new("sh")
+            .args(["-n", &tmp.path().to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sh -n failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

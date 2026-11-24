@@ -56,6 +56,29 @@ int main()
 	          == std::string::npos,
 	      "the shared temp directory is never a base");
 
+	// ── sandbox & override selection ────────────────────────────────────────
+	CHECK(RuntimeDir::resolveBase("/run/user/1000", "/home/u", nullptr, true)
+	          == "/home/u/.cache/SLSsteam",
+	      "sandboxed session ignores shared XDG_RUNTIME_DIR and uses HOME/.cache");
+	CHECK(RuntimeDir::resolveBase("/run/user/1000", "/home/u", "/home/u/.cache/custom-sls", false)
+	          == "/home/u/.cache/custom-sls",
+	      "explicit absolute SLSSTEAM_RUNTIME_DIR override wins");
+	CHECK(RuntimeDir::resolveBase("/run/user/1000", "/home/u", "relative/dir", true)
+	          == "/home/u/.cache/SLSsteam",
+	      "relative SLSSTEAM_RUNTIME_DIR override is ignored");
+	CHECK(!RuntimeDir::isSandboxedEnv(nullptr, nullptr, nullptr, nullptr, nullptr),
+	      "clean host env is not sandboxed");
+	CHECK(RuntimeDir::isSandboxedEnv("1", nullptr, nullptr, nullptr, nullptr),
+	      "STM_SANDBOX=1 marks sandboxed");
+	CHECK(RuntimeDir::isSandboxedEnv(nullptr, "1", nullptr, nullptr, nullptr),
+	      "TWINVERSE_KWIN_INSTANCE marks sandboxed");
+	CHECK(RuntimeDir::isSandboxedEnv(nullptr, nullptr, "/tmp/tw", nullptr, nullptr),
+	      "TWINVERSE_UINPUT_SOCKET_DIR marks sandboxed");
+	CHECK(RuntimeDir::isSandboxedEnv(nullptr, nullptr, nullptr, "1", nullptr),
+	      "TWINVERSE_VIRTUAL_UINPUT marks sandboxed");
+	CHECK(RuntimeDir::isSandboxedEnv(nullptr, nullptr, nullptr, nullptr, "/tmp/twinverse-webhelper/gate.sh"),
+	      "Twinverse BASH_ENV marks sandboxed");
+
 	// ── mode predicates ─────────────────────────────────────────────────────
 	CHECK(RuntimeDir::isPrivateDir(S_IFDIR | 0700, me, me),
 	      "a 0700 directory we own is private");

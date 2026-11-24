@@ -12,8 +12,11 @@
 -- The kernel knows who owns a listening socket, so we ask it: find the socket's
 -- inode in /proc/net/tcp[6], find the process holding that inode as an open file
 -- descriptor, and require its executable to be the Steam client or its web
--- helper. Everything is injectable so the logic is testable without a live Steam.
+-- helper AND live in the same HOME mount (so host Steam and Twinverse sandboxed
+-- Steam instances never attach to each other over a shared loopback/proc).
+-- Everything is injectable so the logic is testable without a live Steam.
 local lfs = require("lfs")
+local sandbox = require("sandbox")
 
 local peerauth = {}
 
@@ -141,6 +144,10 @@ local function default_exe_target(pid)
   return lfs.symlinkattributes("/proc/" .. tostring(pid) .. "/exe", "target")
 end
 
+local function default_same_home(pid)
+  return sandbox.pid_in_same_home(pid)
+end
+
 local function resolve(deps, name, fallback)
   local fn = deps and deps[name]
   if type(fn) == "function" then return fn end
@@ -195,25 +202,48 @@ local function inode_key(inodes)
   return table.concat(out, ",")
 end
 
+local function resolve_same_home(deps)
+  if deps and type(deps.same_home) == "function" then
+    return deps.same_home
+  end
+  -- Unit tests that inject synthetic PIDs (list_pids / exe_target) without a
+  -- real /proc/<pid>/mountinfo do not expect live /proc mountinfo probes unless
+  -- they explicitly inject `same_home`.
+  if deps and (deps.list_pids ~= nil or deps.exe_target ~= nil) then
+    return function() return true end
+  end
+  return default_same_home
+end
+
 local function verify_inodes(inodes, deps)
   if #inodes == 0 then return false, "no listener" end
   local exe_target = resolve(deps, "exe_target", default_exe_target)
+  local same_home = resolve_same_home(deps)
 
   local resolved_any = false
+  local wrong_sandbox = false
   for _, inode in ipairs(inodes) do
     local pid = peerauth.owner_pid(inode, deps)
     if pid then
       resolved_any = true
       local ok_exe, target = pcall(exe_target, pid)
-      if ok_exe and peerauth.is_steam_exe(target) then return true, "steam" end
+      if ok_exe and peerauth.is_steam_exe(target) then
+        local ok_home, in_home = pcall(same_home, pid)
+        if ok_home and in_home == true then
+          return true, "steam"
+        end
+        wrong_sandbox = true
+      end
     end
   end
+  if wrong_sandbox then return false, "wrong sandbox" end
   if not resolved_any then return false, "owner unknown" end
   return false, "not steam"
 end
 
 -- verify(port, deps) -> trusted (boolean), reason (string)
--- reason is one of "steam", "no listener", "owner unknown", "not steam".
+-- reason is one of "steam", "no listener", "owner unknown", "not steam",
+-- "wrong sandbox".
 -- "no listener" is distinct from the refusals on purpose: it means "nothing is
 -- there yet", which for a booting Steam is the normal state and should make the
 -- caller wait rather than conclude anything.

@@ -307,7 +307,7 @@ static void setup()
 	// since several CDP clients can attach to one CEF target. We also drop any
 	// STALE contract from a previous ephemeral session so Lumen doesn't connect
 	// to a dead port instead of falling back to 8080.
-	if (CefPort::deckyPresent())
+	if (!RuntimeDir::isSandboxed() && CefPort::deckyPresent())
 	{
 		g_cefKeepDefaultPort = true;
 		g_cefSessionPort = 0;
@@ -468,8 +468,7 @@ static void load()
 	// still works) and BEFORE the heavy work.
 	{
 		// Fail open: ignore a lock that is not our private file (cost: a redundant pass).
-		const std::string lockDir =
-			RuntimeDir::resolveBase(getenv("XDG_RUNTIME_DIR"), getenv("HOME"));
+		const std::string lockDir = RuntimeDir::resolveFromEnv();
 		if (!lockDir.empty() && RuntimeDir::ensureDir(lockDir))
 		{
 			const std::string lockPath =

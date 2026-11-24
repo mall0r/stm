@@ -122,9 +122,27 @@ static bool ReadConfigBool(const char* key, bool defaultVal)
 static bool NotificationsEnabled() { return ReadConfigBool("notifications_enabled", true); }
 static bool StatsSyncEnabled()     { return ReadConfigBool("stats_sync_enabled", true); }
 
+static bool IsSandboxedEnv()
+{
+    const char* stmSandbox = getenv("STM_SANDBOX");
+    if (stmSandbox && (strcmp(stmSandbox, "1") == 0 || strcmp(stmSandbox, "true") == 0 || strcmp(stmSandbox, "yes") == 0))
+        return true;
+    const char* twKwin = getenv("TWINVERSE_KWIN_INSTANCE");
+    if (twKwin && twKwin[0] != '\0') return true;
+    const char* twUinput = getenv("TWINVERSE_UINPUT_SOCKET_DIR");
+    if (twUinput && twUinput[0] != '\0') return true;
+    const char* twVirt = getenv("TWINVERSE_VIRTUAL_UINPUT");
+    if (twVirt && twVirt[0] != '\0') return true;
+    const char* bashEnv = getenv("BASH_ENV");
+    if (bashEnv && strstr(bashEnv, "/twinverse") != nullptr) return true;
+    return false;
+}
+
 static void Notify(const char* msg, bool critical = false)
 {
     if (!NotificationsEnabled()) return;
+    // Do not leak desktop notifications onto the host session bus from a sandbox.
+    if (IsSandboxedEnv()) return;
 
     pid_t pid = fork();
     if (pid == 0) {

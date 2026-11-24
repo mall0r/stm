@@ -233,6 +233,19 @@ pub fn register(lua: &Lua) -> LuaResult<LuaTable> {
         })?,
     )?;
 
+    tbl.set(
+        "realpath",
+        lua.create_function(|lua, path: String| match fs::canonicalize(&path) {
+            Ok(p) => Ok(LuaMultiValue::from_vec(vec![LuaValue::String(
+                lua.create_string(p.to_string_lossy().as_ref())?,
+            )])),
+            Err(e) => Ok(LuaMultiValue::from_vec(vec![
+                LuaValue::Nil,
+                LuaValue::String(lua.create_string(e.to_string())?),
+            ])),
+        })?,
+    )?;
+
     // lfs.dir(path) raises on missing/unreadable directories, matching LuaFileSystem.
     tbl.set(
         "dir",

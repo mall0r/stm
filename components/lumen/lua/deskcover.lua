@@ -1,6 +1,8 @@
 -- deskcover: decide when to re-patch the autostart entry on Lumen's existing
 -- 3s tick, then trigger the user guardian or fall back to the coverage CLI.
 -- Pure decision logic is split from IO so it is unit-testable.
+local sandbox = require("sandbox")
+
 local deskcover = {}
 
 local Tick = {}
@@ -80,9 +82,18 @@ function deskcover.stat_autostart()
 end
 
 -- run(mode, opts) — prefer the user guardian, falling back to the existing
--- detached CLI invocation. opts injects execute/file_exists effects for tests.
+-- detached CLI invocation. opts injects execute/file_exists/sandboxed effects
+-- for tests.
 function deskcover.run(mode, opts)
   opts = opts or {}
+  local sandboxed = opts.sandboxed
+  if sandboxed == nil then
+    sandboxed = (opts.execute == nil) and sandbox.is_sandboxed() or false
+  end
+  -- Inside an isolated sandbox (e.g. Twinverse), never invoke the host's
+  -- systemd user guardian or modify desktop autostart coverage.
+  if sandboxed then return false end
+
   local execute = opts.execute or os.execute
   local file_exists = opts.file_exists or function(path)
     local fh = io.open(path, "r")

@@ -1,6 +1,7 @@
 pub const ALL_COMMANDS: &[&str] = &[
     "doctor",
     "install",
+    "twinverse",
     "channel",
     "cheevo",
     "proton",
@@ -46,6 +47,12 @@ _stm_completions() {{
         channel)
             COMPREPLY=($(compgen -W "stable edge" -- "$cur"))
             return 0
+            ;;
+        twinverse|tv)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=($(compgen -W "status install fix doctor purge help" -- "$cur"))
+                return 0
+            fi
             ;;
         proton|wine)
             if [ "$COMP_CWORD" -eq 2 ]; then
@@ -107,6 +114,7 @@ _stm() {
             commands=(
                 'doctor:Run system health and CEF diagnostic checks'
                 'install:Deploy and configure SLSsteam, Lumen, CloudRedirect'
+                'twinverse:Manage isolated SLSsteam, Lumen, CloudRedirect in Twinverse sandboxes'
                 'channel:View or switch active release channel (stable vs edge)'
                 'cheevo:Generate Steam achievement schemas and stat tracking'
                 'proton:Proton subsystem: proxy DLL overrides and UE5 redirects'
@@ -130,6 +138,17 @@ _stm() {
             case $line[1] in
                 channel)
                     _values 'channel' 'stable[Stable curated channel]' 'edge[Bleeding-edge channel]'
+                    ;;
+                twinverse|tv)
+                    if (( CURRENT == 2 )); then
+                        _values 'twinverse action' \
+                            'status[List Twinverse instances and hook status]' \
+                            'install[Deploy isolated hooks into Twinverse instance(s)]' \
+                            'fix[Repair isolated hooks in Twinverse instance(s)]' \
+                            'doctor[Run diagnostics inside Twinverse instance(s)]' \
+                            'purge[Remove hooks from Twinverse instance(s)]' \
+                            'help[Show twinverse help]'
+                    fi
                     ;;
                 proton|wine)
                     if (( CURRENT == 2 )); then
@@ -185,6 +204,7 @@ complete -c stm -f
 # Top level commands
 complete -c stm -n "__fish_use_subcommand" -a doctor -d "Run diagnostic health checks"
 complete -c stm -n "__fish_use_subcommand" -a install -d "Deploy SLSsteam, Lumen, CloudRedirect"
+complete -c stm -n "__fish_use_subcommand" -a twinverse -d "Manage isolated hooks in Twinverse sandboxes"
 complete -c stm -n "__fish_use_subcommand" -a channel -d "View or switch release channel"
 complete -c stm -n "__fish_use_subcommand" -a cheevo -d "Generate Steam achievement schemas"
 complete -c stm -n "__fish_use_subcommand" -a proton -d "Proton proxy DLL & UE5 redirects"
@@ -204,6 +224,7 @@ complete -c stm -n "__fish_use_subcommand" -a help -d "Show help"
 
 # Subcommands
 complete -c stm -n "__fish_seen_subcommand_from channel" -a "stable edge"
+complete -c stm -n "__fish_seen_subcommand_from twinverse" -a "status install fix doctor purge help"
 complete -c stm -n "__fish_seen_subcommand_from proton" -a "scan fix fix-all exe override help"
 complete -c stm -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 complete -c stm -n "__fish_seen_subcommand_from report" -l copy -d "Copy report to clipboard"

@@ -43,6 +43,9 @@ test:
 test-lumen: build-lumen
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_about.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_slscheck.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_sandbox.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_peerauth.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_privatefs.lua
 	@if command -v node >/dev/null 2>&1; then \
 		node $(LUMEN_DIR)/tools/test_manifest_pin_ui.js && \
 		node $(LUMEN_DIR)/tools/test_updates_cache.js; \

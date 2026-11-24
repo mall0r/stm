@@ -14,6 +14,8 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Error;
 use std::os::fd::RawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::ExitCode;
 
 enum Mode {
@@ -31,22 +33,168 @@ fn print_usage(program: &str, to_stderr: bool) {
     }
 }
 
-/// Keep exactly one injector attached per desktop session via kernel flock().
+fn decode_mountinfo_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let (d1, d2, d3) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+                && (b'0'..=b'7').contains(&d3)
+            {
+                let val = ((d1 - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0');
+                out.push(val as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn uid_map_is_unprivileged(uid_map: &str) -> bool {
+    let mut saw_line = false;
+    for line in uid_map.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(i), Some(o), Some(l)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(i), Ok(o), Ok(l)) = (i.parse::<u64>(), o.parse::<u64>(), l.parse::<u64>()) else {
+            continue;
+        };
+        saw_line = true;
+        if i == 0 && o == 0 && l >= 65536 {
+            return false;
+        }
+    }
+    saw_line
+}
+
+fn is_sandboxed_process() -> bool {
+    if let Ok(v) = env::var("STM_SANDBOX") {
+        if matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+            return true;
+        }
+    }
+    for key in [
+        "TWINVERSE_KWIN_INSTANCE",
+        "TWINVERSE_UINPUT_SOCKET_DIR",
+        "TWINVERSE_VIRTUAL_UINPUT",
+    ] {
+        if env::var(key).ok().is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+    }
+    if env::var("BASH_ENV")
+        .ok()
+        .is_some_and(|v| v.contains("/twinverse"))
+    {
+        return true;
+    }
+    let Ok(uid_map) = fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    if !uid_map_is_unprivileged(&uid_map) {
+        return false;
+    }
+    let Ok(home) = env::var("HOME") else {
+        return false;
+    };
+    if home.is_empty() {
+        return false;
+    }
+    let canon_home = fs::canonicalize(&home)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(home);
+    let target = canon_home.trim_end_matches('/');
+    if target.is_empty() {
+        return false;
+    }
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    mountinfo.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .map(|mp| decode_mountinfo_escapes(mp).trim_end_matches('/') == target)
+            .unwrap_or(false)
+    })
+}
+
+/// Resolve the path for Lumen's singleton lock file.
+///
+/// Priority:
+/// 1. Explicit `LUMEN_SINGLETON_LOCK` (must be absolute).
+/// 2. Explicit `LUMEN_RUNTIME_DIR` (when absolute) -> `<dir>/lumen.lock`.
+/// 3. Sandboxed session (Twinverse / bwrap) -> `<HOME>/.cache/lumen-private/lumen.lock`
+///    so host and multiple sandboxed instances never collide on shared `/run/user/<uid>/lumen.lock`.
+/// 4. Normal host session -> `/run/user/<uid>/lumen.lock`.
+fn resolve_singleton_lock_path(
+    override_lock: Option<&str>,
+    lumen_runtime_dir: Option<&str>,
+    home: Option<&str>,
+    uid: u32,
+    sandboxed: bool,
+) -> Result<(String, bool), &'static str> {
+    if let Some(ov) = override_lock.filter(|s| !s.is_empty()) {
+        if !ov.starts_with('/') {
+            return Err("singleton lock override must be absolute");
+        }
+        return Ok((ov.to_string(), true));
+    }
+    if let Some(rt) = lumen_runtime_dir.filter(|s| s.starts_with('/')) {
+        let base = rt.trim_end_matches('/');
+        if !base.is_empty() {
+            return Ok((format!("{base}/lumen.lock"), true));
+        }
+    }
+    if sandboxed {
+        if let Some(h) = home.filter(|s| s.starts_with('/')) {
+            let base = h.trim_end_matches('/');
+            if !base.is_empty() {
+                return Ok((format!("{base}/.cache/lumen-private/lumen.lock"), true));
+            }
+        }
+    }
+    Ok((format!("/run/user/{uid}/lumen.lock"), false))
+}
+
+/// Keep exactly one injector attached per session/sandbox via kernel flock().
 /// Returns Ok(Some(fd)) when acquired, Ok(None) when another instance is already running,
 /// or Err(()) on fatal lock error.
 fn acquire_singleton() -> Result<Option<RawFd>, ()> {
-    let override_path = env::var("LUMEN_SINGLETON_LOCK").ok().filter(|s| !s.is_empty());
+    let override_path = env::var("LUMEN_SINGLETON_LOCK")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let runtime_dir = env::var("LUMEN_RUNTIME_DIR").ok().filter(|s| !s.is_empty());
+    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
     let uid = unsafe { libc::getuid() };
+    let sandboxed = is_sandboxed_process();
 
-    let mut path = if let Some(ref ov) = override_path {
-        if !ov.starts_with('/') {
-            eprintln!("lumen: singleton lock override must be absolute");
+    let (mut path, custom_or_isolated) = match resolve_singleton_lock_path(
+        override_path.as_deref(),
+        runtime_dir.as_deref(),
+        home.as_deref(),
+        uid,
+        sandboxed,
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("lumen: {msg}");
             return Err(());
         }
-        ov.clone()
-    } else {
-        format!("/run/user/{uid}/lumen.lock")
     };
+
+    if custom_or_isolated && override_path.is_none() {
+        if let Some(parent) = Path::new(&path).parent() {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
 
     let open_lock = |p: &str| -> Result<RawFd, Error> {
         let cp = CString::new(p).map_err(|_| Error::from_raw_os_error(libc::EINVAL))?;
@@ -67,14 +215,16 @@ fn acquire_singleton() -> Result<Option<RawFd>, ()> {
     let fd = match open_lock(&path) {
         Ok(fd) => fd,
         Err(e) if override_path.is_none() && e.raw_os_error() == Some(libc::ENOENT) => {
-            let home = match env::var("HOME").ok().filter(|s| !s.is_empty()) {
+            let home_dir = match home {
                 Some(h) => h,
                 None => {
                     eprintln!("lumen: cannot locate singleton lock directory");
                     return Err(());
                 }
             };
-            path = format!("{home}/.local/share/Lumen/lumen.lock");
+            let fallback_dir = format!("{home_dir}/.local/share/Lumen");
+            let _ = fs::create_dir_all(&fallback_dir);
+            path = format!("{fallback_dir}/lumen.lock");
             match open_lock(&path) {
                 Ok(fd) => fd,
                 Err(e2) => {
@@ -120,11 +270,7 @@ fn acquire_singleton() -> Result<Option<RawFd>, ()> {
         }
         if libc::ftruncate(fd, 0) == 0 {
             let pid_line = format!("{}\n", libc::getpid());
-            let _ = libc::write(
-                fd,
-                pid_line.as_ptr() as *const libc::c_void,
-                pid_line.len(),
-            );
+            let _ = libc::write(fd, pid_line.as_ptr() as *const libc::c_void, pid_line.len());
         }
     }
 
@@ -228,4 +374,53 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singleton_lock_path_isolates_sandboxes_and_preserves_host() {
+        let (p, custom) =
+            resolve_singleton_lock_path(None, None, Some("/home/alice"), 1000, false).unwrap();
+        assert_eq!(p, "/run/user/1000/lumen.lock");
+        assert!(!custom);
+
+        let (p, custom) =
+            resolve_singleton_lock_path(None, None, Some("/home/alice"), 1000, true).unwrap();
+        assert_eq!(p, "/home/alice/.cache/lumen-private/lumen.lock");
+        assert!(custom);
+
+        let (p, custom) = resolve_singleton_lock_path(
+            None,
+            Some("/home/alice/.cache/lumen-private"),
+            Some("/home/alice"),
+            1000,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p, "/home/alice/.cache/lumen-private/lumen.lock");
+        assert!(custom);
+
+        let (p, custom) = resolve_singleton_lock_path(
+            Some("/custom/lock"),
+            Some("/home/alice/.cache/lumen-private"),
+            Some("/home/alice"),
+            1000,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p, "/custom/lock");
+        assert!(custom);
+
+        assert!(resolve_singleton_lock_path(
+            Some("relative.lock"),
+            None,
+            Some("/home/alice"),
+            1000,
+            true
+        )
+        .is_err());
+    }
 }

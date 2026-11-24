@@ -16,9 +16,13 @@
 --
 -- Everything here goes into a 0700 directory under $XDG_RUNTIME_DIR (per-user,
 -- tmpfs, cleaned at logout), falling back to a private directory under HOME
--- rather than /tmp. Names are random, not derived from the clock.
+-- rather than /tmp. Inside an isolated-HOME sandbox (e.g. Twinverse) where
+-- $XDG_RUNTIME_DIR is shared with the host and sibling instances, we prefer
+-- $LUMEN_RUNTIME_DIR or $HOME/.cache/lumen-private. Names are random, not
+-- derived from the clock.
 local lfs = require("lfs")
 local nonce = require("nonce")
+local sandbox = require("sandbox")
 
 local privfs = nil
 do
@@ -87,10 +91,27 @@ function privatefs.write_script(path, text)
 end
 
 -- runtime_dir(env) -> a private directory for this user's transient files.
--- env is injectable for tests: { xdg = <XDG_RUNTIME_DIR>, home = <HOME> }.
+-- env is injectable for tests:
+--   { xdg = <XDG_RUNTIME_DIR>, home = <HOME>,
+--     lumen_runtime_dir = <LUMEN_RUNTIME_DIR>, sandboxed = <bool> }.
 -- Returns nil when neither is usable.
 function privatefs.runtime_dir(env)
+  local caller_injected = type(env) == "table"
+    and (env.xdg ~= nil or env.home ~= nil or env.lumen_runtime_dir ~= nil or env.sandboxed ~= nil)
   env = env or {}
+
+  local custom = env.lumen_runtime_dir
+  if custom == nil and not caller_injected then
+    custom = os.getenv("LUMEN_RUNTIME_DIR")
+  end
+  if type(custom) == "string" and custom:sub(1, 1) == "/" then
+    local parent = custom:match("^(.+)/[^/]+$")
+    if parent and lfs.attributes(parent, "mode") == nil then
+      lfs.mkdir(parent)
+    end
+    if privatefs.mkdir_private(custom) then return custom end
+  end
+
   local xdg = env.xdg
   if xdg == nil and env.home == nil then
     xdg = os.getenv("XDG_RUNTIME_DIR")
@@ -98,12 +119,18 @@ function privatefs.runtime_dir(env)
   local home = env.home
   if home == nil and env.xdg == nil then home = os.getenv("HOME") end
 
-  if type(xdg) == "string" and xdg ~= "" then
+  local sandboxed = env.sandboxed
+  if sandboxed == nil then
+    sandboxed = (not caller_injected) and sandbox.is_sandboxed() or false
+  end
+
+  if not sandboxed and type(xdg) == "string" and xdg ~= "" then
     local dir = xdg .. "/lumen"
     if privatefs.mkdir_private(dir) then return dir end
   end
-  -- No runtime dir (a bare service manager, a container). Use HOME, never /tmp:
-  -- /tmp is shared with every other local user, which is the whole problem.
+  -- Sandboxed (shared XDG_RUNTIME_DIR) or no runtime dir (a bare service
+  -- manager, a container). Use HOME, never /tmp: /tmp is shared with every
+  -- other local user, which is the whole problem.
   if type(home) == "string" and home ~= "" then
     local dir = home .. "/.cache/lumen-private"
     -- The parent may not exist yet; create it without requiring 0700 on ~/.cache

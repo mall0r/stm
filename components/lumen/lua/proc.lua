@@ -2,15 +2,19 @@
 -- is alive. Used as the liveness signal for the lifecycle watcher (is the main
 -- `steam` client running?). Linux-only, which is Lumen's only target.
 local lfs = require("lfs")
+local sandbox = require("sandbox")
 
 local proc = {}
 
 -- is_alive(comm, root) -> boolean. True if any <root>/<pid>/comm equals `comm`
--- (exact match; trailing newline trimmed). `root` defaults to "/proc".
+-- (exact match; trailing newline trimmed) AND belongs to the same HOME mount
+-- namespace/backing directory (preventing cross-talk between host Steam and
+-- Twinverse bwrap sandboxes sharing /proc). `root` defaults to "/proc".
 function proc.is_alive(comm, root)
   root = root or "/proc"
   local ok, iter, dir_obj = pcall(lfs.dir, root)
   if not ok then return false end
+  local self_key, target_home = sandbox.self_home_key(root)
   local found = false
   for entry in iter, dir_obj do
     if entry:match("^%d+$") then
@@ -18,7 +22,10 @@ function proc.is_alive(comm, root)
       if f then
         local name = f:read("l")   -- first line, without the newline
         f:close()
-        if name == comm then found = true; break end
+        if name == comm and sandbox.pid_in_same_home(entry, root, self_key, target_home) then
+          found = true
+          break
+        end
       end
     end
   end
@@ -35,18 +42,20 @@ function proc.is_alive(comm, root)
 end
 
 -- lib_mapped(comm, needle, root) -> boolean. True if any process whose
--- <root>/<pid>/comm equals `comm` has `needle` (a plain substring, e.g. a
--- shared-library basename) somewhere in its <root>/<pid>/maps. Used to detect
--- whether slsteam-moon (SLSsteam.so) is actually injected into the running
--- Steam client — a direct runtime signal, unlike the CEF-port contract (which
--- Decky's 8080 sharing defeats) or the log file (which goes stale). Same-uid
--- processes' maps are readable without ptrace, so this needs no privileges for
--- the user's own Steam. Best-effort: any IO failure yields false for that pid.
+-- <root>/<pid>/comm equals `comm` (and belongs to our HOME mount) has `needle`
+-- (a plain substring, e.g. a shared-library basename) somewhere in its
+-- <root>/<pid>/maps. Used to detect whether slsteam-moon (SLSsteam.so) is
+-- actually injected into the running Steam client — a direct runtime signal,
+-- unlike the CEF-port contract (which Decky's 8080 sharing defeats) or the log
+-- file (which goes stale). Same-uid processes' maps are readable without
+-- ptrace, so this needs no privileges for the user's own Steam. Best-effort:
+-- any IO failure yields false for that pid.
 function proc.lib_mapped(comm, needle, root)
   root = root or "/proc"
   if not comm or not needle or needle == "" then return false end
   local ok, iter, dir_obj = pcall(lfs.dir, root)
   if not ok then return false end
+  local self_key, target_home = sandbox.self_home_key(root)
   local found = false
   for entry in iter, dir_obj do
     if entry:match("^%d+$") then
@@ -54,7 +63,7 @@ function proc.lib_mapped(comm, needle, root)
       if cf then
         local name = cf:read("l")
         cf:close()
-        if name == comm then
+        if name == comm and sandbox.pid_in_same_home(entry, root, self_key, target_home) then
           local mf = io.open(root .. "/" .. entry .. "/maps", "r")
           if mf then
             for line in mf:lines() do

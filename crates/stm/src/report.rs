@@ -1,4 +1,4 @@
-use crate::{config, steam, ui};
+use crate::{config, sandbox, steam, ui};
 use chrono::Utc;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -39,6 +39,14 @@ pub fn generate_report(version: &str) -> String {
         get_env_default("DISPLAY", "none"),
         get_env_default("WAYLAND_DISPLAY", "none")
     ));
+    if sandbox::is_isolated_env() {
+        sb.push_str(&format!(
+            "- Sandbox / Isolation: Active (sandboxed={}, overridden_home={}, HOME={})\n",
+            sandbox::is_sandboxed(),
+            sandbox::is_overridden_home(),
+            get_env_default("HOME", "unknown")
+        ));
+    }
     sb.push_str(&format!(
         "- Active Release Channel: {}\n\n",
         config::get_active_channel()
@@ -57,7 +65,9 @@ pub fn generate_report(version: &str) -> String {
             if is_open {
                 sb.push_str(&format!("- CEF Debug Port: {port} (OPEN & Responding)\n"));
             } else {
-                sb.push_str(&format!("- CEF Debug Port: {port} (Closed / Not Responding)\n"));
+                sb.push_str(&format!(
+                    "- CEF Debug Port: {port} (Closed / Not Responding)\n"
+                ));
             }
             let pids = get_steam_pids();
             if !pids.is_empty() {
@@ -73,10 +83,26 @@ pub fn generate_report(version: &str) -> String {
     let home = env::var("HOME").unwrap_or_default();
     if !home.is_empty() {
         let hp = PathBuf::from(&home);
-        inspect_file_entry(&mut sb, "SLSsteam Hook", &hp.join(".local/share/SLSsteam/SLSsteam.so"));
-        inspect_file_entry(&mut sb, "CloudRedirect Hook", &hp.join(".local/share/CloudRedirect/cloud_redirect.so"));
-        inspect_file_entry(&mut sb, "Lumen Sidecar", &hp.join(".local/share/Lumen/lumen"));
-        inspect_file_entry(&mut sb, "SLSsteam Shim Path", &hp.join(".local/share/SLSsteam/path/steam"));
+        inspect_file_entry(
+            &mut sb,
+            "SLSsteam Hook",
+            &hp.join(".local/share/SLSsteam/SLSsteam.so"),
+        );
+        inspect_file_entry(
+            &mut sb,
+            "CloudRedirect Hook",
+            &hp.join(".local/share/CloudRedirect/cloud_redirect.so"),
+        );
+        inspect_file_entry(
+            &mut sb,
+            "Lumen Sidecar",
+            &hp.join(".local/share/Lumen/lumen"),
+        );
+        inspect_file_entry(
+            &mut sb,
+            "SLSsteam Shim Path",
+            &hp.join(".local/share/SLSsteam/path/steam"),
+        );
         inspect_file_entry(&mut sb, "Universal Launcher", &hp.join(".local/bin/steam"));
 
         let cfg_path = hp.join(".config/SLSsteam/config.yaml");
@@ -258,19 +284,10 @@ fn get_env_default(key: &str, fallback: &str) -> String {
 }
 
 fn get_steam_pids() -> Vec<String> {
-    let uid = unsafe { libc::geteuid() }.to_string();
-    Command::new("pgrep")
-        .args(["-u", &uid, "-f", "steamrt64/steam|ubuntu12_32/steam"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    sandbox::find_pids_in_home(Some("steam"), None)
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect()
 }
 
 #[cfg(test)]

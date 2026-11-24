@@ -3,6 +3,7 @@
 
 #include "config.hpp"
 #include "hostexec.hpp"
+#include "runtimedir.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -108,13 +109,22 @@ void CLog::notifyUser(UserMsg msg, const std::string& detail)
 		shown += " " + suffix;
 	}
 
-	const std::string cmd =
-		Notify::buildCommandRaw("SLSsteam-moon", shown, timeoutMs, "normal");
 	// Gamepad UI has no freedesktop notification surface. Hand the same event
 	// to Lumen, which renders it through Steam's own toast system only while
 	// Big Picture/Gamepad UI is active. Desktop keeps notify-send below as the
 	// visible path; the sidecar silently drains the duplicate event there.
 	(void)Notify::enqueueGamepadEventForUser("SLSsteam-moon", shown, timeoutMs);
+
+	// Inside an isolated sandbox (e.g. Twinverse), do not emit host desktop
+	// notifications over the shared session D-Bus; keep notifications inside
+	// the sandboxed Steam session (Lumen queue + ~/.SLSsteam.log).
+	if (RuntimeDir::isSandboxed())
+	{
+		return;
+	}
+
+	const std::string cmd =
+		Notify::buildCommandRaw("SLSsteam-moon", shown, timeoutMs, "normal");
 	// In the background, so a notification daemon that does not answer never
 	// holds the Steam thread that raised the popup.
 	const int rc = system((HostExec::shellPrefix(HostExec::route().service) + cmd + " &").c_str());
