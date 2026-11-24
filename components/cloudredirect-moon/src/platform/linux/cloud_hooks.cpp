@@ -1102,37 +1102,6 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
     return 1;
 }
 
-// Hook: IsCloudEnabledForApp (CUserRemoteStorage vtable slot 24)
-// 32-bit cdecl: bool(void* this, unsigned int appId)
-// Returns true for namespace apps so cloud toggle stays enabled.
-
-using IsCloudEnabledForApp_t = bool(*)(void* pThis, unsigned int appId);
-static std::atomic<IsCloudEnabledForApp_t> g_origIsCloudEnabledForApp{nullptr};
-
-void CloudHooks::SetOriginalIsCloudEnabled(void* orig) {
-    g_origIsCloudEnabledForApp.store(reinterpret_cast<IsCloudEnabledForApp_t>(orig), std::memory_order_release);
-}
-
-extern "C" bool hook_IsCloudEnabledForApp(void* pThis, unsigned int appId)
-{
-    HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        auto fn = g_origIsCloudEnabledForApp.load(std::memory_order_acquire);
-        return fn ? fn(pThis, appId) : true;
-    }
-    CrashContextScope crashContext("IsCloudEnabledForApp:entry", "IsCloudEnabledForApp", appId);
-    if (CloudIntercept::IsNamespaceApp(appId)) {
-        LOG("[Hook] IsCloudEnabledForApp(%u) -> true (namespace app)", appId);
-        return true;
-    }
-
-    auto origFn = g_origIsCloudEnabledForApp.load(std::memory_order_acquire);
-    if (origFn) {
-        return origFn(pThis, appId);
-    }
-    return true;
-}
-
 void CloudHooks::BeginShutdown() {
     g_shuttingDown.store(true, std::memory_order_release);
     g_shutdownCv.notify_all();

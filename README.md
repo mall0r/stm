@@ -30,7 +30,7 @@ Managing Steam extensions on Linux (SLSsteam, Lumen, LuaTools, CloudRedirect) ha
 
 - 🛡️ **Zero Root (`~/.local`)**: Installs and operates strictly within your user directory. Never touches read-only system partitions. 100% safe for **Steam Deck (SteamOS)**, **Bazzite**, and standard desktop Linux distributions.
 - ⚙️ **Automatic Architecture Alignment**: Automatically matches 64-bit (`steamrt64`) or 32-bit (`ubuntu12_32`) Steam client runtimes with matching ELF hook binaries (`.steam-enable-steamrt64-client` / `STEAM_FORCE_CLIENT`).
-- ☁️ **In-House Patched CloudRedirect**: Bundles embedded 64-bit and 32-bit native fallbacks with in-house patches for slot 24 (`BIsCloudEnabledForApp`) and container preload stripping, ensuring bidirectional cloud sync works out-of-the-box.
+- ☁️ **In-House Patched CloudRedirect**: Bundles embedded 64-bit and 32-bit native fallbacks with in-house patches for container preload preservation and 64-bit achievement/save sync while respecting Steam's per-game Cloud toggle.
 - 🎮 **Steam Deck & Gaming Mode Native**:
   - Automatically deploys systemd user overrides (`steam-launcher.service.d/60-stm.conf`) so SteamOS Gaming Mode never bypasses `stm`.
   - Configures `PlayNotOwnedGames` in SLSsteam so the green **Play** button appears instead of Purchase in GamepadUI.
@@ -184,7 +184,7 @@ Steam Deck users frequently face issues when modding Steam due to immutable syst
 
 `components/cloudredirect-moon` includes direct source-level fixes for modern 64-bit Steam (`steamrt64`):
 1. **Container Preload Preservation**: Preserves hooks for Steam's pressure-vessel container supervisor.
-2. **`BIsCloudEnabledForApp` Hook (Slot 24)**: Prevents "Unable to sync" errors on 64-bit Steam.
+2. **Per-Game Steam Cloud Toggle Compliance**: Leaves `CUserRemoteStorage::IsCloudEnabledForApp` unhooked so Steam's per-game Cloud toggle (`sharedconfig.vdf`) and SLSsteam's `DisableCloud` setting work natively.
 3. **64-bit Achievement Hooks & Cloud Backup**: Intercepts and backs up local achievements alongside cloud saves.
 
 ---

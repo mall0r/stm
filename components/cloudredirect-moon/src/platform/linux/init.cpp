@@ -34,7 +34,6 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <pthread.h>
 
 static VtableHook::VtableInfo g_vtableInfo{};
-static VtableHook::CloudEnabledHookInfo g_cloudEnabledInfo{};
 static std::atomic<bool> g_initialized{false};
 static std::atomic<bool> g_hookAttempted{false};
 static std::atomic<bool> g_logInitialized{false};
@@ -238,20 +237,10 @@ static void DoInit()
     }
     Log::Info("Transport hooks installed on slots 5/7/8");
 
-    DebugLog("[CR] DoInit: looking for RemoteStorage vtable\n");
-    void** rsVtable = VtableHook::FindRemoteStorageVtable(steamBase, steamSize);
-    if (rsVtable)
-    {
-        if (VtableHook::InstallCloudEnabledHook(rsVtable, g_cloudEnabledInfo))
-        {
-            CloudHooks::SetOriginalIsCloudEnabled(g_cloudEnabledInfo.origSlot);
-            Log::Info("IsCloudEnabledForApp hook installed");
-        }
-        else
-            Log::Warn("IsCloudEnabledForApp hook install failed (cloud toggle may not work)");
-    }
-    else
-        Log::Warn("CUserRemoteStorage vtable not found (cloud toggle may not work)");
+    // Intentionally do NOT override CUserRemoteStorage::IsCloudEnabledForApp:
+    // Steam's native implementation honors per-app "cloudenabled" in sharedconfig.vdf
+    // (the game Properties "Steam Cloud" toggle) and SLSsteam's DisableCloud detour
+    // without checking ownership, matching the Windows build.
 
     DebugLog("[CR] DoInit: resolving protobuf helpers\n");
     bool pbOk = CloudHooks::ResolveProtobufHelpers(reinterpret_cast<void*>(steamBase), steamSize);
@@ -701,7 +690,6 @@ static void OnUnload()
     {
         CloudHooks::BeginShutdown();
         VtableHook::RemoveHooks(g_vtableInfo);
-        VtableHook::RemoveCloudEnabledHook(g_cloudEnabledInfo);
     }
 
     // No-op (sync-icon state writer was never wired up); kept for contract.

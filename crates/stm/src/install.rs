@@ -381,16 +381,24 @@ fn install_local_cloud_redirect(
             ]
         };
 
+        let arch_dir = cr_dir.join(if target_arch == "i686" { "i686" } else { "x86_64" });
         let try_copy = || -> bool {
             for cand in &candidates {
                 if steam::detect_elf_class(cand).ok() == Some(target_elf_class) {
                     if copy_file(cand, &cr_dir.join("cloud_redirect.so"), 0o755).is_ok() {
+                        let _ = fs::create_dir_all(&arch_dir);
+                        let _ = copy_file(cand, &arch_dir.join("cloud_redirect.so"), 0o755);
                         if let Some(parent) = cand.parent() {
                             let cli_cand = parent.join("cloud_redirect_cli");
                             if steam::detect_elf_class(&cli_cand).ok() == Some(target_elf_class) {
                                 let _ = copy_file(
                                     &cli_cand,
                                     &cr_dir.join("cloud_redirect_cli"),
+                                    0o755,
+                                );
+                                let _ = copy_file(
+                                    &cli_cand,
+                                    &arch_dir.join("cloud_redirect_cli"),
                                     0o755,
                                 );
                             }

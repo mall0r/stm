@@ -14,13 +14,6 @@ namespace VtableHook
         void*  origSlot8;           // SyncSend2
     };
 
-    struct CloudEnabledHookInfo
-    {
-        void** vtable;
-        void*  origSlot;
-        size_t slotIndex;
-    };
-
     // Find steamclient.so in memory via /proc/self/maps.
     // Returns base address, sets size. Returns 0 on failure.
     uintptr_t FindSteamclient(size_t& outSize);
@@ -43,9 +36,6 @@ namespace VtableHook
     void** ResolveTransportVtable(uintptr_t& outBase, size_t& outSize,
                                   int maxAttempts = 50, int retryDelayMs = 100);
 
-    // Locate CUserRemoteStorage vtable via RTTI scan.
-    void** FindRemoteStorageVtable(uintptr_t steamBase, size_t steamSize);
-
     // Locate the primary vtable for a type by its Itanium-mangled RTTI name
     // (e.g. "22CMsgClientGetUserStatsE"). Returns slot-0 pointer or nullptr.
     void** FindVtableByRTTIName(const char* mangledName,
@@ -59,10 +49,6 @@ namespace VtableHook
     // Swap vtable slots 5, 7, 8 with our hooks. Saves originals into `info`.
     bool InstallHooks(void** vtable, VtableInfo& info);
 
-    // Hook slot 24 (IsCloudEnabledForApp) on CUserRemoteStorage.
-    bool InstallCloudEnabledHook(void** vtable, CloudEnabledHookInfo& info);
-
     // Restore original vtable slots.
     void RemoveHooks(const VtableInfo& info);
-    void RemoveCloudEnabledHook(const CloudEnabledHookInfo& info);
 }
