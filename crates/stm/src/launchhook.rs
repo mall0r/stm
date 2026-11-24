@@ -1,5 +1,4 @@
-use crate::{cheevo, config, install, proton, steam, updater};
-use chrono::Utc;
+use crate::{cheevo, config, install, proton, steam};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -79,59 +78,6 @@ pub fn send_notification(title: &str, body: &str, timeout_seconds: u64) {
                 }
             }
         }
-    }
-}
-
-pub fn check_and_notify_version(
-    current_version: &str,
-    custom_manifest: Option<&config::Manifest>,
-) {
-    let debounce_file = config::get_stm_dir().join(".last_launch_notify");
-    if let Ok(meta) = fs::metadata(&debounce_file) {
-        if let Ok(modified) = meta.modified() {
-            if modified.elapsed().unwrap_or(Duration::from_secs(999)) < Duration::from_secs(20) {
-                return;
-            }
-        }
-    }
-    if let Some(parent) = debounce_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&debounce_file, Utc::now().to_rfc3339());
-
-    let loaded;
-    let manifest = match custom_manifest {
-        Some(m) => Some(m),
-        None => {
-            let ch = config::get_active_channel();
-            loaded = config::fetch_latest_manifest(Some(&ch));
-            loaded.as_ref()
-        }
-    };
-
-    let (has_update, latest_tag) = updater::check_for_update(current_version, manifest);
-    if has_update && !latest_tag.is_empty() {
-        send_notification(
-            "Steam Tool Manager",
-            &format!("Update available! v{latest_tag} is out.\nRun 'stm update' in terminal to apply."),
-            8,
-        );
-    } else {
-        send_notification(
-            "Steam Tool Manager",
-            &format!("v{current_version} (Active)\nYou are on the latest and greatest stm!"),
-            5,
-        );
-    }
-
-    let api_key = config::get_steam_api_key();
-    if api_key.is_empty() {
-        thread::sleep(Duration::from_secs(1));
-        send_notification(
-            "Steam Tool Manager",
-            "Automatic achievements active!\nRun 'stm cheevo set-key <KEY>' to enable schema sync.",
-            6,
-        );
     }
 }
 
@@ -267,7 +213,7 @@ fn acquire_lock() -> Option<LockGuard> {
     Some(LockGuard(pid_file))
 }
 
-pub fn run_launch_hook(current_version: &str) {
+pub fn run_launch_hook() {
     let Some(_guard) = acquire_lock() else {
         return;
     };
@@ -278,8 +224,6 @@ pub fn run_launch_hook(current_version: &str) {
             install::patch_lumen_sls_config(&PathBuf::from(home).join(".local/share/Lumen"));
         }
     }
-
-    check_and_notify_version(current_version, None);
 
     let Ok(sdir) = steam::find_steam_dir() else {
         return;

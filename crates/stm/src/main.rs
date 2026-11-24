@@ -272,7 +272,7 @@ fn main() {
         "logs" | "log" => run_logs_command(args),
         "completion" | "autocomplete" => run_completion_command(args),
         "credits" | "credit" | "authors" | "thanks" => credits::print_credits(),
-        "launch-hook" | "on-launch" => launchhook::run_launch_hook(VERSION),
+        "launch-hook" | "on-launch" => launchhook::run_launch_hook(),
         "purge" | "uninstall" => {
             if let Err(err) = purge::do_purge() {
                 ui::fail(&format!("Purge failed: {err}"));

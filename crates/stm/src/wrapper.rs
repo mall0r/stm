@@ -249,7 +249,7 @@ for sroot in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.steam/root"
     fi
 done
 
-# 8b. Background launch hook & notifications (Managed by stm)
+# 8b. Start stm's background launch hook
 if command -v stm >/dev/null 2>&1; then
     stm launch-hook >/dev/null 2>&1 &
 elif [ -x "$HOME/.local/bin/stm" ]; then
