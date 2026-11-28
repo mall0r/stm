@@ -57,10 +57,12 @@ status=0
 JOIN_PROBE="$tmp/join.log" \
 HOME="$tmp/home" \
 XDG_CONFIG_HOME="$tmp/home/config" \
+XDG_STATE_HOME="$tmp/home/state" \
 LD_PRELOAD="$tmp/interpose.so:$library" \
     "$tmp/steam" >/dev/null 2>&1 || status=$?
 
-debug_log="$tmp/home/config/CloudRedirect/cr_debug.log"
+debug_log="$tmp/home/state/CloudRedirect/cr_debug.log"
+main_log="$tmp/home/state/CloudRedirect/cloud_redirect.log"
 if [ "$status" -ne 0 ]; then
     tail -n 20 "$debug_log" >&2 2>/dev/null || true
     if grep -q '^join$' "$tmp/join.log" 2>/dev/null; then
@@ -75,6 +77,14 @@ grep -q 'DeferredInit: stopped early' "$debug_log" || {
     echo "FAIL: deferred-init early-exit path was not exercised" >&2
     exit 1
 }
+[ -f "$main_log" ] || {
+    echo "FAIL: cloud_redirect.log was not created under XDG_STATE_HOME" >&2
+    exit 1
+}
+if [ -e "$tmp/home/config/CloudRedirect/cloud_redirect.log" ] || [ -e "$tmp/home/config/CloudRedirect/cr_debug.log" ]; then
+    echo "FAIL: CloudRedirect wrote logs into XDG_CONFIG_HOME" >&2
+    exit 1
+fi
 grep -q '^join$' "$tmp/join.log" 2>/dev/null || {
     echo "FAIL: unload skipped pthread_join after the init worker reported done" >&2
     exit 1

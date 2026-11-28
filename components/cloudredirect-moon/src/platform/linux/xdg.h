@@ -33,3 +33,11 @@ inline std::string XdgDataHome() {
     }
     return XdgHome() + "/.local/share";
 }
+
+inline std::string XdgStateHome() {
+    if (!InFlatpak()) {
+        const char* xdg = getenv("XDG_STATE_HOME");
+        if (xdg && xdg[0] && xdg[0] == '/') return xdg;
+    }
+    return XdgHome() + "/.local/state";
+}

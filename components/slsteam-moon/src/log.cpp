@@ -2,10 +2,12 @@
 #include "log_rotate.hpp"
 
 #include "config.hpp"
+#include "config_path.hpp"
 #include "hostexec.hpp"
 #include "runtimedir.hpp"
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 
 using std::chrono::duration_cast;
@@ -59,7 +61,7 @@ void CLog::notifyUser(UserMsg msg, const std::string& detail)
 	// Always record that we surfaced this to the user — at info level, so it
 	// lands in the file (never a popup) right next to the raw diagnostic the
 	// call site logged. Helps correlate "what the user saw" with "what went
-	// wrong" when reading ~/.SLSsteam.log.
+	// wrong" when reading $XDG_STATE_HOME/SLSsteam/SLSsteam.log.
 	info("notifyUser: %s\n", body.c_str());
 
 	// Respect the global Notifications toggle and the per-thread suppression
@@ -117,7 +119,7 @@ void CLog::notifyUser(UserMsg msg, const std::string& detail)
 
 	// Inside an isolated sandbox (e.g. Twinverse), do not emit host desktop
 	// notifications over the shared session D-Bus; keep notifications inside
-	// the sandboxed Steam session (Lumen queue + ~/.SLSsteam.log).
+	// the sandboxed Steam session (Lumen queue + $XDG_STATE_HOME/SLSsteam/SLSsteam.log).
 	if (RuntimeDir::isSandboxed())
 	{
 		return;
@@ -133,13 +135,18 @@ void CLog::notifyUser(UserMsg msg, const std::string& detail)
 
 CLog* CLog::createDefaultLog()
 {
-	const char* home = getenv("HOME");
-	if (home)
+	const std::string logPath =
+		ConfigPath::slsteamLogPath(getenv("XDG_STATE_HOME"), getenv("HOME"));
+	if (!logPath.empty())
 	{
-		std::ostringstream ss;
-		ss << home << "/.SLSsteam.log";
-
-		return new CLog(ss.str().c_str());
+		std::error_code ec;
+		const std::filesystem::path parent =
+			std::filesystem::path(logPath).parent_path();
+		if (!parent.empty())
+		{
+			std::filesystem::create_directories(parent, ec);
+		}
+		return new CLog(logPath.c_str());
 	}
 
 	return nullptr;

@@ -10,6 +10,30 @@ local guard = require("guard")
 
 local auto_update = {}
 
+local function _lumen_log_path()
+    if paths.get_lumen_log_path then
+        return paths.get_lumen_log_path()
+    end
+    local xdg = (m_utils.getenv and m_utils.getenv("XDG_STATE_HOME")) or os.getenv("XDG_STATE_HOME")
+    local home = (m_utils.getenv and m_utils.getenv("HOME")) or os.getenv("HOME")
+    local base
+    if type(xdg) == "string" and xdg:sub(1, 1) == "/" then
+        base = xdg:gsub("/+$", "")
+        if base == "" then base = "/" end
+    elseif type(home) == "string" and home ~= "" then
+        local clean_home = home:gsub("/+$", "")
+        if clean_home == "" then clean_home = "/" end
+        base = (clean_home == "/" and "" or clean_home) .. "/.local/state"
+    else
+        base = "/tmp"
+    end
+    local dir = (base == "/" and "" or base) .. "/Lumen"
+    if fs and fs.create_directories then
+        pcall(fs.create_directories, dir)
+    end
+    return dir .. "/lumen.log"
+end
+
 -- Hosts that may serve a plugin update archive: GitHub's release asset CDN and
 -- the project's own redirect endpoint. Everything else is refused even if the
 -- release API response asks for it.
@@ -201,10 +225,11 @@ function auto_update.check_for_updates_now()
         cmd = string.format(
             'unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT STEAM_RUNTIME_LIBRARY_PATH STEAM_ZENITY; '
             .. "{ %s && unzip -o -q %s -d %s; }"
-            .. ' >> "${HOME:-/tmp}/.lumen.log" 2>&1',
+            .. " >> %s 2>&1",
             download,
             guard.shell_quote(pending_zip),
-            guard.shell_quote(paths.get_plugin_dir()))
+            guard.shell_quote(paths.get_plugin_dir()),
+            guard.shell_quote(_lumen_log_path()))
     end
 
     m_utils.exec(cmd)

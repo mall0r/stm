@@ -6,7 +6,7 @@ Arguments written in square brackets \[\] are optional
 
 Several commands can be written at once, one per line
 
-Results are written to the log (`~/.SLSsteam.log`) at the Info level
+Results are written to the log (`$XDG_STATE_HOME/SLSsteam/SLSsteam.log`, defaulting to `~/.local/state/SLSsteam/SLSsteam.log`) at the Info level
 
 The current commands are:
 

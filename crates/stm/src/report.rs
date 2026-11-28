@@ -140,7 +140,12 @@ pub fn generate_report(version: &str) -> String {
         sb.push_str(&log_tail);
         sb.push_str("\n```\n");
     } else {
-        sb.push_str("*(No ~/.SLSsteam.log found or log is empty)*\n");
+        let expected = steam::slsteam_log_candidates("")
+            .into_iter()
+            .next()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.local/state/SLSsteam/SLSsteam.log".to_string());
+        sb.push_str(&format!("*(No {expected} found or log is empty)*\n"));
     }
     sb
 }
@@ -157,11 +162,7 @@ pub fn sanitize_log_text(text: &str) -> String {
 }
 
 pub fn get_sanitized_log_tail(max_lines: usize) -> String {
-    let home = env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
-        return String::new();
-    }
-    let Ok(data) = fs::read_to_string(PathBuf::from(home).join(".SLSsteam.log")) else {
+    let Some(data) = steam::read_slsteam_log("") else {
         return String::new();
     };
     let lines: Vec<&str> = data.split('\n').collect();
@@ -174,7 +175,12 @@ pub fn print_recent_logs(lines: usize) {
     ui::header(&format!("Recent SLSsteam Logs (Last {lines} Lines)"));
     let tail = get_sanitized_log_tail(lines);
     if tail.is_empty() {
-        ui::info("No ~/.SLSsteam.log file found.");
+        let expected = steam::slsteam_log_candidates("")
+            .into_iter()
+            .next()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.local/state/SLSsteam/SLSsteam.log".to_string());
+        ui::info(&format!("No SLSsteam log file found at {expected}."));
     } else {
         println!("{tail}");
     }

@@ -290,7 +290,7 @@ stm report --copy
 stm logs 50
 ```
 
-`stm report` collects distribution details, kernel, CEF remote debugging status, hook ELF architectures and checksums, and the tail of `~/.SLSsteam.log` with all sensitive Steam tokens, account IDs, and email addresses automatically redacted.
+`stm report` collects distribution details, kernel, CEF remote debugging status, hook ELF architectures and checksums, and the tail of `$XDG_STATE_HOME/SLSsteam/SLSsteam.log` (default `~/.local/state/SLSsteam/SLSsteam.log`) with all sensitive Steam tokens, account IDs, and email addresses automatically redacted.
 
 ---
 

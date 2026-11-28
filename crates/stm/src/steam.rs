@@ -343,16 +343,66 @@ pub fn clear_app_cache(steam_dir: Option<&Path>) {
     }
 }
 
-pub fn check_slsteam_log_failure(home: &str) -> (bool, String) {
-    let home_dir = if home.is_empty() {
-        env::var("HOME").unwrap_or_default()
-    } else {
-        home.to_string()
-    };
-    if home_dir.is_empty() {
-        return (false, String::new());
+/// Resolve the canonical XDG state path for SLSsteam's log file:
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/SLSsteam/SLSsteam.log`.
+/// Per the XDG Base Directory Specification, `xdg_state_home` is honoured
+/// only when it is an absolute path (starts with `/`).
+pub fn resolve_slsteam_log_path(
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_state_home {
+        if xdg.starts_with('/') {
+            return Some(PathBuf::from(xdg).join("SLSsteam").join("SLSsteam.log"));
+        }
     }
-    let Ok(content) = fs::read_to_string(PathBuf::from(home_dir).join(".SLSsteam.log")) else {
+    if let Some(h) = home {
+        if !h.is_empty() {
+            return Some(
+                PathBuf::from(h)
+                    .join(".local/state/SLSsteam")
+                    .join("SLSsteam.log"),
+            );
+        }
+    }
+    None
+}
+
+/// Candidate paths for reading SLSsteam's log: the canonical XDG state path
+/// first, followed by the legacy `~/.SLSsteam.log` fallback for pre-upgrade
+/// sessions that have not restarted Steam yet.
+pub fn slsteam_log_candidates(home_override: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let (xdg_opt, home_opt) = if home_override.is_empty() {
+        (env::var("XDG_STATE_HOME").ok(), env::var("HOME").ok())
+    } else {
+        (None, Some(home_override.to_string()))
+    };
+    if let Some(primary) = resolve_slsteam_log_path(xdg_opt.as_deref(), home_opt.as_deref()) {
+        out.push(primary);
+    }
+    if let Some(h) = home_opt {
+        if !h.is_empty() {
+            let legacy = PathBuf::from(h).join(".SLSsteam.log");
+            if !out.contains(&legacy) {
+                out.push(legacy);
+            }
+        }
+    }
+    out
+}
+
+pub fn read_slsteam_log(home_override: &str) -> Option<String> {
+    for path in slsteam_log_candidates(home_override) {
+        if let Ok(content) = fs::read_to_string(&path) {
+            return Some(content);
+        }
+    }
+    None
+}
+
+pub fn check_slsteam_log_failure(home: &str) -> (bool, String) {
+    let Some(content) = read_slsteam_log(home) else {
         return (false, String::new());
     };
     if content.is_empty() {
@@ -429,9 +479,38 @@ mod tests {
     }
 
     #[test]
+    fn resolve_slsteam_log_path_follows_xdg_spec() {
+        assert_eq!(
+            resolve_slsteam_log_path(None, Some("/home/tester")),
+            Some(PathBuf::from(
+                "/home/tester/.local/state/SLSsteam/SLSsteam.log"
+            ))
+        );
+        assert_eq!(
+            resolve_slsteam_log_path(Some(""), Some("/home/tester")),
+            Some(PathBuf::from(
+                "/home/tester/.local/state/SLSsteam/SLSsteam.log"
+            ))
+        );
+        assert_eq!(
+            resolve_slsteam_log_path(Some("relative/state"), Some("/home/tester")),
+            Some(PathBuf::from(
+                "/home/tester/.local/state/SLSsteam/SLSsteam.log"
+            ))
+        );
+        assert_eq!(
+            resolve_slsteam_log_path(Some("/tmp/xdg-state"), Some("/home/tester")),
+            Some(PathBuf::from("/tmp/xdg-state/SLSsteam/SLSsteam.log"))
+        );
+        assert_eq!(resolve_slsteam_log_path(None, None), None);
+    }
+
+    #[test]
     fn check_slsteam_log_failure_uses_latest_boot_only() {
         let dir = tempdir().unwrap();
-        let log = dir.path().join(".SLSsteam.log");
+        let state_dir = dir.path().join(".local/state/SLSsteam");
+        fs::create_dir_all(&state_dir).unwrap();
+        let log = state_dir.join("SLSsteam.log");
         fs::write(
             &log,
             "buildid: SLSsteam.so old\nFailed to find all patterns\nbuildid: SLSsteam.so new\nAll hooks OK\n",
@@ -450,5 +529,26 @@ mod tests {
         let (failed, reason) = check_slsteam_log_failure(dir.path().to_str().unwrap());
         assert!(failed);
         assert!(reason.contains("patterns"));
+    }
+
+    #[test]
+    fn check_slsteam_log_failure_prefers_xdg_over_legacy_fallback() {
+        let dir = tempdir().unwrap();
+        let legacy = dir.path().join(".SLSsteam.log");
+        fs::write(
+            &legacy,
+            "buildid: SLSsteam.so old\nFailed to find all patterns\n",
+        )
+        .unwrap();
+        assert!(check_slsteam_log_failure(dir.path().to_str().unwrap()).0);
+
+        let state_dir = dir.path().join(".local/state/SLSsteam");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("SLSsteam.log"),
+            "buildid: SLSsteam.so new\nAll hooks OK\n",
+        )
+        .unwrap();
+        assert!(!check_slsteam_log_failure(dir.path().to_str().unwrap()).0);
     }
 }

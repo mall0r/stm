@@ -9,6 +9,30 @@ local guard = require("guard")
 
 local fixes = {}
 
+local function _lumen_log_path()
+    if paths.get_lumen_log_path then
+        return paths.get_lumen_log_path()
+    end
+    local xdg = (m_utils.getenv and m_utils.getenv("XDG_STATE_HOME")) or os.getenv("XDG_STATE_HOME")
+    local home = (m_utils.getenv and m_utils.getenv("HOME")) or os.getenv("HOME")
+    local base
+    if type(xdg) == "string" and xdg:sub(1, 1) == "/" then
+        base = xdg:gsub("/+$", "")
+        if base == "" then base = "/" end
+    elseif type(home) == "string" and home ~= "" then
+        local clean_home = home:gsub("/+$", "")
+        if clean_home == "" then clean_home = "/" end
+        base = (clean_home == "/" and "" or clean_home) .. "/.local/state"
+    else
+        base = "/tmp"
+    end
+    local dir = (base == "/" and "" or base) .. "/Lumen"
+    if fs and fs.create_directories then
+        pcall(fs.create_directories, dir)
+    end
+    return dir .. "/lumen.log"
+end
+
 -- steam_utils pulls in the millennium shim, which is not available in every
 -- context that loads this module (and not needed unless a fix is applied), so it
 -- is resolved on first use rather than at load time.
@@ -181,10 +205,10 @@ function fixes.apply_game_fix(appid, download_url, install_path, fix_type, game_
         -- finished after 5 minutes on another). Here only a transfer that is
         -- effectively dead should abort, so the floor is 1 KB/s over 45s.
         local cmd = string.format(
-            "nohup setsid env MAX_TIME=1800 SPEED_LIMIT=1024 SPEED_TIME=45 EXTRACT_NESTED=1 bash %s %s %s %s %s '' %s %s >> \"${HOME:-/tmp}/.lumen.log\" 2>&1 &",
+            "nohup setsid env MAX_TIME=1800 SPEED_LIMIT=1024 SPEED_TIME=45 EXTRACT_NESTED=1 bash %s %s %s %s %s '' %s %s >> %s 2>&1 &",
             shell_quote(sh_path), shell_quote(download_url), shell_quote(dest_zip),
             shell_quote(install_path), shell_quote(state_file), shell_quote(header_file),
-            shell_quote(backup_root)
+            shell_quote(backup_root), shell_quote(_lumen_log_path())
         )
         m_utils.exec(cmd)
     end

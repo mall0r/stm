@@ -50,4 +50,34 @@ function paths.public_path(filename)
     return fs.join(paths.get_plugin_dir(), "public", filename)
 end
 
+-- Resolve the Lumen log file under the XDG state directory
+-- ($XDG_STATE_HOME/Lumen/lumen.log, defaulting to ~/.local/state/Lumen/lumen.log)
+-- and ensure the parent directory exists. Matches lumen/lua/logger.lua.
+function paths.get_lumen_log_path(xdg_state_home, home)
+    local xdg = xdg_state_home
+    if xdg == nil then
+        xdg = (m_utils.getenv and m_utils.getenv("XDG_STATE_HOME")) or os.getenv("XDG_STATE_HOME")
+    end
+    local h = home
+    if h == nil then
+        h = (m_utils.getenv and m_utils.getenv("HOME")) or os.getenv("HOME")
+    end
+    local base
+    if type(xdg) == "string" and xdg:sub(1, 1) == "/" then
+        base = xdg:gsub("/+$", "")
+        if base == "" then base = "/" end
+    elseif type(h) == "string" and h ~= "" then
+        local clean_home = h:gsub("/+$", "")
+        if clean_home == "" then clean_home = "/" end
+        base = (clean_home == "/" and "" or clean_home) .. "/.local/state"
+    else
+        base = "/tmp"
+    end
+    local dir = (base == "/" and "" or base) .. "/Lumen"
+    if fs and fs.create_directories then
+        pcall(fs.create_directories, dir)
+    end
+    return dir .. "/lumen.log"
+end
+
 return paths

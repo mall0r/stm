@@ -2,10 +2,32 @@
 -- CEF rewrite was observed.
 
 local webhelperwatch = require("webhelperwatch")
+local logger = require("logger")
 
 local function check(condition, message)
   assert(condition, message)
 end
+
+check(webhelperwatch.default_log_path(nil, "/home/tester") == "/home/tester/.local/state/SLSsteam/SLSsteam.log",
+  "unset XDG_STATE_HOME resolves SLSsteam.log under ~/.local/state/SLSsteam")
+check(webhelperwatch.default_log_path("", "/home/tester") == "/home/tester/.local/state/SLSsteam/SLSsteam.log",
+  "empty XDG_STATE_HOME falls back to ~/.local/state/SLSsteam")
+check(webhelperwatch.default_log_path("relative/state", "/home/tester") == "/home/tester/.local/state/SLSsteam/SLSsteam.log",
+  "relative XDG_STATE_HOME is ignored per XDG spec")
+check(webhelperwatch.default_log_path("/tmp/xdg-state/", "/home/tester") == "/tmp/xdg-state/SLSsteam/SLSsteam.log",
+  "absolute XDG_STATE_HOME resolves SLSsteam.log under $XDG_STATE_HOME/SLSsteam")
+check(webhelperwatch.default_log_path(nil, "") == nil,
+  "missing XDG_STATE_HOME and HOME returns nil")
+
+local ldir, lpath = logger._resolve_log_path(nil, "/home/tester")
+check(ldir == "/home/tester/.local/state/Lumen" and lpath == "/home/tester/.local/state/Lumen/lumen.log",
+  "logger defaults to ~/.local/state/Lumen/lumen.log")
+local ldir2, lpath2 = logger._resolve_log_path("relative", "/home/tester")
+check(ldir2 == "/home/tester/.local/state/Lumen" and lpath2 == "/home/tester/.local/state/Lumen/lumen.log",
+  "logger ignores relative XDG_STATE_HOME")
+local ldir3, lpath3 = logger._resolve_log_path("/tmp/xdg-state/", "/home/tester")
+check(ldir3 == "/tmp/xdg-state/Lumen" and lpath3 == "/tmp/xdg-state/Lumen/lumen.log",
+  "logger honours absolute XDG_STATE_HOME")
 
 local state = webhelperwatch.new_state()
 check(webhelperwatch.observe(state, false, false, false) == false,

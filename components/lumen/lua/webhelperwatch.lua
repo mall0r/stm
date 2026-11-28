@@ -5,6 +5,20 @@ local lfs = require("lfs")
 
 local webhelperwatch = {}
 
+function webhelperwatch.default_log_path(xdg_state_home, home)
+  if type(xdg_state_home) == "string" and xdg_state_home:sub(1, 1) == "/" then
+    local base = xdg_state_home:gsub("/+$", "")
+    if base == "" then base = "/" end
+    return (base == "/" and "" or base) .. "/SLSsteam/SLSsteam.log"
+  end
+  if type(home) == "string" and home ~= "" then
+    local clean_home = home:gsub("/+$", "")
+    if clean_home == "" then clean_home = "/" end
+    return (clean_home == "/" and "" or clean_home) .. "/.local/state/SLSsteam/SLSsteam.log"
+  end
+  return nil
+end
+
 function webhelperwatch.new_state()
   return {
     webhelper_alive = false,
@@ -57,7 +71,7 @@ end
 function webhelperwatch.new(opts)
   opts = opts or {}
   local home = os.getenv("HOME") or ""
-  local log_path = opts.log_path or (home ~= "" and home .. "/.SLSsteam.log" or nil)
+  local log_path = opts.log_path or webhelperwatch.default_log_path(os.getenv("XDG_STATE_HOME"), home)
   local decky = opts.decky_present
   if decky == nil and home ~= "" then
     decky = lfs.attributes(home .. "/homebrew/services/PluginLoader") ~= nil

@@ -47,7 +47,7 @@ run this subsystem's Steam-owned work at the same time.
 ### `SLSSTEAM_OWNER_QUEUE_MAX_STALE_MS` — the "owner never drains" answer
 
 Default `30000`, accepted range `0`–`600000`. Invalid values are ignored (with a
-warning in `~/.SLSsteam.log`) and the default is used.
+warning in `$XDG_STATE_HOME/SLSsteam/SLSsteam.log`) and the default is used.
 
 Fire-and-forget means nobody is waiting, so there has to be an answer to *what
 if the owner never runs another IPC frame* (client wedged, dispatcher thread
@@ -61,7 +61,7 @@ failure than "the call ran on the watcher thread, exactly as it always used to".
 * It is evaluated on the watcher thread's existing idle tick (the inotify wait
   is a bounded `poll`, 500 ms, so there is no extra thread) and once per submit.
 * It runs the **whole** pending set inline, in order.
-* It is reported as a `warn` in `~/.SLSsteam.log`, so it is never silent.
+* It is reported as a `warn` in `$XDG_STATE_HOME/SLSsteam/SLSsteam.log`, so it is never silent.
 * `SLSSTEAM_OWNER_QUEUE_MAX_STALE_MS=0` turns it off, i.e. explicitly chooses
   "accept eventual execution on the owner thread, whenever that happens".
 
@@ -75,7 +75,7 @@ in a wrapper script is ignored and a warning is logged.
 
 ### What the log says
 
-`~/.SLSsteam.log` reports the policy once at startup and then which path each
+`$XDG_STATE_HOME/SLSsteam/SLSsteam.log` (default `~/.local/state/SLSsteam/SLSsteam.log`) reports the policy once at startup and then which path each
 event took, e.g.
 
 ```

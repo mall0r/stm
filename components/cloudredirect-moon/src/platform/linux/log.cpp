@@ -15,25 +15,59 @@ static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_logPathBuf[512] = {};
 static constexpr long MAX_LOG_SIZE = 10 * 1024 * 1024;
 
+static void MkdirP(const char* path)
+{
+    char tmp[512];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return;
+    memcpy(tmp, path, len + 1);
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[--len] = '\0';
+    }
+    for (char* p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static size_t TrimmedLen(const char* path)
+{
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        --len;
+    }
+    return len;
+}
+
 void Log::Init()
 {
     // Build paths with stack buffers only — no std::string, no heap, so this
     // is safe inside an LD_PRELOAD constructor before the C++ runtime is up.
     const char* home = getenv("HOME");
     if (!home || !home[0]) home = "/tmp";
-    const char* xdg = getenv("XDG_CONFIG_HOME");
+    const char* xdg = InFlatpak() ? nullptr : getenv("XDG_STATE_HOME");
 
-    char base[256];
-    if (xdg && xdg[0] == '/')
-        snprintf(base, sizeof(base), "%s/CloudRedirect", xdg);
-    else
-        snprintf(base, sizeof(base), "%s/.config/CloudRedirect", home);
+    char base[480];
+    if (xdg && xdg[0] == '/') {
+        size_t len = TrimmedLen(xdg);
+        if (len == 1 && xdg[0] == '/')
+            snprintf(base, sizeof(base), "/CloudRedirect");
+        else
+            snprintf(base, sizeof(base), "%.*s/CloudRedirect", (int)len, xdg);
+    } else {
+        size_t len = TrimmedLen(home);
+        if (len == 1 && home[0] == '/')
+            snprintf(base, sizeof(base), "/.local/state/CloudRedirect");
+        else
+            snprintf(base, sizeof(base), "%.*s/.local/state/CloudRedirect", (int)len, home);
+    }
 
-    // Ensure parent dirs exist
-    char dir[256];
-    snprintf(dir, sizeof(dir), "%.*s", (int)(strrchr(base, '/') - base), base);
-    mkdir(dir, 0755);
-    mkdir(base, 0755);
+    // Ensure full parent hierarchy exists (e.g. ~/.local/state/CloudRedirect)
+    MkdirP(base);
 
     snprintf(g_logPathBuf, sizeof(g_logPathBuf), "%s/cloud_redirect.log", base);
 

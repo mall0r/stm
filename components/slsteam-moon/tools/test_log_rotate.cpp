@@ -31,7 +31,7 @@ int main()
 {
 	const std::string dir = "/tmp/slssteam-log-rotate." + std::to_string(getpid());
 	std::filesystem::create_directories(dir);
-	const std::string log = dir + "/.SLSsteam.log";
+	const std::string log = dir + "/SLSsteam.log";
 
 	put(log, "small");
 	LogRotate::rotate(log, 16, 3);

@@ -440,12 +440,31 @@ end
 -- worker downloads each source once, preserves every source completed before
 -- coverage/deadline closure, and hands the isolated trees to smart_merge.
 
--- ~/.lumen.log path (the file the plugin logger writes to). HOME-based, with
--- the same /tmp fallback as lumen/lua/logger.lua, so the detached worker's
--- output lands in the same log as the rest of the plugin.
+-- $XDG_STATE_HOME/Lumen/lumen.log path (the file the plugin logger writes to),
+-- with the same XDG/HOME/tmp resolution as lumen/lua/logger.lua, so detached
+-- worker output lands in the same log as the rest of the plugin.
 local function _lumen_log_path()
-    local home = m_utils.getenv("HOME") or os.getenv("HOME") or "/tmp"
-    return home .. "/.lumen.log"
+    if paths.get_lumen_log_path then
+        return paths.get_lumen_log_path()
+    end
+    local xdg = (m_utils.getenv and m_utils.getenv("XDG_STATE_HOME")) or os.getenv("XDG_STATE_HOME")
+    local home = (m_utils.getenv and m_utils.getenv("HOME")) or os.getenv("HOME")
+    local base
+    if type(xdg) == "string" and xdg:sub(1, 1) == "/" then
+        base = xdg:gsub("/+$", "")
+        if base == "" then base = "/" end
+    elseif type(home) == "string" and home ~= "" then
+        local clean_home = home:gsub("/+$", "")
+        if clean_home == "" then clean_home = "/" end
+        base = (clean_home == "/" and "" or clean_home) .. "/.local/state"
+    else
+        base = "/tmp"
+    end
+    local dir = (base == "/" and "" or base) .. "/Lumen"
+    if fs and fs.create_directories then
+        pcall(fs.create_directories, dir)
+    end
+    return dir .. "/lumen.log"
 end
 
 local function _shell_quote(value)
@@ -456,7 +475,7 @@ local function _launch_smart_download(appid, candidates_file, coverage_file,
         dest_root, state_file, stop_file)
     local sh_path = fs.join(paths.get_plugin_dir(), "backend", "scripts", "smart_download.sh")
     m_utils.exec("chmod +x -- " .. _shell_quote(sh_path))
-    -- Capture the detached worker's stdout+stderr into ~/.lumen.log (was
+    -- Capture the detached worker's stdout+stderr into the Lumen log (was
     -- /dev/null, which hid download/extract/collection failures -> the
     -- frontend's only signal was a bare "failed" state, surfaced as the
     -- opaque "Unknown error"). The worker emits ISO-8601 UTC diagnostics.

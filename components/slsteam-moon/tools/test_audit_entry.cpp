@@ -166,6 +166,7 @@ struct Result
 {
 	int status = -1;
 	std::string log;
+	bool legacyLogExists = false;
 };
 
 // Runs one case in a fresh process with its own HOME and config folders.
@@ -180,6 +181,7 @@ Result run(const std::string& root, const char* mode)
 	{
 		setenv("HOME", home.c_str(), 1);
 		setenv("XDG_CONFIG_HOME", (home + "/config").c_str(), 1);
+		unsetenv("XDG_STATE_HOME");
 		setenv("XDG_RUNTIME_DIR", (home + "/run").c_str(), 1);
 		setenv("container", "pressure-vessel", 1);
 		unsetenv("SLSSTEAM_AUDIT_NARROW");
@@ -190,7 +192,8 @@ Result run(const std::string& root, const char* mode)
 	int status = 0;
 	waitpid(pid, &status, 0);
 	return {WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status),
-	        readAll(home + "/.SLSsteam.log")};
+	        readAll(home + "/.local/state/SLSsteam/SLSsteam.log"),
+	        std::filesystem::exists(home + "/.SLSsteam.log")};
 }
 } // namespace
 
@@ -210,6 +213,8 @@ int main(int argc, char** argv)
 	          uiOnly.log.find("Hooks::remove:") == std::string::npos &&
 	          uiOnly.log.find("claimed hooking pass") == std::string::npos,
 	      "with only steamui.so mapped, load() waits without tearing anything down" + status(uiOnly));
+	check(!uiOnly.legacyLogExists,
+	      "default logger writes under XDG state dir and does not create ~/.SLSsteam.log");
 
 	// No exception may leave an rtld-audit callback.
 	const Result parse = run(root, "parse-throws");

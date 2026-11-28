@@ -26,6 +26,7 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include <setjmp.h>
 #include <ucontext.h>
 #include <execinfo.h>
+#include <sys/stat.h>
 #include <cstring>
 #include <cstdio>
 #include <atomic>
@@ -45,10 +46,25 @@ static std::atomic<bool> g_initThreadCreated{false};
 static int g_debugFd = -1;
 static char g_crashContext[192] = "none";
 
+static void EnsureDirRecursive(const std::string& dir)
+{
+    std::string cur;
+    cur.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' && cur.size() > 1)
+            mkdir(cur.c_str(), 0755);
+    }
+    if (!cur.empty())
+        mkdir(cur.c_str(), 0755);
+}
+
 static void DebugLog(const char* msg)
 {
     if (g_debugFd < 0) {
-        std::string path = XdgConfigHome() + "/CloudRedirect/cr_debug.log";
+        std::string dir = XdgStateHome() + "/CloudRedirect";
+        EnsureDirRecursive(dir);
+        std::string path = dir + "/cr_debug.log";
         g_debugFd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     }
     if (g_debugFd < 0)
