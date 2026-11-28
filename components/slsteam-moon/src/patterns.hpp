@@ -135,6 +135,11 @@ namespace Patterns
 		extern Pattern_t BYldRequestDepotManifest;
 	}
 
+	namespace CShaderCacheManager
+	{
+		extern Pattern_t BYldGetBucketManifest;
+	}
+
 
 	// Construct-on-first-use accessor for the pattern registry.
 	//

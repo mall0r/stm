@@ -696,6 +696,7 @@ bool Patterns::init()
 	CUtlMemory::Grow.optional = true;
 	CJobMgr::BRouteMsgToJob.optional = true;
 	CDepotDownloadMgr::BYldRequestDepotManifest.optional = true;
+	CShaderCacheManager::BYldGetBucketManifest.optional = true;
 	CUser::MarkLicenseAsChanged.optional = true;
 	CUser::ProcessPendingLicenseUpdates.optional = true;
 	CUser::NotifyLicensesUpdated.optional = true;
@@ -1176,6 +1177,23 @@ namespace Patterns
 		{
 			"CDepotDownloadMgr::BYldRequestDepotManifest",
 			"41 57 48 8D 41 FF 41 89 D7 41 56 41 55 41 54 4D 89 C4 55 48 89 CD 53 48 89 FB 48 81 EC ? ? 00 00 48 83 F8 FD",
+			SigFollowMode::None
+		};
+	}
+
+	namespace CShaderCacheManager
+	{
+		// x86-64 entry (steamrt64/steamclient.so 0x1810960):
+		// (CShaderCacheManager* this, uint32_t appId, const char* gpuDesc,
+		//  const char* driverDesc, BucketManifestOut* out) -> EResult.
+		// Switches internally between WebAPI GetBucketManifestUsingKeyHash
+		// and CM Shader.GetBucketManifest#1. Returning k_EResultOK (1) with
+		// a zeroed 24-byte out struct finishes the lookup cleanly without
+		// queueing a Shader Swarm depot update.
+		Pattern_t BYldGetBucketManifest
+		{
+			"CShaderCacheManager::BYldGetBucketManifest",
+			"41 57 41 56 41 55 41 54 49 89 D4 55 89 F5 53 48 89 CB 48 81 EC ? ? 00 00 48 8B 05 ? ? ? ? 64 4C 8B 2C 25 28 00 00 00 4C 89 AC 24 ? ? 00 00 4D 89 C5 8B 48 7C 85 C9 0F 84",
 			SigFollowMode::None
 		};
 	}

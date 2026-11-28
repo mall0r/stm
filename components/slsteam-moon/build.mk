@@ -1103,6 +1103,9 @@ test-runtime-attestation:
 test-runtimedir:
 	$(CXX) -std=c++20 -I include tools/test_runtimedir.cpp -o /tmp/test_runtimedir
 	/tmp/test_runtimedir
+test-shaderswarm:
+	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -I src tools/test_shaderswarm.cpp -o /tmp/test_shaderswarm
+	/tmp/test_shaderswarm
 test-sha1:
 	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -I src tools/test_sha1.cpp -o /tmp/test_sha1
 	/tmp/test_sha1

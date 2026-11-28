@@ -15,6 +15,10 @@
 //                                        game needs a restart again.
 //   CUser::SpawnGameId                   LaunchOptions turns off.
 //   ParentalSignatureCheck               DisableParentalRestrictions turns off.
+//   CShaderCacheManager::BYldGetBucketManifest
+//                                        ShaderSwarm suppression turns off, so
+//                                        unowned AdditionalApps re-enter the
+//                                        empty shader-depot boot update loop.
 //
 // Each signature is asserted to be present verbatim in src/patterns.cpp, so
 // this test can never pass against a stale private copy of the pattern, and to
@@ -202,6 +206,9 @@ int main(int argc, char** argv)
 	// ManifestCode: the request Steam sends when a manifest is not on disk.
 	(void)resolveUnique(client, "CDepotDownloadMgr::BYldRequestDepotManifest",
 		"41 57 48 8D 41 FF 41 89 D7 41 56 41 55 41 54 4D 89 C4 55 48 89 CD 53 48 89 FB 48 81 EC ? ? 00 00 48 83 F8 FD", source);
+	// ShaderSwarm: remote shader bucket lookup (WebAPI + CM).
+	(void)resolveUnique(client, "CShaderCacheManager::BYldGetBucketManifest",
+		"41 57 41 56 41 55 41 54 49 89 D4 55 89 F5 53 48 89 CB 48 81 EC ? ? 00 00 48 8B 05 ? ? ? ? 64 4C 8B 2C 25 28 00 00 00 4C 89 AC 24 ? ? 00 00 4D 89 C5 8B 48 7C 85 C9 0F 84", source);
 	// DepotQuarantine: both chunk-completion callbacks.
 	(void)resolveUnique(client, "CDepotDownloadMgr::OnChunkUnpacked[cdecl]",
 		"55 48 89 E5 41 57 41 56 49 89 D6 41 55 41 89 CD 41 54 4D 89 C4 53 48 89 FB 48 81 EC ? ? 00 00 48 8B 05 ? ? ? ? 48 89 B5 ? ? FF FF", source);

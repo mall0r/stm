@@ -46,6 +46,7 @@
 #include "feats/parental.hpp"
 #include "feats/pics.hpp"
 #include "feats/reconcilepin.hpp"
+#include "feats/shaderswarm.hpp"
 #include "feats/steamstub.hpp"
 #include "feats/ticket.hpp"
 #include "ownerwork.hpp"
@@ -1721,6 +1722,7 @@ bool Hooks::setup()
 	ManifestBind::setup();
 	DepotQuarantine::setup();
 	ReconcilePin::setup();
+	ShaderSwarm::setup();
 	Parental::setup();
 	return true;
 }
@@ -1900,5 +1902,6 @@ void Hooks::remove()
 	ManifestBind::remove();
 	DepotQuarantine::remove();
 	ReconcilePin::remove();
+	ShaderSwarm::remove();
 	Parental::remove();
 }
