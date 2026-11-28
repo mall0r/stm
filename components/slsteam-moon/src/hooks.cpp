@@ -759,6 +759,7 @@ static bool hkUserAppManager_BuildDepotDependency
 	g_pLog->debug("%s(%p, %u) -> %i\n", Hooks::CUserAppManager_BuildDepotDependency.name.c_str(), pClientAppManager, appId, success);
 
 	Apps::buildDepotDependency(appId, depots, sharedDepots);
+	ReconcilePin::onBuildDepotDependency(appId, depots, sharedDepots);
 
 	// Steam checks depotcache for each planned manifest about 15 s later and
 	// only requests a manifest code (Access Denied for added apps) when it is

@@ -24,6 +24,7 @@
 #include "libraryremoval.hpp"
 #include "stats_policy.hpp"
 #include "manifestdonor.hpp"
+#include "reconcilepin.hpp"
 
 #include "libmem/libmem.h"
 
@@ -144,6 +145,7 @@ namespace
 			return;
 		}
 
+		ReconcilePin::notePackage0LicenseReconcile();
 		if (user->notifyLicensesUpdated())
 		{
 			g_pLog->info("PackagePatch: broadcast LicensesUpdated_t to reconcile package 0\n");
@@ -522,6 +524,15 @@ namespace
 			return RuntimeRefreshResult::Deferred;
 		}
 
+		bool isBootLicenseRefresh = false;
+		{
+			std::lock_guard<std::mutex> lock(g_seededMutex);
+			isBootLicenseRefresh = (g_processedGeneration == 0);
+		}
+		if (isBootLicenseRefresh)
+		{
+			ReconcilePin::notePackage0LicenseReconcile();
+		}
 		(void)g_pMarkLicenseAsChanged(user, 0, true);
 		if (!g_pProcessPendingLicenseUpdates(user))
 		{

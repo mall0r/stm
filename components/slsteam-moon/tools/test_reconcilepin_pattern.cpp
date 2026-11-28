@@ -1,8 +1,10 @@
 // Validate the ReconcilePin locators against a 64-bit steamclient: the
 // EvaluateConfigChanges signature compiled in src/patterns.cpp matches once,
 // the production call-site locator finds its call to the builder that
-// Patterns::CUserAppManager::BuildDepotDependency resolves to, and the context
-// depot vector decodes from the function's own per-entry loop.
+// Patterns::CUserAppManager::BuildDepotDependency resolves to, the context
+// depot vector decodes from the function's own per-entry loop, and
+// CSteamApp::SetStateFlags decodes uniquely from EvaluateConfigChanges'
+// prologue.
 // Build: make test-reconcilepin-pattern (STEAMCLIENT=<path> names the client)
 #include "feats/reconcilepin.hpp"
 #include <algorithm>
@@ -143,7 +145,17 @@ int main(int argc, char** argv)
 		std::cerr << "expected the context depot vector at +0xc0; decoded " << vec << '\n';
 		return 1;
 	}
+	const uintptr_t setStateFlags = ReconcilePin::detail::findSetStateFlagsCall(
+	    code, std::min(image.size() - entry, ReconcilePin::detail::kSetStateFlagsScanLen),
+	    entry);
+	if (setStateFlags == 0 || setStateFlags >= image.size())
+	{
+		std::cerr << "expected CSteamApp::SetStateFlags from EvaluateConfigChanges prologue; "
+		          << "locator returned 0x" << std::hex << setStateFlags << '\n';
+		return 1;
+	}
 	std::cout << "ReconcilePin: builder call at EvaluateConfigChanges+0x" << std::hex << call
-	          << ", context depot vector at +0x" << vec << '\n';
+	          << ", context depot vector at +0x" << vec
+	          << ", SetStateFlags at 0x" << setStateFlags << '\n';
 	return 0;
 }
