@@ -1,10 +1,9 @@
 -- Run: lua5.4 tools/test_cloudsettings.lua
 -- Backend for the Cloud Saves tab. Reads/writes the CloudRedirect file contract
 -- (~/.config/CloudRedirect/config.json + tokens_<provider>.json) directly in
--- Lua — no hook --cli, no flatpak. Also the OAuth2 authorization-code + PKCE
--- flow ported from CloudRedirect's OAuthService.cs. All RPCs return JSON
--- strings (the callServerMethod convention). Pure helpers + a fake-socket /
--- fake-http state machine keep it host-testable.
+-- Lua. Also tests the OAuth2 authorization-code + PKCE flow ported from
+-- CloudRedirect's OAuthService.cs. All RPCs return JSON strings (the
+-- callServerMethod convention). Socket, HTTP and CLI calls are mocked.
 package.path = "lua/?.lua;" .. package.path
 local cs = require("cloudsettings")
 local json = require("json")
@@ -560,41 +559,70 @@ do
   eq(rr.appids[1], 250900, "compatibility local appid returned")
   eq(rr.appids[2], 311690, "compatibility remote appid returned")
 
-  -- The old presence-only API remains cheap: it must not read per-app metadata.
-  calls = {}
-  local presence = json.decode(cs.remote_appids(cfgp, 1052518393, { http = fake }))
-  eq(presence.success, true, "presence-only compatibility API succeeds")
-  eq(presence.appids[2], 311690, "presence-only API returns remote appids")
   for _, url in ipairs(calls) do
-    ok(not url:find("LOCALID", 1, true) and not url:find("REMOTEID", 1, true),
-      "presence-only API skips per-app metadata")
+    ok(not url:find("LOCALID", 1, true), "detailed listing skips metadata for local apps")
   end
 
-  -- The UI-facing RPC must stay on the fast presence-only path. Reading every
-  -- remote-only app's metadata makes the settings list take tens of seconds.
+  -- The UI-facing presence RPC uses the installed CLI rather than Lua HTTP.
   local cr = require("cloudremote")
-  local old_list_apps = cr.list_apps
-  local old_list_appids = cr.list_appids
-  local presence_account
-  cr.list_apps = function()
-    error("UI RPC must not fetch per-app metadata")
-  end
-  cr.list_appids = function(provider, refresh_token, account)
-    presence_account = account
-    return { 250900, 311690 }
-  end
-  local registry = {}
-  cs.register(registry, cfgp)
+  local old_list_apps, old_list_appids = cr.list_apps, cr.list_appids
+  local function unexpected_http() error("Drive presence RPC must not use Lua HTTP") end
+  cr.list_apps, cr.list_appids = unexpected_http, unexpected_http
+  local cli = dir .. "/cloud_redirect_cli"
+  assert(io.open(cli, "wb")):close()
+  local utils = require("utils")
+  local old_exec, old_cli_path = utils.exec, cs.default_cli_path
+  cs.default_cli_path = function() return cli end
+  local registry = cs.register({}, cfgp)
   local rpc = require("rpc")
-  local dispatched, raw = rpc.dispatch(registry.LumenCloudRemoteApps, {
-    json = json.encode({ account = 1052518393, local_appids = { 250900 } }),
-  })
-  cr.list_apps = old_list_apps
-  cr.list_appids = old_list_appids
-  ok(dispatched, "presence-only remote RPC dispatch succeeds")
-  eq(presence_account, 1052518393, "registered RPC forwards the selected account")
-  eq(json.decode(raw).appids[2], 311690, "registered RPC returns remote appids")
-  ok(json.decode(raw).apps == nil, "registered RPC omits expensive remote metadata")
+  local function dispatch_listing(output, command_ok)
+    utils.exec = function(command)
+      eq(command, "'" .. cli .. "' list-remote-app-ids 'gdrive' '1052518393' '--cached' 2>/dev/null",
+        "registered RPC uses the default CLI path, account and cache flag")
+      return output, command_ok
+    end
+    local dispatched, raw = rpc.dispatch(registry.LumenCloudRemoteApps, {
+      json = json.encode({ account = 1052518393, local_appids = { 250900 } }),
+    })
+    ok(dispatched, "presence-only remote RPC dispatch succeeds: " .. tostring(raw))
+    return json.decode(raw), raw
+  end
+
+  local fresh = dispatch_listing(
+    '{"success":true,"app_ids":["311690","0","invalid","-1","3.5","250900"],"stale":false}\n[INFO] Shutdown complete', true)
+  eq(fresh.success, true, "fresh Drive listing succeeds")
+  eq(fresh.stale, false, "fresh Drive listing preserves stale=false")
+  eq(#fresh.appids, 2, "Drive listing excludes zero and invalid IDs")
+  eq(fresh.appids[1], 250900, "Drive listing sorts and normalizes IDs")
+  eq(fresh.appids[2], 311690, "Drive listing returns remote-only IDs")
+  eq(fresh.apps, nil, "presence RPC omits expensive remote metadata")
+
+  local stale = dispatch_listing('{"success":true,"app_ids":["311690"],"stale":true}', true)
+  eq(stale.success, true, "cached Drive listing succeeds")
+  eq(stale.stale, true, "cached Drive listing reports stale=true")
+  eq(stale.appids[1], 311690, "cached app IDs are still returned")
+  local empty, empty_raw = dispatch_listing('{"success":true,"app_ids":[],"stale":true}', true)
+  eq(empty.stale, true, "an empty cached Drive listing is still stale")
+  ok(empty_raw:find('"appids":[]', 1, true), "empty cached app IDs stay a JSON array")
+
+  local failed = dispatch_listing('{"success":false,"error":"HTTP 429"}', false)
+  eq(failed.success, false, "Drive failure without cached data is not an empty success")
+  eq(failed.error, "HTTP 429", "Drive listing exposes the CLI error")
+  eq(failed.appids, nil, "Drive failure does not report an app list")
+
+  for _, output in ipairs({
+    '{"success":true,"app_ids":[]}',
+    '{"success":true,"app_ids":[],"stale":"false"}',
+  }) do
+    local legacy = dispatch_listing(output, true)
+    eq(legacy.success, false, "Drive success without a boolean stale field is rejected")
+    ok(legacy.error:find("upgrade required", 1, true), "legacy CLI response prompts an upgrade")
+  end
+  local invalid = dispatch_listing('{"success":true,"stale":false}', true)
+  eq(invalid.success, false, "a missing Drive app list is not treated as empty")
+
+  utils.exec, cs.default_cli_path = old_exec, old_cli_path
+  cr.list_apps, cr.list_appids = old_list_apps, old_list_appids
   os.execute("rm -rf '" .. dir .. "'")
 end
 
@@ -624,6 +652,8 @@ do
   eq(r2.appids[1], 250900, "R2 app ids are normalized to numbers")
   ok(command:find("list%-remote%-app%-ids") ~= nil and command:find("r2", 1, true) ~= nil,
     "R2 listing invokes the provider-aware CLI command")
+  ok(not command:find("--cached", 1, true), "R2 does not use cached listing mode")
+  eq(r2.stale, nil, "R2 does not add a stale field")
 
   local failed = json.decode(cs.remote_appids(cfgp, 77, {
     cli_path = cli,

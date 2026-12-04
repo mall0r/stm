@@ -445,9 +445,8 @@
     return card;
   }
 
-  // Merge local scanner records with structured provider records for one Steam
-  // account. Local figures remain authoritative for synced games; only a game
-  // that has no local record uses the remote logical file count and byte size.
+  // Merge local scanner records with provider records for one Steam account.
+  // Local figures take precedence; only remote-only games use provider stats.
   function cloudMergeApps(allApps, remoteSet, account) {
     var localList = allApps.filter(function (a) {
       return account == null || a.account === account;
@@ -487,8 +486,8 @@
     return out;
   }
 
-  function cloudAppsResolved(account, remoteSets) {
-    return account == null || remoteSets[account] !== undefined;
+  function cloudAppsResolved(account, remoteResults) {
+    return account == null || remoteResults[account] !== undefined;
   }
 
   function cloudRemoteSet(records) {
@@ -548,40 +547,31 @@
 
     var allApps = [];          // local apps (per Steam account)
     var nameCache = {};
-    var remoteSets = {};       // account id -> { appid: {appid,files,size} }
-    var remoteErrors = {};
+    var remoteResults = {};    // account id -> { set, stale } or { error }
     var remotePending = {};
     var currentAccount = null; // selected account id (null = show all)
     var provider = status && status.provider || "local";
     var remoteEnabled = provider !== "local" && status && status.authenticated === true;
 
-    // Build the merged view for the current account: local apps annotated with
-    // whether they also exist remotely, plus remote-only games as extra cards.
-    function mergedApps() {
-      var acct = currentAccount;
-      var rset = (acct != null && remoteSets[acct]) || null;
-      return cloudMergeApps(allApps, rset, acct);
-    }
-
     function draw() {
-      var q = (search.value || "").trim().toLowerCase();
-      if (currentAccount != null && remoteErrors[currentAccount]) {
-        list.textContent = "";
-        var remoteErr = document.createElement("div"); remoteErr.className = "lumen-err";
-        remoteErr.textContent = S.appsRemoteFail + remoteErrors[currentAccount];
-        list.appendChild(remoteErr); return;
-      }
-      // Remote state for the selected account is "resolved" once its fetch has
-      // completed (remoteSets[account] set, even to an empty set). Keep the
-      // section's loading state until then so the user sees one complete,
-      // stable list instead of one local card followed by a remote-list jump.
-      if (!cloudAppsResolved(currentAccount, remoteSets)) {
+      // Wait for the selected account's initial result (including errors) so
+      // the user doesn't see a local list jump to a merged list on success.
+      if (!cloudAppsResolved(currentAccount, remoteResults)) {
         list.textContent = S.appsLoading;
         return;
       }
-      var resolved = true;
+      var q = (search.value || "").trim().toLowerCase();
+      var remote = currentAccount == null ? null : remoteResults[currentAccount];
+      var remoteFailed = remote && remote.error != null;
+      var remoteUnverified = remoteFailed || (remote && remote.stale);
       list.textContent = "";
-      var shown = mergedApps().filter(function (a) {
+      if (remoteUnverified) {
+        var notice = document.createElement("div");
+        notice.className = remoteFailed ? "lumen-err" : "lumen-note";
+        notice.textContent = remoteFailed ? S.appsRemoteFail + remote.error : S.appsRemoteStale;
+        list.appendChild(notice);
+      }
+      var shown = cloudMergeApps(allApps, remote && remote.set, currentAccount).filter(function (a) {
         // Hide empty local-only entries (an app folder CloudRedirect created but
         // with no actual save data). Anything with saves, or present in the
         // cloud, is kept.
@@ -594,27 +584,25 @@
       if (shown.length === 0) {
         var empty = document.createElement("div");
         empty.className = "lumen-empty";
-        // A search that matched nothing shows a dash; an account with no saves
-        // at all shows the friendly "nothing here yet" message.
-        empty.textContent = q ? "\u2014" : S.appsNone;
+        // An error or a stale list cannot establish that cloud saves are absent.
+        empty.textContent = q ? "\u2014" : (remoteUnverified ? S.appsNoneLocal : S.appsNone);
         list.appendChild(empty);
         return;
       }
-      shown.forEach(function (a) { list.appendChild(cloudAppCard(S, a, resolved)); });
+      shown.forEach(function (a) { list.appendChild(cloudAppCard(S, a, true)); });
     }
 
-    // Fetch remote appids for an account once (cached), then redraw. Failures
-    // (not signed in / offline) are non-fatal: the list just stays local-only.
     function ensureRemote(account, refresh) {
       if (account == null) { draw(); return Promise.resolve(); }
       if (!remoteEnabled) {
-        if (provider === "local") remoteSets[account] = {};
-        else remoteErrors[account] = S.statusNotSignedIn;
+        var result = provider === "local" ? { set: {} } : { error: S.statusNotSignedIn };
+        remoteResults[account] = result;
         draw();
-        return Promise.resolve(remoteSets[account] || null);
+        return Promise.resolve(result.set || null);
       }
       if (remotePending[account]) return remotePending[account];
-      if (remoteSets[account] && !refresh) { draw(); return Promise.resolve(remoteSets[account]); }
+      var previous = remoteResults[account];
+      if (previous && previous.set && !refresh) { draw(); return Promise.resolve(previous.set); }
       var localAppids = allApps
         .filter(function (a) { return a.account === account; })
         .map(function (a) { return a.appid; });
@@ -623,16 +611,11 @@
       })
         .then(function (res) {
           var r; try { r = JSON.parse(res); } catch (e) {}
-          if (!r || !r.success) throw new Error((r && r.error) || "remote list failed");
-          var records = [];
-          if (Array.isArray(r.apps)) {
-            records = r.apps;
-          } else if (Array.isArray(r.appids)) {
-            records = r.appids;
-          }
+          if (!r || r.success !== true) throw new Error((r && r.error) || "remote list failed");
+          var records = Array.isArray(r.apps) ? r.apps : r.appids;
+          if (!Array.isArray(records)) throw new Error("invalid remote list");
           var set = cloudRemoteSet(records);
-          delete remoteErrors[account];
-          remoteSets[account] = set;
+          remoteResults[account] = { set: set, stale: r.stale === true };
           if (typeof fetchAppName === "function") {
             Object.keys(set).forEach(function (rawId) {
               var id = Number(rawId);
@@ -643,8 +626,7 @@
           return set;
         })
         .catch(function (error) {
-          delete remoteSets[account];
-          remoteErrors[account] = error && error.message ? error.message : String(error);
+          remoteResults[account] = { error: error && error.message ? error.message : String(error) };
           draw();
           return null;
         })

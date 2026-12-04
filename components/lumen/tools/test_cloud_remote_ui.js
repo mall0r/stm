@@ -1,6 +1,5 @@
 // Run: node tools/test_cloud_remote_ui.js
-// Cloud Saves merge regression: remote-only games use provider statistics,
-// while synced games keep the local scanner's statistics.
+// Cloud Saves merge and rendering regressions with mocked local and remote RPCs.
 "use strict";
 
 const fs = require("fs");
@@ -9,16 +8,19 @@ const vm = require("vm");
 
 const menuDir = path.join(__dirname, "..", "lua", "menu");
 const core = fs.readFileSync(path.join(menuDir, "01-core.js"), "utf8");
+const i18n = fs.readFileSync(path.join(menuDir, "02-i18n.js"), "utf8");
 const cloud = fs.readFileSync(path.join(menuDir, "12-cloud-tab.js"), "utf8");
-const source = core + "\n" + cloud +
+const source = core + "\n" + i18n + "\n" + cloud +
   "\nwindow.__testCloudMerge = typeof cloudMergeApps === \"function\" ? cloudMergeApps : null;" +
   "\nwindow.__testCloudAppsResolved = typeof cloudAppsResolved === \"function\" ? cloudAppsResolved : null;" +
   "\nwindow.__testCloudRemoteSet = typeof cloudRemoteSet === \"function\" ? cloudRemoteSet : null;" +
   "\nwindow.__testCloudBadgeKind = typeof cloudBadgeKind === \"function\" ? cloudBadgeKind : null;" +
-  "\nwindow.__testCloudComparableDraft = typeof cloudComparableDraft === \"function\" ? cloudComparableDraft : null;\n})();";
+  "\nwindow.__testCloudComparableDraft = typeof cloudComparableDraft === \"function\" ? cloudComparableDraft : null;" +
+  "\nwindow.__testCloudRenderAppsSection = cloudRenderAppsSection;\n})();";
 
 const context = {
   window: {},
+  document: { createElement: stubElement },
   console: { log() {} },
   setTimeout: () => 0,
   clearTimeout() {},
@@ -70,10 +72,10 @@ function eq(got, want, message) {
   }
 }
 
-eq(byId[534380].local, true, "synced game remains local");
-eq(byId[534380].remote, true, "synced game remains remote");
-eq(byId[534380].files, 2, "synced game keeps local file count");
-eq(byId[534380].size, 70006, "synced game keeps local byte size");
+eq(byId[534380].local, true, "game in both locations remains local");
+eq(byId[534380].remote, true, "game in both locations remains remote");
+eq(byId[534380].files, 2, "game in both locations keeps local file count");
+eq(byId[534380].size, 70006, "game in both locations keeps local byte size");
 eq(byId[311690].local, false, "remote-only game is not local");
 eq(byId[311690].remote, true, "remote-only game is remote");
 eq(byId[311690].files, 1, "remote-only game uses remote file count");
@@ -106,30 +108,11 @@ const pendingAuth = comparableDraft({
 eq(pendingAuth.authenticated.gdrive, true,
   "a staged OAuth login remains part of the draft even after selecting another provider");
 
-if (!cloud.includes("local_appids")) {
-  console.error("FAIL: remote RPC payload does not include local_appids");
-  process.exit(1);
-}
-if (!cloud.includes("r.apps")) {
-  console.error("FAIL: remote RPC response does not consume structured apps");
-  process.exit(1);
-}
-if (!cloud.includes("if (!cloudAppsResolved(currentAccount, remoteSets))")) {
-  console.error("FAIL: cloud games draw does not retain loading until remote state is complete");
-  process.exit(1);
-}
 if (cloud.includes("cloudReadRemoteCache") || cloud.includes("cloudWriteRemoteCache")) {
   console.error("FAIL: stale remote presence cache still influences cloud status");
   process.exit(1);
 }
-if (cloud.includes('loc = app.local && app.remote ? "synced"')) {
-  console.error("FAIL: both-presence still maps to Synced");
-  process.exit(1);
-}
-if (!cloud.includes("appsRemoteFail")) {
-  console.error("FAIL: remote provider errors are not rendered explicitly");
-  process.exit(1);
-}
+
 for (const field of ["endpoint", "sign_payload", "allow_insecure_http",
                      "allow_insecure_tls", "ca_cert_path"]) {
   if (!cloud.includes(field)) {
@@ -138,4 +121,81 @@ for (const field of ["endpoint", "sign_payload", "allow_insecure_http",
   }
 }
 
-console.log("test_cloud_remote_ui: ALL PASS");
+function stubElement() {
+  let text = "";
+  return {
+    children: [],
+    style: {},
+    classList: { add() {} },
+    appendChild(child) { this.children.push(child); },
+    addEventListener() {},
+    get textContent() { return text + this.children.map((child) => child.textContent).join("\n"); },
+    set textContent(value) { text = String(value); this.children = []; },
+  };
+}
+
+const S = context.window.__lumenCloudStrings();
+for (const locale of ["en", "pt-BR"]) {
+  const strings = context.window.__lumenI18n[locale].cloud;
+  eq(Boolean(strings.appsRemoteStale && strings.appsNoneLocal), true,
+    `${locale} includes the stale notice and local-only empty state`);
+}
+
+async function renderList(remote, apps = [{ appid: 534380, account: 7, files: 2, size: 70006 }]) {
+  const body = stubElement();
+  context.window.Millennium = {
+    callServerMethod(_plugin, method, args) {
+      if (method === "LumenCloudApps") {
+        return Promise.resolve(JSON.stringify({ success: true, apps, accounts: [{ id: 7 }] }));
+      }
+      eq(method, "LumenCloudRemoteApps", "only the expected remote RPC is requested");
+      const request = JSON.parse(args.json);
+      eq(request.account, 7, "remote RPC receives the selected account");
+      eq(JSON.stringify(request.local_appids), JSON.stringify(apps.map((app) => app.appid)),
+        "remote RPC receives local app IDs");
+      eq(body.textContent.includes(S.appsLoading), true,
+        "games list stays loading until the initial remote request resolves");
+      return Promise.resolve(JSON.stringify(remote));
+    },
+  };
+  await context.window.__testCloudRenderAppsSection(body, S, { provider: "gdrive", authenticated: true });
+  return body.textContent;
+}
+
+async function testRendering() {
+  const failure = { success: false, error: "HTTP 429" };
+  const stale = { success: true, stale: true, appids: [534380, 311690] };
+  const failedList = await renderList(failure);
+  eq(failedList.includes(S.appsRemoteFail + failure.error), true, "remote failure is shown");
+  eq(failedList.includes("App 534380"), true, "remote failure keeps local saves visible");
+  eq(failedList.includes(S.badgeLocal), true, "failure labels only known local presence");
+
+  const staleList = await renderList(stale);
+  eq(staleList.includes(S.appsRemoteStale), true, "stale results have a notice");
+  eq(staleList.includes("App 534380"), true, "stale results keep local saves visible");
+  eq(staleList.includes("App 311690"), true, "stale results keep cached cloud saves visible");
+  eq(staleList.includes(S.badgeBoth), true, "cached presence is combined with local presence");
+  eq(staleList.includes("Synced"), false, "cached presence does not imply equality");
+
+  for (const [response, notice] of [
+    [failure, S.appsRemoteFail],
+    [{ ...stale, appids: [] }, S.appsRemoteStale],
+  ]) {
+    const empty = await renderList(response, []);
+    eq(empty.includes(notice), true, "remote warning is visible without saves");
+    eq(empty.includes(S.appsNoneLocal), true, "empty view reports only known local absence");
+    eq(empty.includes(S.appsNone), false, "empty view does not claim cloud saves are absent");
+  }
+
+  const fresh = await renderList({ success: true, stale: false, appids: [] }, []);
+  eq(fresh.includes(S.appsNone), true, "an empty fresh listing still shows the normal empty state");
+  eq(fresh.includes(S.appsRemoteStale), false, "fresh results do not show a stale notice");
+
+  const detailed = await renderList({ success: true, apps: [{ appid: 311690, files: 1, size: 5423 }] });
+  eq(detailed.includes("1 " + S.appsFiles + " \u2022 5.3 KB"), true, "structured cloud stats are rendered");
+}
+
+testRendering().then(() => console.log("test_cloud_remote_ui: ALL PASS")).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

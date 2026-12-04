@@ -1092,7 +1092,7 @@ function cloudsettings.remote_apps(config_path, account, local_appids, deps)
                        apps = json.array(apps), provider = provider })
 end
 
--- Compatibility for callers that only need presence and use the old signature.
+-- Presence-only listing for the Cloud Saves RPC.
 function cloudsettings.remote_appids(config_path, account, deps)
   local cfg = cloudsettings.read_config(config_path)
   local provider = cfg.provider or "local"
@@ -1103,18 +1103,31 @@ function cloudsettings.remote_appids(config_path, account, deps)
     if not appids then return json.encode({ success = false, error = err, provider = provider }) end
     return json.encode({ success = true, appids = json.array(appids), provider = provider })
   end
-  if provider == "r2" or provider == "s3" then
-    local result, err = cli_json("list-remote-app-ids", { provider, tostring(acct) }, deps)
+  local use_cache = provider == "gdrive"
+  if use_cache or provider == "r2" or provider == "s3" then
+    local args = { provider, tostring(acct) }
+    if use_cache then args[3] = "--cached" end
+    local result, err = cli_json("list-remote-app-ids", args, deps)
     if not result then return json.encode({ success = false, error = err, provider = provider }) end
+    -- Older CLIs can ignore --cached and report a misleading empty success.
+    if use_cache and type(result.stale) ~= "boolean" then
+      return json.encode({ success = false, provider = provider,
+                           error = "CloudRedirect CLI upgrade required for cached Google Drive listings" })
+    end
+    if use_cache and type(result.app_ids) ~= "table" then
+      return json.encode({ success = false, error = "invalid CLI response", provider = provider })
+    end
     local appids = {}
     for _, raw in ipairs(type(result.app_ids) == "table" and result.app_ids or {}) do
       local id = math.tointeger(tonumber(raw))
       if id and id > 0 then appids[#appids + 1] = id end
     end
     table.sort(appids)
-    return json.encode({ success = true, appids = json.array(appids), provider = provider })
+    local response = { success = true, appids = json.array(appids), provider = provider }
+    if use_cache then response.stale = result.stale end
+    return json.encode(response)
   end
-  if provider ~= "gdrive" and provider ~= "onedrive" then
+  if provider ~= "onedrive" then
     return json.encode({ success = true, appids = json.array({}),
                          provider = provider, reason = "local" })
   end
@@ -1189,9 +1202,7 @@ function cloudsettings.register(registry, config_path)
   registry.LumenCloudApps = function() return cloudsettings.list_apps() end
   registry.LumenCloudRemoteApps = function(j)
     local r = decode_arg(j)
-    -- The settings list only needs presence to decide local/cloud/synced.
-    -- Per-app metadata turns this into dozens of provider requests, while the
-    -- folder-only path returns the complete remote set in one short flow.
+    -- The settings list only needs presence, not per-app metadata requests.
     return cloudsettings.remote_appids(cp, r.account)
   end
   return registry
