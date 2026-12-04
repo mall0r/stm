@@ -10,8 +10,27 @@
 #include <chrono>
 #include <atomic>
 #include <random>
+#include <cstdlib>
+#include <algorithm>
 
 using HttpUtil::HttpResp;
+
+namespace {
+uint64_t SteadyNowMs() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<milliseconds>(
+        steady_clock::now().time_since_epoch()).count();
+}
+
+int ParseRetryAfterSeconds(const HttpResp& r) {
+    auto it = r.headers.find("retry-after");
+    if (it == r.headers.end()) return 0;
+    char* end = nullptr;
+    long v = std::strtol(it->second.c_str(), &end, 10);
+    if (end == it->second.c_str() || v <= 0) return 0;
+    return (int)std::min<long>(v, 300); // cap 5 min
+}
+} // namespace
 
 // HTTP 429/403 hit counter for batch throughput telemetry.
 std::atomic<uint64_t> g_rateLimitHits{0};
@@ -231,13 +250,26 @@ HttpResp CloudProviderBase::ApiGet(const std::string& path) {
 HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& path,
                                         const std::string& body,
                                         const std::string& contentType) {
-    // Exponential backoff with jitter: base 1s, factor 2x, up to 5 attempts.
-    // Retries on rate-limit (429 / 403+rateLimitExceeded) AND timeout (HTTP 0).
+    // Timeouts: 5 attempts with exponential backoff.
+    // Rate limits (429 / 403+rateLimitExceeded): fail fast and open a provider-wide
+    // circuit. Retrying a quota error only burns more quota and keeps the window closed.
     static constexpr int kMaxAttempts = 5;
     static thread_local std::mt19937 rng{std::random_device{}()};
 
     HttpResp lastResp;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        uint64_t blockedUntil = m_quotaBlockedUntilMs.load(std::memory_order_relaxed);
+        if (blockedUntil != 0) {
+            uint64_t now = SteadyNowMs();
+            if (now < blockedUntil) {
+                LOG("%s Quota circuit open (%llums left), skipping %s %s",
+                    LogTag(), (unsigned long long)(blockedUntil - now), method, path.c_str());
+                HttpResp blocked;
+                blocked.status = 429;
+                return blocked;
+            }
+            m_quotaBlockedUntilMs.store(0, std::memory_order_relaxed);
+        }
         if (attempt > 0) {
             int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
@@ -259,11 +291,16 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
         if (!rateLimited && !timedOut) return lastResp;
-        if (rateLimited)
+        if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-        LOG("%s %s (%s attempt %d, HTTP %d), retrying",
-            LogTag(), rateLimited ? "Rate limited" : "Timeout",
-            method, attempt + 1, lastResp.status);
+            int retryAfter = ParseRetryAfterSeconds(lastResp);
+            uint64_t cooldownMs = retryAfter > 0 ? (uint64_t)retryAfter * 1000ull : 60000ull;
+            m_quotaBlockedUntilMs.store(SteadyNowMs() + cooldownMs, std::memory_order_relaxed);
+            LOG("%s Rate limited (%s attempt %d, HTTP %d) -- quota circuit open %llums",
+                LogTag(), method, attempt + 1, lastResp.status, (unsigned long long)cooldownMs);
+            return lastResp;
+        }
+        LOG("%s Timeout (%s attempt %d), retrying", LogTag(), method, attempt + 1);
     }
     LOG("%s Retries exhausted for %s %s (HTTP %d)", LogTag(), method, path.c_str(), lastResp.status);
     return lastResp;

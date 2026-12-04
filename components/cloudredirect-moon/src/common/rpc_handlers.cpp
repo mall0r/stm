@@ -159,6 +159,78 @@ static std::mutex g_rootTokenMutex;
 static std::unordered_map<uint64_t, std::unordered_map<std::string, std::string>> g_fileTokens;
 static std::mutex g_fileTokensMutex;
 
+// ── Cloud token prefetch (cold cache only) ────────────────────────────────
+// Root/file token metadata is fetched from the provider only when the local
+// store is empty. That fetch must never block the Steam UI thread: under a
+// 403 it used to cost 36s (root) + 41s (file) after the 12s state timeout.
+namespace {
+
+struct CloudTokenSnapshot {
+    std::unordered_set<std::string> roots;
+    std::unordered_map<std::string, std::string> files;
+};
+
+std::mutex g_tokenFetchMutex;
+std::unordered_map<uint64_t, std::shared_future<CloudTokenSnapshot>> g_tokenFetches;
+
+std::shared_future<CloudTokenSnapshot> EnsureTokenFetch(
+        uint32_t accountId, uint32_t appId, uint64_t key) {
+    std::lock_guard<std::mutex> lock(g_tokenFetchMutex);
+    auto it = g_tokenFetches.find(key);
+    if (it != g_tokenFetches.end()) return it->second;
+
+    auto promise = std::make_shared<std::promise<CloudTokenSnapshot>>();
+    auto future = promise->get_future().share();
+    g_tokenFetches[key] = future;
+
+    try {
+        std::thread([accountId, appId, key, promise]() {
+            CloudTokenSnapshot snap;
+            try {
+                snap.roots = CloudStorage::LoadRootTokens(accountId, appId);
+                if (!snap.roots.empty()) {
+                    std::lock_guard<std::mutex> l(g_rootTokenMutex);
+                    auto& dst = g_appRootTokens[key];
+                    dst.insert(snap.roots.begin(), snap.roots.end());
+                }
+                snap.files = CloudStorage::LoadFileTokens(accountId, appId);
+                if (!snap.files.empty()) {
+                    std::lock_guard<std::mutex> l(g_fileTokensMutex);
+                    auto& dst = g_fileTokens[key];
+                    dst.insert(snap.files.begin(), snap.files.end());
+                }
+            } catch (...) {
+                // Fulfill the promise even if only part of the snapshot loaded.
+            }
+            try { promise->set_value(std::move(snap)); } catch (...) {}
+        }).detach();
+    } catch (...) {
+        g_tokenFetches.erase(key);
+        promise->set_value(CloudTokenSnapshot{});
+    }
+
+    return future;
+}
+
+CloudTokenSnapshot LoadTokensBounded(uint32_t accountId, uint32_t appId, int deadlineMs) {
+    uint64_t key = MakeAppAccountKey(accountId, appId);
+    auto future = EnsureTokenFetch(accountId, appId, key);
+    bool ready = false;
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(deadlineMs);
+    CoopYield::PumpUntil([&]() {
+        ready = future.wait_for(std::chrono::milliseconds(0)) ==
+                std::future_status::ready;
+        return ready || std::chrono::steady_clock::now() >= deadline;
+    });
+    if (ready) return future.get();
+    LOG("[NS-TOK] Token fetch for account %u app %u exceeded %dms; serving local, worker continues",
+        accountId, appId, deadlineMs);
+    return {};
+}
+
+} // namespace
+
 // Apps with batch-dirty file tokens; persisted once at HandleCompleteBatch.
 static std::unordered_set<uint64_t> g_fileTokensDirtyApps;
 static std::mutex g_fileTokensDirtyMutex;
@@ -860,8 +932,8 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             rootTokens = it->second;
         }
     }
-    // Disk-only fallback (no cloud download yet). Tokens are persisted by the
-    // upload path; safe to cache directly (no async ingest worker to straddle).
+    // Check disk before prefetching, without replacing tokens populated
+    // in memory while the disk read was in progress.
     if (rootTokens.empty()) {
         SetRpcCrashContext("GetChangelist:root-token-disk", "Cloud.GetAppFileChangelist#1", appId);
         rootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
@@ -875,21 +947,29 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             }
         }
     }
-    // No disk tokens: skip cloud download for apps with no UFS rules.
+    // No disk tokens: derive roots from local AutoCloud rules first, then fetch
+    // the cloud copy without ever blocking the Steam UI thread on a quota error.
     if (rootTokens.empty()) {
         std::string steamPath = CloudIntercept::GetSteamPath();
         if (!steamPath.empty()) {
             auto scanResult = AutoCloudScan::GetFileList(steamPath, accountId, appId);
             appHasUfsRules = scanResult.hasRules;
-            if (appHasUfsRules) {
-                // Has rules but no tokens on disk -- fall back to full cloud load.
-                rootTokens = CloudStorage::LoadRootTokens(accountId, appId);
-            }
             for (const auto& fe : scanResult.files) {
                 if (!fe.rootToken.empty()) rootTokens.insert(fe.rootToken);
             }
             if (rootTokens.empty()) {
                 rootTokens = std::move(scanResult.ruleRootTokens);
+            }
+        }
+        if (appHasUfsRules) {
+            if (!inconclusiveFetch) {
+                // Provider healthy: bounded wait (1.5s), merge cross-platform roots.
+                auto cloud = LoadTokensBounded(accountId, appId, 1500);
+                rootTokens.insert(cloud.roots.begin(), cloud.roots.end());
+            } else {
+                // State fetch already timed out/failed: do NOT add a second wait.
+                // Warm the cache for the next changelist call instead.
+                EnsureTokenFetch(accountId, appId, MakeAppAccountKey(accountId, appId));
             }
         }
         if (rootTokens.empty()) {
@@ -917,18 +997,23 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     }
     if (needsDiskLoad) {
         SetRpcCrashContext("GetChangelist:file-token-disk", "Cloud.GetAppFileChangelist#1", appId);
-        auto loaded = appHasUfsRules
-            ? CloudStorage::LoadFileTokens(accountId, appId)
-            : LocalMetadataStore::LoadFileTokens(accountId, appId);
-        std::lock_guard<std::mutex> lock(g_fileTokensMutex);
-        auto it = g_fileTokens.find(appKey);
-        if (it != g_fileTokens.end()) {
-            fileTokenSnapshot = it->second;
-        } else if (!loaded.empty()) {
-            g_fileTokens[appKey] = std::move(loaded);
-            LOG("[NS-CL] Loaded %zu file-token mappings for account %u app %u",
-                g_fileTokens[appKey].size(), accountId, appId);
-            fileTokenSnapshot = g_fileTokens[appKey];
+        // Local first. The cloud copy is fetched by the token worker; never
+        // synchronously here (it used to cost 41s under a 403).
+        auto loaded = LocalMetadataStore::LoadFileTokens(accountId, appId);
+        {
+            std::lock_guard<std::mutex> lock(g_fileTokensMutex);
+            auto it = g_fileTokens.find(appKey);
+            if (it != g_fileTokens.end()) {
+                fileTokenSnapshot = it->second;
+            } else if (!loaded.empty()) {
+                g_fileTokens[appKey] = std::move(loaded);
+                LOG("[NS-CL] Loaded %zu file-token mappings for account %u app %u",
+                    g_fileTokens[appKey].size(), accountId, appId);
+                fileTokenSnapshot = g_fileTokens[appKey];
+            }
+        }
+        if (fileTokenSnapshot.empty() && appHasUfsRules && rootTokens.size() > 1) {
+            EnsureTokenFetch(accountId, appId, MakeAppAccountKey(accountId, appId));
         }
     }
 

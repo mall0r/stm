@@ -142,6 +142,7 @@ protected:
     int64_t m_lastRefreshFailTime = 0;
     static constexpr int64_t REFRESH_BACKOFF_SECS = 30;
     std::atomic<uint64_t> m_lastApiCallTick{0};
+    std::atomic<uint64_t> m_quotaBlockedUntilMs{0};
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 
@@ -156,9 +157,8 @@ protected:
     bool TokenValid() const;
     std::string GetAccessToken();
 
-    // Authenticated API GET with retry on rate limit (3 attempts + final).
     HttpUtil::HttpResp ApiGet(const std::string& path);
-    // Authenticated API request with retry on rate limit.
+    // Authenticated API request with timeout retries and a quota circuit breaker.
     HttpUtil::HttpResp ApiRequest(const char* method, const std::string& path,
                                   const std::string& body = {},
                                   const std::string& contentType = "application/json");
