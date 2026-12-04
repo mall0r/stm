@@ -25,7 +25,8 @@ int RunCli(int argc, char** argv);
 // Individual command handlers (return JSON string)
 std::string CmdAuthStatus(const std::string& provider);
 std::string CmdListRemoteApps(const std::string& provider, const std::string& accountId);
-std::string CmdListRemoteAppIds(const std::string& provider, const std::string& accountId);
+std::string CmdListRemoteAppIds(const std::string& provider, const std::string& accountId,
+                                bool useCache = false);
 std::string CmdListRemoteAppFiles(const std::string& provider, const std::string& accountId, const std::string& appId);
 std::string CmdDeleteRemoteApp(const std::string& provider, const std::string& accountId, const std::string& appId);
 std::string CmdListBlobs(const std::string& provider, const std::string& accountId, const std::string& appId);

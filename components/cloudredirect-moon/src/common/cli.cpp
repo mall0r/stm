@@ -8,10 +8,12 @@
 #include "local_storage.h"
 #include "pending_ops_journal.h"
 #include "cloud_provider.h"
+#include "google_drive_provider.h"
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -143,9 +145,8 @@ static bool ListProviderSubfolders(ICloudProvider* provider,
                                    const std::string& providerName,
                                    const std::string& prefix,
                                    std::vector<std::string>& folders) {
-    // Drive providers have optimized shallow implementations. Keep those for
-    // the CLI scan; their recursive ListChecked path is intentionally heavier.
-    if (providerName == "gdrive" || providerName == "onedrive") {
+    // OneDrive's shallow path does not expose a checked listing yet.
+    if (providerName == "onedrive") {
         folders = provider->ListSubfolders(prefix);
         return true;
     }
@@ -246,7 +247,16 @@ std::string CmdListRemoteApps(const std::string& provider, const std::string& ac
     });
 }
 
-std::string CmdListRemoteAppIds(const std::string& provider, const std::string& accountId) {
+std::string CmdListRemoteAppIds(const std::string& provider, const std::string& accountId,
+                                bool useCache) {
+    uint32_t numericAccountId = 0;
+    if (useCache) {
+        if (provider != "gdrive") return JsonError("--cached is only supported for gdrive");
+        const char* end = accountId.data() + accountId.size();
+        auto parsed = std::from_chars(accountId.data(), end, numericAccountId);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return JsonError("Invalid account ID");
+    }
+
     std::string tokenPath = GetTokenPath(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
@@ -266,13 +276,22 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
         return JsonError("Not authenticated");
     }
     
-    std::string prefix = accountId + "/";
     std::vector<std::string> folders;
-    if (!ListProviderSubfolders(prov.get(), provider, prefix, folders)) {
-        prov->Shutdown();
-        return JsonError("Failed to list remote app IDs");
+    bool stale = false;
+    bool ok = false;
+    if (useCache) {
+#ifdef _WIN32
+        auto cacheRoot = GetConfigDir() + "remote-apps/gdrive";
+#else
+        auto cacheRoot = XdgStateHome() + "/CloudRedirect/remote-apps/gdrive";
+#endif
+        auto* drive = dynamic_cast<GoogleDriveProvider*>(prov.get());
+        ok = drive && drive->ListAppIdsCached(numericAccountId, cacheRoot, folders, stale);
+    } else {
+        ok = ListProviderSubfolders(prov.get(), provider, accountId + "/", folders);
     }
     prov->Shutdown();
+    if (!ok) return JsonError("Failed to list remote app IDs");
     
     // Build JSON array of app IDs
     std::ostringstream ids;
@@ -285,10 +304,11 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
     }
     ids << "]";
     
-    return JsonObject({
-        {"success", JsonBool(true)},
-        {"app_ids", ids.str()}
-    });
+    std::vector<std::pair<std::string, std::string>> response{
+        {"success", JsonBool(true)}, {"app_ids", ids.str()}
+    };
+    if (useCache) response.emplace_back("stale", JsonBool(stale));
+    return JsonObject(response);
 }
 
 std::string CmdListRemoteAppFiles(const std::string& provider, const std::string& accountId, const std::string& appId) {
@@ -1307,7 +1327,7 @@ static void PrintUsage() {
     fprintf(stderr, "\nCommands:\n");
     fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
-    fprintf(stderr, "  list-remote-app-ids <provider> <account_id>  List app IDs in cloud (fast)\n");
+    fprintf(stderr, "  list-remote-app-ids <provider> <account_id> [--cached]  List app IDs (gdrive cache opt-in)\n");
     fprintf(stderr, "  list-remote-app-files <provider> <account_id> <app_id>  List every file path in one remote app\n");
     fprintf(stderr, "  delete-remote-app <provider> <account_id> <app_id>  Delete app from cloud\n");
     fprintf(stderr, "  list-blobs <provider> <account_id> <app_id>  List blob files in app\n");
@@ -1349,11 +1369,12 @@ int RunCli(int argc, char** argv) {
         result = CmdListRemoteApps(argv[3], argv[4]);
     }
     else if (strcmp(command, "list-remote-app-ids") == 0) {
-        if (argc < 5) {
-            fprintf(stderr, "Error: list-remote-app-ids requires <provider> <account_id>\n");
+        const bool useCache = argc == 6 && strcmp(argv[5], "--cached") == 0;
+        if (argc != 5 && !useCache) {
+            fprintf(stderr, "Error: list-remote-app-ids requires <provider> <account_id> [--cached]\n");
             return 1;
         }
-        result = CmdListRemoteAppIds(argv[3], argv[4]);
+        result = CmdListRemoteAppIds(argv[3], argv[4], useCache);
     }
     else if (strcmp(command, "list-remote-app-files") == 0) {
         if (argc < 6) {

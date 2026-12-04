@@ -1,8 +1,11 @@
 #include "google_drive_provider.h"
+#include "file_util.h"
 #include "http_util.h"
 #include "json.h"
 #include "log.h"
+#include "sha256_hmac.h"
 
+#include <charconv>
 #include <thread>
 #include <chrono>
 #include <random>
@@ -12,8 +15,14 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include <unistd.h>
 #endif
 
 using HttpUtil::UrlEncode;
@@ -140,23 +149,30 @@ void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
 }
 
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::FindDriveFolderStatus(
-    const std::string& name, const std::string& parentId, std::string* outId) {
+    const std::string& name, const std::string& parentId, std::string* outId,
+    bool repairDuplicates) {
     std::string q = "name='" + EscapeQuery(name) + "'"
                     " and mimeType='application/vnd.google-apps.folder'"
                     " and trashed=false";
     if (parentId.empty()) q += " and 'root' in parents";
     else q += " and '" + EscapeQuery(parentId) + "' in parents";
 
+    const char* fields = repairDuplicates ? "files(id,createdTime)"
+                                          : "nextPageToken,incompleteSearch,files(id,createdTime)";
     auto r = ApiGet("/drive/v3/files?q=" + UrlEncode(q) +
-                    "&fields=files(id,createdTime)&orderBy=createdTime&pageSize=10");
-    if (r.status == 404 && !parentId.empty()) {
+                    "&fields=" + fields + "&orderBy=createdTime&pageSize=10");
+    if (repairDuplicates && r.status == 404 && !parentId.empty()) {
         InvalidateFolderById(parentId);
         return LookupStatus::Missing;
     }
     if (r.status != 200) return LookupStatus::Error;
     auto j = Json::Parse(r.body);
     auto& files = j["files"];
+    if (!repairDuplicates && (files.type != Json::Type::Array || j["incompleteSearch"].boolean())) {
+        return LookupStatus::Error;
+    }
     if (files.size() == 0) {
+        if (!repairDuplicates && !j["nextPageToken"].str().empty()) return LookupStatus::Error;
         InvalidateFolderChild(parentId, name);
         return LookupStatus::Missing;
     }
@@ -172,9 +188,10 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::FindDriveFolderStatus(
     }
     // Keep the oldest folder (first by createdTime ascending)
     std::string keepId = files[(size_t)0]["id"].str();
-    // Merge duplicate folders (can appear from cross-machine eventual consistency).
-    // Never delete: move children to kept folder, rename empty dup.
-    for (size_t i = 1; i < files.size(); ++i) {
+    if (!repairDuplicates && keepId.empty()) return LookupStatus::Error;
+    // Merge duplicate folders outside read-only listings. Never delete: move
+    // children to the kept folder and rename the empty duplicate.
+    for (size_t i = 1; repairDuplicates && i < files.size(); ++i) {
         std::string dupId = files[i]["id"].str();
         LOG("[GDrive] Merging duplicate folder '%s' (id=%s into %s)",
             name.c_str(), dupId.c_str(), keepId.c_str());
@@ -465,13 +482,15 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
 }
 
 std::vector<GoogleDriveProvider::DriveFileInfo>
-GoogleDriveProvider::ListFolder(const std::string& folderId, bool* ok) {
+GoogleDriveProvider::ListFolder(const std::string& folderId, bool* ok, bool foldersOnly) {
     std::vector<DriveFileInfo> result;
     if (ok) *ok = false;
 
     std::string q = "'" + EscapeQuery(folderId) + "' in parents and trashed=false";
-    std::string baseUrl = "/drive/v3/files?q=" + UrlEncode(q) +
-        "&fields=nextPageToken,files(id,name,mimeType,modifiedTime,size)&pageSize=1000";
+    if (foldersOnly) q += " and mimeType='application/vnd.google-apps.folder'";
+    const char* fields = foldersOnly ? "nextPageToken,incompleteSearch,files(id,name,mimeType)"
+                                     : "nextPageToken,files(id,name,mimeType,modifiedTime,size)";
+    std::string baseUrl = "/drive/v3/files?q=" + UrlEncode(q) + "&fields=" + fields + "&pageSize=1000";
     std::string pageToken;
     bool firstPage = true;
 
@@ -483,11 +502,10 @@ GoogleDriveProvider::ListFolder(const std::string& folderId, bool* ok) {
         auto r = ApiGet(url);
         if (r.status == 404) {
             InvalidateFolderById(folderId);
-            // First-page 404 = empty listing. Mid-pagination 404 means the
-            // folder vanished between pages; partial result is unsafe to
-            // mark complete, so report failure.
+            // The app catalog must keep the previous snapshot if a folder
+            // just resolved by name can no longer be listed.
             if (firstPage) {
-                if (ok) *ok = true;
+                if (ok && !foldersOnly) *ok = true;
             } else {
                 LOG("[GDrive] ListFolder %s: mid-pagination 404; folder removed "
                     "between pages, reporting listing failure", folderId.c_str());
@@ -500,6 +518,9 @@ GoogleDriveProvider::ListFolder(const std::string& folderId, bool* ok) {
 
         auto j = Json::Parse(r.body);
         auto& files = j["files"];
+        if (foldersOnly && (files.type != Json::Type::Array || j["incompleteSearch"].boolean())) {
+            return result;
+        }
         for (size_t i = 0; i < files.size(); ++i) {
             DriveFileInfo df;
             df.id = files[i]["id"].str();
@@ -513,6 +534,11 @@ GoogleDriveProvider::ListFolder(const std::string& folderId, bool* ok) {
 
         pageToken = j["nextPageToken"].str();
     } while (!pageToken.empty());
+
+    if (foldersOnly) {
+        if (ok) *ok = true;
+        return result;
+    }
 
     std::unordered_map<std::string, size_t> fileCounts;
     fileCounts.reserve(result.size());
@@ -1295,41 +1321,143 @@ GoogleDriveProvider::List(const std::string& prefix) {
 
 std::vector<std::string>
 GoogleDriveProvider::ListSubfolders(const std::string& prefix) {
-    // Used by CLI list-remote-app-ids to avoid full recursive enumeration.
+    std::vector<std::string> folders;
+    ListSubfoldersChecked(prefix, folders);
+    return folders;
+}
+
+bool GoogleDriveProvider::ListSubfoldersChecked(const std::string& prefix,
+                                                std::vector<std::string>& folders,
+                                                bool* outComplete) {
+    folders.clear();
+    if (outComplete) *outComplete = false;
     uint32_t accountId, appId;
     std::string relPrefix;
-    if (!ParsePath(prefix, accountId, appId, relPrefix)) {
-        return {};
-    }
-
-    // Only account-wide listing makes sense for subfolder enumeration
+    if (!ParsePath(prefix, accountId, appId, relPrefix)) return false;
     if (appId != kNoAppId) {
-        // For app-level prefix, fall back to default implementation
-        return ICloudProvider::ListSubfolders(prefix);
+        return ICloudProvider::ListSubfoldersChecked(prefix, folders, outComplete);
     }
 
-    std::string rootId;
-    auto rootStatus = LookupRootFolder(&rootId);
-    if (rootStatus != LookupStatus::Exists) return {};
-
-    std::string accountFolder;
-    auto accountStatus = LookupAccountFolder(accountId, &accountFolder);
-    if (accountStatus != LookupStatus::Exists) return {};
-
-    // List immediate children of account folder (folders only)
-    bool ok = false;
-    auto items = ListFolder(accountFolder, &ok);
-    if (!ok) return {};
-
-    std::vector<std::string> folders;
-    for (auto& item : items) {
-        if (item.isFolder) {
-            folders.push_back(item.name);
+    // Keep the account listing shallow and read-only. The regular folder
+    // lookups may merge duplicates, which a Cloud Saves tab must not do.
+    std::string rootId, accountFolder;
+    auto status = FindDriveFolderStatus("CloudRedirect", {}, &rootId, false);
+    if (status == LookupStatus::Exists) {
+        status = FindDriveFolderStatus(std::to_string(accountId), rootId, &accountFolder, false);
+    }
+    if (status == LookupStatus::Error) return false;
+    if (status == LookupStatus::Exists) {
+        bool ok = false;
+        auto items = ListFolder(accountFolder, &ok, true);
+        if (!ok) return false;
+        for (auto& item : items) {
+            if (item.isFolder) folders.push_back(std::move(item.name));
         }
     }
-
+    if (outComplete) *outComplete = true;
     LOG("[GDriveProvider] ListSubfolders '%s': %zu folders", prefix.c_str(), folders.size());
-    return folders;
+    return true;
+}
+
+namespace {
+
+bool IsGameAppId(const std::string& name) {
+    uint32_t appId = 0;
+    const char* end = name.data() + name.size();
+    auto parsed = std::from_chars(name.data(), end, appId);
+    return parsed.ec == std::errc{} && parsed.ptr == end && appId != 0;
+}
+
+void WriteAppIdSnapshot(const std::filesystem::path& path, const Json::Value& snapshot) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return;
+
+    // The platform writer uses a fixed temporary suffix. Give each listing
+    // process its own staging path before replacing the published snapshot.
+    static std::atomic<uint64_t> sequence{0};
+#ifdef _WIN32
+    auto pid = GetCurrentProcessId();
+#else
+    auto pid = getpid();
+#endif
+    std::string staging = FileUtil::PathToUtf8(path) + ".new-" + std::to_string(pid) +
+        "." + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+    if (FileUtil::AtomicWriteText(staging, Json::Stringify(snapshot))) {
+        auto stagedPath = FileUtil::Utf8ToPath(staging);
+        std::filesystem::rename(stagedPath, path, ec);
+        if (ec) std::filesystem::remove(stagedPath, ec);
+    }
+}
+
+} // namespace
+
+bool GoogleDriveProvider::ListAppIdsCached(uint32_t accountId, const std::string& cacheRoot,
+                                          std::vector<std::string>& appIds, bool& stale) {
+    static constexpr auto kFreshFor = std::chrono::seconds(60);
+    static constexpr std::streamoff kMaxCacheBytes = 1024 * 1024;
+    appIds.clear();
+    stale = false;
+
+    // Bind the snapshot to the Drive login as well as the Steam account. A
+    // replacement OAuth credential must not see the previous login's list.
+    auto credentialKey = [this]() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        if (m_tok.refresh.empty()) return std::string{};
+        return crypto::Sha256Hex("CloudRedirect/GoogleDrive/AppIds/" + m_tok.refresh);
+    };
+    std::string key = credentialKey();
+    if (key.empty()) return false;
+    auto account = std::to_string(accountId);
+    auto path = FileUtil::Utf8ToPath(cacheRoot) / (account + ".json");
+
+    std::optional<std::vector<std::string>> cached;
+    std::error_code ec;
+    auto writtenAt = std::filesystem::last_write_time(path, ec);
+    if (!ec) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        auto bytes = f.tellg();
+        if (bytes > 0 && bytes <= kMaxCacheBytes) {
+            std::string text(static_cast<size_t>(bytes), '\0');
+            f.seekg(0);
+            if (f.read(text.data(), static_cast<std::streamsize>(text.size()))) {
+                auto doc = Json::Parse(text);
+                const auto& ids = doc["app_ids"];
+                if (doc["credential"].str() == key && ids.type == Json::Type::Array &&
+                    std::all_of(ids.arrVal.begin(), ids.arrVal.end(), [](const Json::Value& id) {
+                        return IsGameAppId(id.str());
+                    })) {
+                    cached.emplace();
+                    for (const auto& id : ids.arrVal) cached->push_back(id.str());
+                }
+            }
+        }
+    }
+    auto now = std::filesystem::file_time_type::clock::now();
+    if (cached && now >= writtenAt && now - writtenAt < kFreshFor) {
+        appIds = std::move(*cached);
+        return true;
+    }
+
+    if (!ListSubfoldersChecked(account + "/", appIds)) {
+        if (!cached) return false;
+        appIds = std::move(*cached);
+        stale = true;
+        return true;
+    }
+
+    appIds.erase(std::remove_if(appIds.begin(), appIds.end(), [](const std::string& id) {
+        return !IsGameAppId(id);
+    }), appIds.end());
+    std::sort(appIds.begin(), appIds.end());
+    appIds.erase(std::unique(appIds.begin(), appIds.end()), appIds.end());
+    auto doc = Json::Object();
+    doc.objVal["credential"] = Json::String(credentialKey());
+    auto ids = Json::Array();
+    for (const auto& id : appIds) ids.arrVal.push_back(Json::String(id));
+    doc.objVal["app_ids"] = std::move(ids);
+    WriteAppIdSnapshot(path, doc);
+    return true;
 }
 
 bool GoogleDriveProvider::ListChecked(const std::string& prefix, std::vector<FileInfo>& result,

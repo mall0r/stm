@@ -21,6 +21,10 @@ public:
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
     std::vector<std::string> ListSubfolders(const std::string& prefix) override;
+    bool ListSubfoldersChecked(const std::string& prefix, std::vector<std::string>& outFolders,
+                               bool* outComplete = nullptr) override;
+    bool ListAppIdsCached(uint32_t accountId, const std::string& cacheRoot,
+                          std::vector<std::string>& appIds, bool& stale);
     bool ListChecked(const std::string& prefix, std::vector<FileInfo>& outFiles,
                      bool* outComplete = nullptr) override;
     std::vector<SearchHit> SearchByName(const std::string& filename,
@@ -61,7 +65,7 @@ private:
     std::string GetCachedFileId(const std::string& name, const std::string& folderId);
     void InvalidateFolderById(const std::string& folderId);
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,
-                                       std::string* outId = nullptr);
+                                       std::string* outId = nullptr, bool repairDuplicates = true);
     LookupStatus LookupRootFolder(std::string* outId = nullptr);
     LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr);
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
@@ -95,7 +99,8 @@ private:
         bool ok = false;
     };
 
-    std::vector<DriveFileInfo> ListFolder(const std::string& folderId, bool* ok = nullptr);
+    std::vector<DriveFileInfo> ListFolder(const std::string& folderId, bool* ok = nullptr,
+                                         bool foldersOnly = false);
     bool ListRecursive(const std::string& folderId, const std::string& prefix,
                        std::vector<RemoteFile>& out,
                        bool* outComplete = nullptr, int depth = 0);
