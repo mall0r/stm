@@ -117,6 +117,15 @@ public:
         return true;
     }
 
+    // Live listing limited to the requested exact keys when supported. The
+    // default lists the complete prefix; any requested key not returned on
+    // success is absent. Keys and result paths are relative to the provider.
+    virtual bool ListCheckedPaths(const std::string& prefix, const std::vector<std::string>&,
+                                  std::vector<FileInfo>& outFiles) {
+        bool complete = false;
+        return ListChecked(prefix, outFiles, &complete) && complete;
+    }
+
     // A blob found by a global filename search: its full relative path
     // ("{accountId}/{appId}/{filename}") and content.
     struct SearchHit {

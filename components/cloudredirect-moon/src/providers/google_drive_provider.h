@@ -1,6 +1,7 @@
 #pragma once
 #include "cloud_provider_base.h"
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <optional>
 
@@ -30,6 +31,8 @@ public:
                           std::vector<std::string>& appIds, bool& stale);
     bool ListChecked(const std::string& prefix, std::vector<FileInfo>& outFiles,
                      bool* outComplete = nullptr) override;
+    bool ListCheckedPaths(const std::string& prefix, const std::vector<std::string>& paths,
+                          std::vector<FileInfo>& outFiles) override;
     std::vector<SearchHit> SearchByName(const std::string& filename,
                                         bool* outSupported = nullptr) override;
 
@@ -119,7 +122,10 @@ private:
 
     bool ListChildren(const std::vector<std::string>& parents, bool foldersOnly,
                       std::vector<DriveFileInfo>& result);
-    bool ListShortcutBlobs(const std::string& root, std::vector<RemoteFile>& out);
+    bool ListShortcutBlobs(const std::string& root, std::vector<RemoteFile>& out,
+                           const std::unordered_set<std::string>* wanted);
+    bool ListCheckedImpl(const std::string& prefix, std::vector<FileInfo>& result, bool* complete,
+                         const std::unordered_set<std::string>* wanted);
     std::vector<DriveFileInfo> ListFolder(const std::string& folderId, bool* ok = nullptr,
                                          bool foldersOnly = false);
     bool ListRecursive(const std::string& folderId, const std::string& prefix,

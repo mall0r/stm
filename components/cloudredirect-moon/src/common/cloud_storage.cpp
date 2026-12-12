@@ -1703,22 +1703,29 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
         // Shortcut downloads use the exact filename/SHA path. A cached hash,
         // legacy copy or the same SHA under a different name is not sufficient.
         if (!guard || !g_provider || !g_provider->IsAuthenticated()) return false;
-        std::vector<ICloudProvider::FileInfo> listing;
-        bool complete = false;
         const auto prefix = CloudBlobPath(accountId, appId, "");
-        if (!g_provider->ListChecked(prefix, listing, &complete) || !complete) return false;
-        std::unordered_map<std::string, uint64_t> sizes;
-        for (auto& blob : listing) sizes.emplace(std::move(blob.path), blob.size);
+        std::vector<std::string> paths;
+        paths.reserve(state.files.size() * 2);
         for (const auto& [name, file] : state.files) {
             const auto relative = ShortcutSaveKey::Relative(accountId, appId, name);
-            if (relative.empty()) return false;
+            if (relative.empty() || file.sha.size() != 20) return false;
             const auto sha = ShaToHex(file.sha);
-            auto it = sizes.find(CloudBlobPathByNameAndSHA(accountId, appId, relative, sha));
-            if (it == sizes.end()) it = sizes.find(CloudBlobPathByNameAndSHA(accountId, appId, name, sha));
+            paths.push_back(CloudBlobPathByNameAndSHA(accountId, appId, relative, sha));
+            paths.push_back(CloudBlobPathByNameAndSHA(accountId, appId, name, sha));
+        }
+        std::vector<ICloudProvider::FileInfo> listing;
+        if (!g_provider->ListCheckedPaths(prefix, paths, listing)) return false;
+        std::unordered_map<std::string, uint64_t> sizes;
+        for (auto& blob : listing) sizes.emplace(std::move(blob.path), blob.size);
+        size_t index = 0;
+        for (const auto& [name, file] : state.files) {
+            auto it = sizes.find(paths[index]);
+            if (it == sizes.end()) it = sizes.find(paths[index + 1]);
             if (it == sizes.end() || it->second != file.size) {
                 LOG("[CloudStorage] Shortcut app %u: missing or incomplete CAS blob %s", appId, name.c_str());
                 return false;
             }
+            index += 2;
         }
         return true;
     }

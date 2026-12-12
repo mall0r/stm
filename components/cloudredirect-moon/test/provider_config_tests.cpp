@@ -8,6 +8,9 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static int failures = 0;
 
@@ -40,18 +43,86 @@ public:
     }
 };
 
+static thread_local unsigned waitPulses = 0;
+static thread_local int listener = -1, peer = -1;
+
+// A response only exists if the caller can service the fixture during curl's wait.
+static void ReplyOnWaitPulse() noexcept {
+    if (peer < 0) peer = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (peer < 0) return;
+    char request[1024];
+    if (recv(peer, request, sizeof(request), 0) <= 0) return;
+    constexpr char response[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    send(peer, response, sizeof(response) - 1, MSG_NOSIGNAL);
+}
+
+static void TestPumpedCurl() {
+    using namespace std::chrono_literals;
+    listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(addr);
+    if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), size) != 0 ||
+        listen(listener, 1) != 0 || getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &size) != 0) {
+        if (listener >= 0) close(listener);
+        CHECK(false, "create loopback fixture");
+        return;
+    }
+    setenv("no_proxy", "*", 1);
+    setenv("NO_PROXY", "*", 1);
+    const auto host = "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+    auto transport = CreateHttpTransport("[WaitPumpTest]");
+    CHECK(transport->Init(), "initialize test transport");
+    TransportOptions opts;
+    opts.allowInsecureHttp = true;
+    transport->SetOptions(opts);
+    {
+        ProviderDeadline deadline(1s, ReplyOnWaitPulse);
+        const auto response = transport->Request("GET", host.c_str(), "/", {}, {});
+        CHECK(response.status == 200 && response.body == "ok", "curl waits while its caller services pulses");
+    }
+    if (peer >= 0) close(peer);
+    peer = -1;
+    {
+        const auto before = waitPulses;
+        const auto start = std::chrono::steady_clock::now();
+        ProviderDeadline deadline(100ms, []() noexcept { ++waitPulses; });
+        const auto response = transport->Request("GET", host.c_str(), "/", {}, {});
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        CHECK(response.status == 0 && waitPulses > before && elapsed >= 60ms && elapsed < 1s,
+              "a silent endpoint times out within the original budget while the caller pulses");
+    }
+    close(listener);
+}
+
 int main() {
     const std::string dir = "/tmp/cloudredirect-config/";
     using namespace std::chrono_literals;
     {
-        ProviderDeadline rpc(10s);
+        ProviderDeadline rpc(10s, []() noexcept { ++waitPulses; });
         CHECK(ProviderDeadline::Limit(30s) <= 10s, "one budget for synchronous native RPCs");
-        ProviderDeadline expired(0ms);
-        CHECK(ProviderDeadline::Limit(10s) == 0ms, "an expired RPC cannot start more HTTP requests");
-        std::thread worker([] { CHECK(ProviderDeadline::Limit(30s) == 30s, "worker has an independent timeout"); });
+        const auto start = std::chrono::steady_clock::now();
+        ProviderDeadline::SleepFor(25ms);
+        CHECK(waitPulses > 0 && std::chrono::steady_clock::now() - start >= 25ms,
+              "pulses do not shorten provider pacing");
+        const auto before = waitPulses;
+        {
+            ProviderDeadline expired(0ms);
+            CHECK(ProviderDeadline::Limit(10s) == 0ms, "an expired RPC cannot start more HTTP requests");
+            CHECK(!ProviderDeadline::HasWaitPump(), "a budget-only scope does not opt into pumping");
+        }
+        std::thread worker([] {
+            CHECK(ProviderDeadline::Limit(30s) == 30s && !ProviderDeadline::HasWaitPump(),
+                  "worker inherits neither deadline nor pump");
+        });
         worker.join();
+        ProviderDeadline::PulseWait();
+        CHECK(waitPulses == before + 1, "nested deadline restores caller's pump");
     }
-    CHECK(ProviderDeadline::Limit(30s) == 30s, "normal Steam requests retain their original timeout");
+    CHECK(ProviderDeadline::Limit(30s) == 30s && !ProviderDeadline::HasWaitPump(),
+          "normal Steam requests retain their original timeout and no pump");
+    TestPumpedCurl();
 
     CHECK(ResolveProviderTokenPath(
               dir,

@@ -172,6 +172,49 @@ async function testReactivation({ window }, draw) {
   reply(queries.shift(), window);
   await Promise.resolve();
   assert.ok(page());
+
+  // A native details update can catch an availability dip between two good
+  // readiness polls. Keep the gates, but don't require a remount to recover.
+  const downloading = Object.freeze({ ...stale, bCloudEnabledForApp: false,
+    eCloudStatus: 7, nCloudProgressPercent: 32 });
+  store.AppDetailsChanged(downloading);
+  assert.equal(page(), null, "native download status does not override availability");
+  await poll(true);
+  const duringDownload = subscriptions.shift();
+  assert.equal(duringDownload?.appId, id, "resamples lost native availability even while readiness stays true");
+  duringDownload.callback({ ...downloading, nCloudProgressPercent: 64 });
+  assert.equal(duringDownload.closed, 1);
+  assert.equal(store.GetAppDetails(id), downloading, "another unavailable reply must not replace the current details");
+  assert.equal(subscriptions.length, 0, "no immediate retry after an unavailable response");
+
+  const progress = Object.freeze({ ...details, eCloudStatus: 7, nCloudProgressPercent: 64 });
+  await poll(true);
+  const downloadRetry = subscriptions.shift();
+  assert.equal(downloadRetry?.appId, id, "bounded retry works without a new native event or readiness edge");
+  downloadRetry.callback(progress);
+  assert.equal(store.GetAppDetails(id), progress);
+  assert.ok(page(), "a fresh native download snapshot restores the row before the transfer finishes");
+
+  const synced = Object.freeze({ ...details, eCloudStatus: 3, nCloudProgressPercent: 0 });
+  store.AppDetailsChanged({ ...synced, bCloudAvailable: false, bCloudEnabledForApp: false });
+  assert.equal(page(), null);
+  await poll(true);
+  const afterUpload = subscriptions.shift();
+  assert.equal(afterUpload?.appId, id, "a new native snapshot can be checked after upload");
+  afterUpload.callback(synced);
+  assert.equal(store.GetAppDetails(id), synced);
+  assert.ok(page(), "redisplays from the native snapshot without changing readiness or remounting");
+
+  store.AppDetailsChanged(stale);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await poll(true);
+    const request = subscriptions.shift();
+    assert.equal(request?.appId, id);
+    request.callback(stale);
+  }
+  await poll(true);
+  assert.equal(subscriptions.length, 0, "do not poll native details indefinitely for one unavailable snapshot");
+
   await poll(false);
   store.AppDetailsChanged(stale);
   assert.equal(page(), null);
@@ -204,10 +247,11 @@ async function testReactivation({ window }, draw) {
   assert.equal(subscriptions.shift().closed, 1, "even a synchronous callback releases its handle");
   assert.equal(page(), null, "fresh native opt-out is respected");
   immediate = null;
-  for (const reason of ["account change", "timeout", "unmount"]) {
+  for (const reason of ["readiness loss", "account change", "timeout", "unmount"]) {
     await poll(false);
     await poll(true);
     const pending = subscriptions.shift();
+    if (reason === "readiness loss") await poll(false);
     if (reason === "account change") window.loginStore.accountName = "other";
     if (reason === "timeout") await tick(1500);
     if (reason === "unmount") owner.cleanup();
@@ -237,6 +281,7 @@ async function testInstalledColdAttach(factories, libraries) {
   const stockDesktop = vm.runInNewContext(`(${playbarSource.slice(
     playbarSource.indexOf("function Ot(ve)"), playbarSource.indexOf("function fe(ve)"))})`);
   const PagedSettings = () => null;
+  const cloudStates = { VZ: 0, WC: 1, s6: 2, os: 3, Wq: 4, Kh: 5, b6: 6, A1: 7, Am: 8, in: 9, bp: 10 };
   let globalCloud = true;
   const dialogs = [];
   const localWindow = {};
@@ -253,8 +298,7 @@ async function testInstalledColdAttach(factories, libraries) {
         ([method, kind]) => [method, (props, owner) => dialogs.push({ kind, props, owner })])),
       41230: { PA: (type) => ({ $$typeof: Symbol.for("react.memo"), type }) },
       16724: { R7: () => ({ ownerWindow: localWindow }) },
-      38850: { Z: "native-focusable" }, 76142: { Y_: Object.fromEntries(
-        ["VZ", "WC", "s6", "os", "Wq", "Kh", "bp", "b6", "A1", "Am", "in"].map((id) => [id, id])) },
+      38850: { Z: "native-focusable" }, 76142: { Y_: cloudStates },
       69385: { CloudSync: "native-icon" }, 47438: { he: "native-tooltip" },
       8658: { A: (...names) => names.filter(Boolean).join(" ") },
       7727: { we: (...args) => args.join(" ") }, 78999: { eJ: "native-clickable" },
@@ -310,7 +354,8 @@ async function testInstalledColdAttach(factories, libraries) {
   assert.equal(jsx.jsx, installedJsx, "restoring a post-attach snapshot does not stack adapters");
 
   const onFocus = () => {};
-  const playbarProps = (state, extra) => ({ details: { ...details, eCloudStatus: state, ...extra }, overview: shortcut, onFocus });
+  const playbarProps = (state, extra) => ({ overview: shortcut, onFocus,
+    details: Object.freeze({ ...details, eCloudStatus: cloudStates[state], ...extra }) });
   const stockContent = nativeJsx(stockShortcut, { appId: details.unAppID });
   const shortcutPage = Object.freeze({ route: shortcutRoute(), link: shortcutRoute(appid), content: stockContent });
   const otherPage = Object.freeze({ route: "/controller", content: nativeJsx("div", {}) });
@@ -379,8 +424,28 @@ async function testInstalledColdAttach(factories, libraries) {
     assert.equal(dialog.props.appid, details.unAppID);
     dialog.props.onOK();
   }
-  const progress = draw(gpFrame, jsx.jsx(stockGamepad, playbarProps("A1")));
-  assert.equal(progress.props.children[1].props.children[1].props.children, "#AppDetails_CloudStatus_DownloadingPercent 72");
+  for (const [state, percent, label] of [
+    ["Wq", undefined, "Checking"],
+    ["A1", 32, "DownloadingPercent 32"],
+    ["A1", 72, "DownloadingPercent 72"],
+    ["b6", 83, "UploadingPercent 83"],
+    ["os", undefined, "Synchronized"],
+  ]) {
+    const props = playbarProps(state, { nCloudProgressPercent: percent });
+    const gp = jsx.jsx(stockGamepad, props, gamepad.key), desk = jsx.jsx(stockDesktop, props);
+    assert.equal(gp.type, gamepad.type, "native updates don't remount the readiness adapter");
+    assert.equal(desk.type, desktop.type);
+    assert.equal(gp.props.details, props.details);
+    assert.equal(desk.props.details, props.details);
+    const row = draw(gpFrame, gp);
+    const [slot] = draw(deskFrame, desk).props.children;
+    const status = slot.type(slot.props);
+    const expected = "#AppDetails_CloudStatus_" + label;
+    assert.equal(row.props.children[1].props.children[1].props.children, expected);
+    assert.equal(status.props.children, expected);
+    assert.equal(row.props.focusable, false);
+    assert.equal(status.props.on_click, undefined);
+  }
   for (const [frame, type] of [[gpFrame, stockGamepad], [deskFrame, stockDesktop]]) {
     for (const flag of ["bCloudEnabledForApp", "bCloudEnabledForAccount", "bHasAnyLocalContent"]) {
       assert.equal(draw(frame, jsx.jsx(type, playbarProps("in", { [flag]: false }))), null);
@@ -419,7 +484,10 @@ async function testInstalledColdAttach(factories, libraries) {
   assert.equal(tasks.size, 0);
 
   window.appDetailsStore.AppDetailsChanged(details);
-  await testReactivation(live, (owner, props) => draw(owner, jsx.jsx(stockDesktop, props)));
+  await testReactivation(live, (owner, props) => {
+    const slot = draw(owner, jsx.jsx(stockDesktop, props))?.props.children[0];
+    return slot ? slot.type(slot.props) : null;
+  });
 
   for (const kind of ["different-build", "patched-jsx", "frozen-jsx", "sealed-jsx", "csp", "unloaded-chunk"]) {
     const other = setup(kind === "csp" ? { codeGeneration: { strings: false } } : undefined);

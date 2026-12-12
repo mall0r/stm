@@ -25,20 +25,33 @@ extern std::atomic<uint64_t> g_rateLimitHits;
 extern std::atomic<uint64_t> g_uploadInFlightCapBytes;
 
 // A synchronous native Cloud RPC has one network budget, shared by metadata
-// requests, redirects and retries. No limit is inherited by blob workers.
+// requests, redirects and retries. Workers do not inherit this thread-local scope.
 class ProviderDeadline {
+public:
+    using WaitPump = void (*)() noexcept;
+    static constexpr auto kWaitPulse = std::chrono::milliseconds(5);
+
+private:
     using Clock = std::chrono::steady_clock;
     using Millis = std::chrono::milliseconds;
     inline static thread_local Clock::time_point end_ = Clock::time_point::max();
+    inline static thread_local WaitPump pump_ = nullptr;
     Clock::time_point previous_ = end_;
+    WaitPump previousPump_ = pump_;
+
 public:
-    explicit ProviderDeadline(Millis budget) noexcept {
+    explicit ProviderDeadline(Millis budget, WaitPump pump = nullptr) noexcept {
         const auto end = Clock::now() + budget;
         if (end < end_) end_ = end;
+        pump_ = pump;
     }
-    ~ProviderDeadline() { end_ = previous_; }
+    ~ProviderDeadline() { end_ = previous_; pump_ = previousPump_; }
     ProviderDeadline(const ProviderDeadline&) = delete;
     ProviderDeadline& operator=(const ProviderDeadline&) = delete;
+
+    static bool HasWaitPump() noexcept { return pump_ != nullptr; }
+    static void PulseWait() noexcept { if (pump_) pump_(); }
+    static void SleepFor(Millis wait);
 
     static Millis Limit(Millis requested) noexcept {
         if (end_ == Clock::time_point::max()) return requested;

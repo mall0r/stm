@@ -18,10 +18,15 @@ struct Session {
 };
 
 // Called inline on the Steam engine dispatcher. Other threads request a sample
-// from a subsequent engine frame; they never follow Steam pointers themselves.
+// from the owner; they never follow Steam pointers themselves.
 // prepareApp is a coalescing hint to construct a missing rule on the owner;
 // callers still check that their specific rule was actually published.
 Session Read(uintptr_t base, uint32_t prepareApp = 0) noexcept;
 bool Current(uintptr_t base, Session session) noexcept;
+
+// Only the engine owner can service pending account reads during a native
+// shortcut wait. Cold rule construction remains queued for a normal frame.
+using WaitPump = void (*)() noexcept;
+WaitPump GetOwnerWaitPump() noexcept;
 
 } // namespace NativeShortcutAccount

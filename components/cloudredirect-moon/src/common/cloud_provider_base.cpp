@@ -70,6 +70,18 @@ bool CloudProviderBase::ParsePath(const std::string& path,
 
 // ── Provider request pacing ────────────────────────────────────────────────
 
+void ProviderDeadline::SleepFor(Millis wait) {
+    if (!HasWaitPump()) {
+        std::this_thread::sleep_for(wait);
+        return;
+    }
+    const auto until = Clock::now() + wait;
+    for (auto now = Clock::now(); now < until; now = Clock::now()) {
+        PulseWait();
+        std::this_thread::sleep_until((std::min)(until, now + kWaitPulse));
+    }
+}
+
 uint64_t CloudProviderBase::QuotaWaitMs() const noexcept {
     const auto blockedUntil = m_quotaBlockedUntilMs.load(std::memory_order_relaxed);
     const auto now = SteadyNowMs();
@@ -86,7 +98,7 @@ bool CloudProviderBase::StartApiCall() {
         if (last && now < next) {
             const auto wait = milliseconds(next - now);
             if (ProviderDeadline::Limit(wait) < wait) return false;
-            std::this_thread::sleep_for(wait);
+            ProviderDeadline::SleepFor(wait);
             continue;
         }
         // Claim the slot at dispatch, not before sleeping. Workers waking
@@ -229,8 +241,23 @@ std::string CloudProviderBase::GetAccessToken() {
     }
 
     if (m_refreshing) {
-        if (!m_refreshCv.wait_for(lock, ProviderDeadline::Limit(std::chrono::seconds(30)),
-                                   [this] { return !m_refreshing; })) {
+        const auto wait = ProviderDeadline::Limit(std::chrono::seconds(30));
+        const auto refreshed = [this] { return !m_refreshing; };
+        if (ProviderDeadline::HasWaitPump()) {
+            using std::chrono::steady_clock;
+            const auto until = steady_clock::now() + wait;
+            while (!refreshed()) {
+                const auto now = steady_clock::now();
+                if (now >= until) break;
+                lock.unlock();
+                ProviderDeadline::PulseWait();
+                lock.lock();
+                m_refreshCv.wait_until(lock, (std::min)(until, now + ProviderDeadline::kWaitPulse), refreshed);
+            }
+        } else {
+            m_refreshCv.wait_for(lock, wait, refreshed);
+        }
+        if (!refreshed()) {
             LOG("%s GetAccessToken: timed out waiting for in-flight refresh", LogTag());
             return {};
         }
@@ -317,7 +344,7 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
             if (ProviderDeadline::Limit(std::chrono::milliseconds(delayMs)).count() < delayMs) return lastResp;
             LOG("%s Backoff %s %s: attempt %d, waiting %dms",
                 LogTag(), method, path.c_str(), attempt + 1, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            ProviderDeadline::SleepFor(std::chrono::milliseconds(delayMs));
         }
         auto token = GetAccessToken();
         if (token.empty()) {

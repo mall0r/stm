@@ -290,6 +290,73 @@ static void TestShortcutBlobs() {
           "a quota response on upload stops other PUTs during cooldown");
 }
 
+static void TestShortcutCandidateListing() {
+    const std::string prefix = "77/4026531841/blobs/";
+    const std::string alias = ".stm-shortcut-cloud/77/4026531841/";
+    const std::string sha(40, 'a');
+    struct Node { std::string id, name, parent; bool dir = true; };
+    const std::vector<Node> tree{
+        {"history", "old-versions", "blobroot"}, {"old-blob", sha, "history", false},
+        {"current-dir", "slot.sav", "blobroot"}, {"current-blob", sha, "current-dir", false},
+        {"alias", ".stm-shortcut-cloud", "blobroot"}, {"uid", "77", "alias"},
+        {"game", "4026531841", "uid"}, {"legacy-dir", "portable.sav", "game"},
+        {"legacy-blob", sha, "legacy-dir", false},
+    };
+    DriveTestProvider drive({});
+    int historyQueries = 0;
+    bool allowHistory = true, slotAttached = true, failSlotLookup = false;
+    drive.Transport().handle = [&](const char* method, const std::string& url, const std::string&) -> HttpResp {
+        if (std::strcmp(method, "GET") != 0) return HttpResp{500};
+        const auto query = [&](const std::string& needle) {
+            return url.find(HttpUtil::UrlEncode(needle)) != url.npos;
+        };
+        for (const auto& [name, id] : std::vector<std::pair<std::string, std::string>>{
+            {"CloudRedirect", "root"}, {"77", "account"}, {"4026531841", "app"}, {"blobs", "blobroot"}}) {
+            if (query("name='" + name + "'")) return HttpResp{200, "{\"files\":[{\"id\":\"" + id + "\"}]}"};
+        }
+        if (query("'history' in parents")) {
+            ++historyQueries;
+            if (!allowHistory) return HttpResp{503};
+        }
+        if (failSlotLookup && query("'current-dir' in parents")) return HttpResp{503};
+        auto json = Json::Object();
+        auto children = Json::Array();
+        for (const auto& node : tree) {
+            if (!query("'" + node.parent + "' in parents") || (!slotAttached && node.id == "current-dir")) continue;
+            auto file = Json::Object();
+            file.objVal["id"] = Json::String(node.id);
+            file.objVal["name"] = Json::String(node.name);
+            file.objVal["mimeType"] = Json::String(node.dir ? "application/vnd.google-apps.folder" : "application/octet-stream");
+            auto parents = Json::Array();
+            parents.arrVal.push_back(Json::String(node.parent));
+            file.objVal["parents"] = std::move(parents);
+            if (!node.dir) file.objVal["size"] = Json::String("3");
+            children.arrVal.push_back(std::move(file));
+        }
+        json.objVal["files"] = std::move(children);
+        return HttpResp{200, Json::Stringify(json)};
+    };
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    CHECK(drive.ListChecked(prefix, files, &complete) && complete && files.size() == 3 && historyQueries > 0,
+          "ordinary listing still includes historical blobs and warms their folder IDs");
+    const int before = historyQueries;
+    allowHistory = false;
+    const auto slot = prefix + "slot.sav/" + sha;
+    const auto legacy = prefix + alias + "portable.sav/" + sha;
+    const std::vector<std::string> paths{slot, prefix + "portable.sav/" + sha, legacy};
+    CHECK(drive.ListCheckedPaths(prefix, paths, files) && files.size() == 2 &&
+          files.front().path == slot && files.back().path == legacy && historyQueries == before,
+          "commit checks only exact live CAS paths, including legacy alternatives, not historical folders");
+    slotAttached = false;
+    CHECK(drive.ListCheckedPaths(prefix, paths, files) && files.size() == 1 && files.front().path == legacy,
+          "warm IDs cannot verify a blob whose parent was detached");
+    slotAttached = true;
+    failSlotLookup = true;
+    CHECK(!drive.ListCheckedPaths(prefix, paths, files) && files.empty(),
+          "an error in a required branch cannot authorize publication");
+}
+
 static void TestColdShortcutUpload() {
     const std::string prefix = "77/4026531841/blobs/profiles/";
     const std::string sha(40, 'a');
@@ -464,6 +531,7 @@ int main() {
     TestOAuthClientBinding();
     TestStateReads();
     TestShortcutBlobs();
+    TestShortcutCandidateListing();
     TestColdShortcutUpload();
     TestResumableQuota();
     fs::remove_all(cacheRoot, ec);

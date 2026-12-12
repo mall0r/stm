@@ -12,12 +12,35 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 using namespace std::chrono_literals;
 using namespace CloudStorage;
 
 static void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+static void check_transport(const char* host) {
+    auto transport = CreateHttpTransport("[Test]");
+    check(transport->Init(), "initialize transport");
+    TransportOptions opts;
+    opts.allowInsecureHttp = true;
+    transport->SetOptions(opts);
+
+    const auto redirected = transport->AuthenticatedGetWithRedirect(host, "/transport/auth", "Authorization: Bearer fixture-only");
+    check(redirected.status == 200 && redirected.body == "redirected", "follow redirects without Authorization");
+    const auto noFollow = transport->Request("GET", host, "/transport/redirect", {}, {});
+    check(noFollow.status == 302 && noFollow.location.ends_with("/transport/data"), "restore redirect and header capture options");
+
+    // The fake endpoint only replies once both requests are outstanding.
+    HttpUtil::HttpResp a, b;
+    {
+        std::jthread first([&] { a = transport->Request("GET", host, "/transport/a", {}, {}); });
+        std::jthread second([&] { b = transport->Request("GET", host, "/transport/b", {}, {}); });
+    }
+    check(a.status == 200 && a.body == "/transport/a" && b.status == 200 && b.body == "/transport/b",
+          "parallel requests on one transport must have independent handles and buffers");
 }
 
 static void roundtrip() {
@@ -59,8 +82,9 @@ static void roundtrip() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 3) return 1;
     try {
+        check_transport(argv[2]);
         auto provider = std::make_unique<S3Provider>();
         check(provider->Init(std::string(argv[1]) + "/s3.json"), "initialize S3 provider");
         CloudStorage::Init(argv[1], std::move(provider));

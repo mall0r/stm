@@ -2,15 +2,18 @@
 #include "cloud_provider_base.h"
 #include "log.h"
 
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 static constexpr size_t kMaxResponseSize = 64 * 1024 * 1024;
@@ -33,6 +36,7 @@ typedef int CURLoption;
 #define CURLOPT_USERAGENT      10018
 #define CURLOPT_FOLLOWLOCATION 52
 #define CURLOPT_MAXREDIRS      68
+#define CURLOPT_NOSIGNAL       99
 #define CURLOPT_HEADERFUNCTION 20079
 #define CURLOPT_HEADERDATA     10029
 #define CURLOPT_SSL_VERIFYPEER 64
@@ -46,6 +50,7 @@ typedef CURLcode (*curl_easy_setopt_fn)(CURL*, CURLoption, ...);
 typedef CURLcode (*curl_easy_perform_fn)(CURL*);
 typedef CURLcode (*curl_easy_getinfo_fn)(CURL*, int, ...);
 typedef void (*curl_easy_cleanup_fn)(CURL*);
+typedef void (*curl_easy_reset_fn)(CURL*);
 typedef struct curl_slist* (*curl_slist_append_fn)(struct curl_slist*, const char*);
 typedef void (*curl_slist_free_all_fn)(struct curl_slist*);
 
@@ -59,6 +64,7 @@ struct CurlAPI {
     curl_easy_perform_fn easy_perform = nullptr;
     curl_easy_getinfo_fn easy_getinfo = nullptr;
     curl_easy_cleanup_fn easy_cleanup = nullptr;
+    curl_easy_reset_fn easy_reset = nullptr;
     curl_slist_append_fn slist_append = nullptr;
     curl_slist_free_all_fn slist_free_all = nullptr;
 };
@@ -113,16 +119,21 @@ static bool InitCurl() {
     g_curl.easy_perform = (curl_easy_perform_fn)dlsym(g_curl.handle, "curl_easy_perform");
     g_curl.easy_getinfo = (curl_easy_getinfo_fn)dlsym(g_curl.handle, "curl_easy_getinfo");
     g_curl.easy_cleanup = (curl_easy_cleanup_fn)dlsym(g_curl.handle, "curl_easy_cleanup");
+    g_curl.easy_reset   = (curl_easy_reset_fn)dlsym(g_curl.handle, "curl_easy_reset");
     g_curl.slist_append = (curl_slist_append_fn)dlsym(g_curl.handle, "curl_slist_append");
     g_curl.slist_free_all = (curl_slist_free_all_fn)dlsym(g_curl.handle, "curl_slist_free_all");
 
     if (!g_curl.easy_init || !g_curl.easy_setopt || !g_curl.easy_perform ||
-        !g_curl.easy_getinfo || !g_curl.easy_cleanup) {
+        !g_curl.easy_getinfo || !g_curl.easy_cleanup ||
+        !g_curl.slist_append || !g_curl.slist_free_all) {
         LOG("[HTTP] libcurl missing required symbols");
         dlclose(g_curl.handle);
         g_curl.handle = nullptr;
         return false;
     }
+
+    if (!g_curl.easy_reset)
+        LOG("[HTTP] curl_easy_reset unavailable; using one-shot handles");
 
     // Explicit global init (once, under the mutex) -- required before any
     // curl_easy_init and must not be left to libcurl's non-thread-safe lazy path.
@@ -136,16 +147,64 @@ static bool InitCurl() {
     return true;
 }
 
-static size_t WriteCallback(const char* data, size_t size, size_t nmemb, std::string* out) {
+namespace {
+struct CurlHandleCleanup {
+    void operator()(CURL* curl) const {
+        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
+        g_curl.easy_cleanup(curl);
+    }
+};
+using CurlHandle = std::unique_ptr<CURL, CurlHandleCleanup>;
+
+class CurlHandlePool {
+public:
+    CurlHandle Checkout() {
+        if (g_curl.easy_reset) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_idleCount) return std::move(m_idle[--m_idleCount]);
+        }
+        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
+        return CurlHandle(g_curl.easy_init());
+    }
+
+    void Checkin(CurlHandle curl) {
+        if (!g_curl.easy_reset) return;
+        // Drop borrowed pointers and request options before publishing the handle,
+        // keeping libcurl's connection, DNS and TLS session caches.
+        g_curl.easy_reset(curl.get());
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_idleCount < m_idle.size()) m_idle[m_idleCount++] = std::move(curl);
+    }
+
+    void Clear() {
+        // Destroy idle handles outside the pool lock.
+        decltype(m_idle) idle;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            idle.swap(m_idle);
+            m_idleCount = 0;
+        }
+    }
+
+private:
+    std::mutex m_mutex;
+    // LIFO favors recently used connections. The cap is on idle handles only.
+    std::array<CurlHandle, 4> m_idle{};
+    size_t m_idleCount = 0;
+};
+}  // namespace
+
+static size_t WriteCallback(char* data, size_t size, size_t nmemb, void* userdata) {
+    auto* out = static_cast<std::string*>(userdata);
     size_t total = size * nmemb;
     if (out->size() + total > kMaxResponseSize) return 0;
     out->append(data, total);
     return total;
 }
 
-static size_t HeaderCallback(const char* data, size_t size, size_t nmemb, std::string* out) {
+static size_t HeaderCallback(char* data, size_t size, size_t nmemb, void* userdata) {
     size_t total = size * nmemb;
-    out->append(data, total);
+    static_cast<std::string*>(userdata)->append(data, total);
     return total;
 }
 
@@ -181,13 +240,11 @@ static void ParseHeaders(const std::string& raw, std::map<std::string, std::stri
     }
 }
 
-static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
-                                       const std::string& url, const std::string& body,
-                                       const std::vector<std::string>& hdrs,
-                                       long timeout, bool captureHeaders,
-                                       std::string* outLocation,
-                                       bool followRedirects = false,
-                                       const TransportOptions* opts = nullptr) {
+static HttpUtil::HttpResp CurlRequest(CurlHandlePool& handles, const char* logTag, const char* method,
+                                     const std::string& url, const std::string& body,
+                                     const std::vector<std::string>& hdrs, long timeout,
+                                     bool captureHeaders, std::string* outLocation,
+                                     bool followRedirects, const TransportOptions& opts) {
     HttpUtil::HttpResp resp;
 
     if (!InitCurl()) {
@@ -195,8 +252,7 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
         return resp;
     }
 
-    bool allowHttp = opts && opts->allowInsecureHttp;
-    if (url.substr(0, 8) != "https://" && !(allowHttp && url.substr(0, 7) == "http://")) {
+    if (url.substr(0, 8) != "https://" && !(opts.allowInsecureHttp && url.substr(0, 7) == "http://")) {
         LOG("%s BLOCKED non-HTTPS: %s", logTag, url.c_str());
         return resp;
     }
@@ -209,79 +265,104 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
         else safeUrl += c;
     }
 
-    const auto timeoutMs = ProviderDeadline::Limit(std::chrono::seconds(timeout)).count();
-    if (timeoutMs <= 0) return resp; // libcurl interprets zero as unlimited.
-    CURL* curl;
-    {
-        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
-        curl = g_curl.easy_init();
-    }
-    if (!curl) return resp;
+    if (ProviderDeadline::Limit(std::chrono::milliseconds(1)).count() == 0) return resp;
 
+    // Keep request-local buffers and headers alive until the handle is reset or destroyed.
     std::string responseBody;
     std::string responseHeaders;
-
-    g_curl.easy_setopt(curl, CURLOPT_URL, safeUrl.c_str());
-    g_curl.easy_setopt(curl, CURLOPT_WRITEFUNCTION, (void*)WriteCallback);
-    g_curl.easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    g_curl.easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
-    g_curl.easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    g_curl.easy_setopt(curl, CURLOPT_USERAGENT, "CloudRedirect/1.0");
-    // Follow redirects only on token-stripped requests (mirrors WinHTTP defaults).
-    g_curl.easy_setopt(curl, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
-    if (followRedirects)
-        g_curl.easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-
-    if (captureHeaders) {
-        g_curl.easy_setopt(curl, CURLOPT_HEADERFUNCTION, (void*)HeaderCallback);
-        g_curl.easy_setopt(curl, CURLOPT_HEADERDATA, &responseHeaders);
+    std::unique_ptr<curl_slist, curl_slist_free_all_fn> slist(nullptr, g_curl.slist_free_all);
+    for (const auto& h : hdrs) {
+        auto* head = g_curl.slist_append(slist.get(), h.c_str());
+        if (!head) {
+            LOG("%s curl_slist_append failed", logTag);
+            return resp;
+        }
+        if (!slist) slist.reset(head);
     }
+
+    auto curl = handles.Checkout();
+    if (!curl) return resp;
+    const auto setOpt = [&](CURLoption option, auto value) {
+        CURLcode res = g_curl.easy_setopt(curl.get(), option, value);
+        if (res != 0) LOG("%s curl_easy_setopt(%d) failed: %d", logTag, option, res);
+        return res == 0;
+    };
+
+    // Both fresh and reset handles start from libcurl defaults.
+    if (!setOpt(CURLOPT_URL, safeUrl.c_str()) ||
+        !setOpt(CURLOPT_WRITEFUNCTION, WriteCallback) ||
+        !setOpt(CURLOPT_WRITEDATA, static_cast<void*>(&responseBody)) ||
+        !setOpt(CURLOPT_CONNECTTIMEOUT, 5L) ||
+        !setOpt(CURLOPT_USERAGENT, "CloudRedirect/1.0")) return resp;
+
+    // Follow redirects only on token-stripped requests (mirrors WinHTTP defaults).
+    if (!setOpt(CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L) ||
+        (followRedirects && !setOpt(CURLOPT_MAXREDIRS, 10L))) return resp;
+
+    if (captureHeaders && (!setOpt(CURLOPT_HEADERFUNCTION, HeaderCallback) ||
+                           !setOpt(CURLOPT_HEADERDATA, static_cast<void*>(&responseHeaders)))) return resp;
 
     // TLS relaxation for self-hosted endpoints (self-signed / internal CA).
-    if (opts) {
-        if (opts->allowInsecureTls) {
-            g_curl.easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-            g_curl.easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-        } else if (!opts->caCertPath.empty()) {
-            g_curl.easy_setopt(curl, CURLOPT_CAINFO, opts->caCertPath.c_str());
-        }
+    if (opts.allowInsecureTls) {
+        if (!setOpt(CURLOPT_SSL_VERIFYPEER, 0L) || !setOpt(CURLOPT_SSL_VERIFYHOST, 0L)) return resp;
+    } else if (!opts.caCertPath.empty() && !setOpt(CURLOPT_CAINFO, opts.caCertPath.c_str())) {
+        return resp;
     }
 
-    if (strcmp(method, "GET") != 0)
-        g_curl.easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
+    if (strcmp(method, "GET") != 0 && !setOpt(CURLOPT_CUSTOMREQUEST, method)) return resp;
 
     // Without NOBODY, HEAD blocks waiting for a body until the timeout fires.
-    if (strcmp(method, "HEAD") == 0)
-        g_curl.easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    if (strcmp(method, "HEAD") == 0 && !setOpt(CURLOPT_NOBODY, 1L)) return resp;
 
-    if (!body.empty()) {
-        g_curl.easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-        g_curl.easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
+    if (!body.empty() && (!setOpt(CURLOPT_POSTFIELDS, body.c_str()) ||
+                          !setOpt(CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size())))) return resp;
+    if (slist && !setOpt(CURLOPT_HTTPHEADER, slist.get())) return resp;
+
+    const bool pump = ProviderDeadline::HasWaitPump();
+    // Do not use libcurl's process-wide signal handling in the worker.
+    if (pump && !setOpt(CURLOPT_NOSIGNAL, 1L)) return resp;
+
+    // Charge setup and worker scheduling to the original deadline. A zero
+    // timeout would mean no limit to libcurl.
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    const auto budget = ProviderDeadline::Limit(seconds(timeout));
+    if (budget <= milliseconds::zero()) return resp;
+    const auto perform = [handle = curl.get()](milliseconds remaining) {
+        constexpr CURLcode timedOut = 28; // CURLE_OPERATION_TIMEDOUT
+        if (remaining <= milliseconds::zero()) return timedOut;
+        if (const auto rc = g_curl.easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(remaining.count())); rc != 0)
+            return rc;
+        return g_curl.easy_perform(handle);
+    };
+
+    CURLcode res;
+    if (!pump) {
+        res = perform(budget);
+    } else {
+        // Only the worker touches the checked-out handle until get() joins it.
+        // The owner retains the buffers and services account reads, not engine IPC.
+        try {
+            auto transfer = std::async(std::launch::async, [perform, end = start + budget] {
+                return perform(duration_cast<milliseconds>(end - steady_clock::now()));
+            });
+            while (transfer.wait_for(ProviderDeadline::kWaitPulse) != std::future_status::ready)
+                ProviderDeadline::PulseWait();
+            ProviderDeadline::PulseWait();
+            res = transfer.get();
+        } catch (const std::exception& e) {
+            LOG("%s curl worker failed: %s", logTag, e.what());
+            return resp;
+        }
     }
-
-    struct curl_slist* slist = nullptr;
-    if (g_curl.slist_append) {
-        for (const auto& h : hdrs)
-            slist = g_curl.slist_append(slist, h.c_str());
-        if (slist)
-            g_curl.easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
-    }
-
-    CURLcode res = g_curl.easy_perform(curl);
-
-    long httpCode = 0;
-    g_curl.easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-
-    if (slist && g_curl.slist_free_all) g_curl.slist_free_all(slist);
-    {
-        std::lock_guard<std::mutex> lock(g_curlHandleMutex);
-        g_curl.easy_cleanup(curl);
-    }
-
     if (res != 0) {
         LOG("%s curl failed: %d (%s %s)", logTag, res, method, url.c_str());
         return resp;
     }
+
+    long httpCode = 0;
+    if (g_curl.easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &httpCode) != 0) return resp;
+    handles.Checkin(std::move(curl));
 
     resp.status = (int)httpCode;
     resp.body = std::move(responseBody);
@@ -301,23 +382,27 @@ public:
     explicit DlopenCurlTransport(const char* logTag) : m_logTag(logTag) {}
 
     bool Init() override { return InitCurl(); }
-    void Shutdown() override {}
+    void Shutdown() override { m_handles.Clear(); }
     bool IsReady() const override { return g_curl.handle != nullptr; }
-    void SetOptions(const TransportOptions& opts) override { m_opts = opts; }
+    void SetOptions(const TransportOptions& opts) override {
+        // Applied before requests; don't carry idle connections across TLS policy changes.
+        m_handles.Clear();
+        m_opts = opts;
+    }
 
     HttpUtil::HttpResp Request(const char* method, const char* host,
                                const std::string& path, const std::string& body,
                                const std::vector<std::string>& headers) override {
         std::string url = Scheme() + host + path;
-        return CurlRequest(m_logTag, method, url, body, headers, 30L, true, nullptr,
-                           false, &m_opts);
+        return CurlRequest(m_handles, m_logTag, method, url, body, headers, 30L, true, nullptr,
+                           false, m_opts);
     }
 
     HttpUtil::HttpResp RequestUrl(const char* method, const std::string& fullUrl,
                                    const std::string& body,
                                    const std::vector<std::string>& headers) override {
-        return CurlRequest(m_logTag, method, fullUrl, body, headers, 60L, true, nullptr,
-                           false, &m_opts);
+        return CurlRequest(m_handles, m_logTag, method, fullUrl, body, headers, 60L, true, nullptr,
+                           false, m_opts);
     }
 
     HttpUtil::HttpResp AuthenticatedGetWithRedirect(const std::string& host,
@@ -326,11 +411,11 @@ public:
         std::string url = Scheme() + host + path;
         std::vector<std::string> hdrs = {authHeader};
         std::string location;
-        auto resp = CurlRequest(m_logTag, "GET", url, {}, hdrs, 30L, true, &location,
-                                false, &m_opts);
+        auto resp = CurlRequest(m_handles, m_logTag, "GET", url, {}, hdrs, 30L, true, &location,
+                                false, m_opts);
         if (resp.status >= 300 && resp.status < 400 && !location.empty())
-            return CurlRequest(m_logTag, "GET", location, {}, {}, 60L, false, nullptr,
-                               /*followRedirects=*/true, &m_opts);
+            return CurlRequest(m_handles, m_logTag, "GET", location, {}, {}, 60L, false, nullptr,
+                               /*followRedirects=*/true, m_opts);
         return resp;
     }
 
@@ -342,6 +427,7 @@ private:
         return m_opts.allowInsecureHttp ? "http://" : "https://";
     }
     TransportOptions m_opts;
+    CurlHandlePool m_handles;
 };
 
 std::unique_ptr<IHttpTransport> CreateHttpTransport(const char* logTag) {

@@ -36,8 +36,8 @@ constinit std::atomic<pid_t> g_owner{};
 thread_local bool t_dispatcher = false;
 constinit std::atomic<const char*> g_state{"no engine frame"};
 
-// Only the engine thread samples native state. Readers outside that frame
-// must see a response to their own ticket, not merely a recent heartbeat.
+// Only the engine thread samples native state. Off-thread readers must see
+// a response to their own ticket, not merely a recent heartbeat.
 constinit std::atomic<uint64_t> g_request{}, g_serviced{}, g_session{};
 uint32_t g_handle = 0;
 
@@ -90,6 +90,17 @@ void Reply(uintptr_t base, void* engine) noexcept {
     const auto session = Sample(base, engine);
     if (const auto app = g_prepareApp.exchange(0, std::memory_order_acq_rel); app && session.Account() && g_prepare)
         g_prepare(app);
+    g_serviced.store(ticket, std::memory_order_release);
+}
+
+void PumpPendingReads() noexcept {
+    if (!t_dispatcher) return;
+    const auto base = g_base.load(std::memory_order_acquire);
+    if (base <= kStopped) return;
+    const auto ticket = g_request.load(std::memory_order_acquire);
+    if (ticket <= g_serviced.load(std::memory_order_relaxed)) return;
+    Sample(base, reinterpret_cast<void*>(Load(base + kEngineSingleton)));
+    // An account reply is not rule publication. Leave g_prepareApp for RunFrame.
     g_serviced.store(ticket, std::memory_order_release);
 }
 
@@ -162,6 +173,7 @@ Session Read(uintptr_t base, uint32_t prepareApp) noexcept {
             if (g_base.load(std::memory_order_acquire) != base || steady_clock::now() >= deadline) return {};
             usleep(500);
         }
+        if (steady_clock::now() >= deadline) return {};
         result.token = g_session.load(std::memory_order_acquire);
     }
     return Current(base, result) ? result : Session{};
@@ -172,6 +184,10 @@ bool Current(uintptr_t base, Session session) noexcept {
            g_session.load(std::memory_order_acquire) == session.token;
 }
 
+WaitPump GetOwnerWaitPump() noexcept {
+    return t_dispatcher && g_base.load(std::memory_order_acquire) > kStopped ? PumpPendingReads : nullptr;
+}
+
 } // namespace NativeShortcutAccount
 #else
 namespace NativeShortcutAccount {
@@ -180,5 +196,6 @@ bool Install(uintptr_t, void (*)(uint32_t) noexcept) noexcept { return false; }
 void Stop() noexcept {}
 Session Read(uintptr_t, uint32_t) noexcept { return {}; }
 bool Current(uintptr_t, Session) noexcept { return false; }
+WaitPump GetOwnerWaitPump() noexcept { return nullptr; }
 } // namespace NativeShortcutAccount
 #endif

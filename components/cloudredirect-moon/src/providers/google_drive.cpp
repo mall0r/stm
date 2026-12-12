@@ -605,13 +605,15 @@ static constexpr int MAX_RECURSION_DEPTH = 32;
 // deadline. Batch parent queries instead of issuing a serial GET per folder.
 // Cached IDs are prefetch hints only: rebuild paths from live parent links,
 // starting at the freshly resolved blobs folder, ignoring detached subtrees.
-bool GoogleDriveProvider::ListShortcutBlobs(const std::string& root, std::vector<RemoteFile>& out) {
-    std::unordered_map<std::string, std::vector<std::string>> hints;
+bool GoogleDriveProvider::ListShortcutBlobs(const std::string& root, std::vector<RemoteFile>& out,
+                                             const std::unordered_set<std::string>* wanted) {
+    struct CachedChild { std::string id, name; };
+    std::unordered_map<std::string, std::vector<CachedChild>> hints;
     {
         std::lock_guard lock(m_folderMtx);
         for (const auto& [key, id] : m_folders) {
             const auto slash = key.find('/');
-            if (slash != key.npos) hints[key.substr(0, slash)].push_back(id);
+            if (slash != key.npos) hints[key.substr(0, slash)].push_back({id, key.substr(slash + 1)});
         }
     }
     struct Folder { std::string id, path; int depth; };
@@ -623,14 +625,25 @@ bool GoogleDriveProvider::ListShortcutBlobs(const std::string& root, std::vector
         const auto folder = queue[i];
         if (folder.depth >= MAX_RECURSION_DEPTH) return false;
         if (!listed.contains(folder.id)) {
-            std::vector<std::string> parents;
-            auto add = [&](const std::string& id) {
-                if (parents.size() < maxParents && listed.try_emplace(id).second) parents.push_back(id);
+            std::vector<Folder> batch;
+            batch.reserve(maxParents);
+            const auto add = [&](const Folder& f) {
+                if (batch.size() < maxParents && f.depth < MAX_RECURSION_DEPTH &&
+                    listed.try_emplace(f.id).second) batch.push_back(f);
             };
-            for (size_t k = i; k < queue.size() && parents.size() < maxParents; ++k) add(queue[k].id);
-            for (size_t k = 0; k < parents.size() && parents.size() < maxParents; ++k) {
-                for (const auto& child : hints[parents[k]]) add(child);
+            for (size_t k = i; k < queue.size() && batch.size() < maxParents; ++k) add(queue[k]);
+            for (size_t k = 0; k < batch.size() && batch.size() < maxParents; ++k) {
+                const auto known = hints.find(batch[k].id);
+                if (known == hints.end()) continue;
+                for (const auto& child : known->second) {
+                    if (batch.size() == maxParents) break;
+                    auto path = batch[k].path + child.name + '/';
+                    if (!wanted || wanted->contains(path)) add({child.id, std::move(path), batch[k].depth + 1});
+                }
             }
+            std::vector<std::string> parents;
+            parents.reserve(batch.size());
+            for (auto& f : batch) parents.push_back(std::move(f.id));
             std::vector<DriveFileInfo> children;
             if (!ListChildren(parents, false, children)) return false;
             for (auto& child : children) listed.at(child.parent).push_back(std::move(child));
@@ -639,10 +652,13 @@ bool GoogleDriveProvider::ListShortcutBlobs(const std::string& root, std::vector
         for (auto& item : listed.at(folder.id)) {
             if (item.name.find('/') != item.name.npos || !names.insert(item.name).second) return false;
             auto path = folder.path + item.name;
+            if (item.isFolder) path += '/';
+            // Old game versions kept for recovery aren't part of this commit.
+            if (wanted && !wanted->contains(path)) continue;
             if (item.isFolder) {
                 if (!visited.insert(item.id).second) return false;
                 CacheFolderChild(folder.id, item.name, item.id);
-                queue.push_back({item.id, path + '/', folder.depth + 1});
+                queue.push_back({item.id, std::move(path), folder.depth + 1});
             } else {
                 if (item.size < 0) return false;
                 out.push_back({item.id, std::move(path), item.modifiedTime, item.size});
@@ -981,7 +997,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
         if (attempt > 0) {
             const auto delay = std::chrono::seconds(attempt * 2);
             if (ProviderDeadline::Limit(delay) < delay) return UploadStatus::Error;
-            std::this_thread::sleep_for(delay);
+            ProviderDeadline::SleepFor(delay);
         }
         if (!StartApiCall()) return UploadStatus::Error;
         dataResp = RequestUrl("PUT", sessionUrl, dataBody, dataHdrs);
@@ -1566,6 +1582,32 @@ bool GoogleDriveProvider::ListAppIdsCached(uint32_t accountId, const std::string
 
 bool GoogleDriveProvider::ListChecked(const std::string& prefix, std::vector<FileInfo>& result,
                                        bool* outComplete) {
+    return ListCheckedImpl(prefix, result, outComplete, nullptr);
+}
+
+bool GoogleDriveProvider::ListCheckedPaths(const std::string& prefix, const std::vector<std::string>& paths,
+                                           std::vector<FileInfo>& result) {
+    uint32_t account, app;
+    std::string rest;
+    if (!ParsePath(prefix, account, app, rest) || !ShortcutSaveKey::IsShortcut(app) || rest != "blobs/")
+        return ICloudProvider::ListCheckedPaths(prefix, paths, result);
+    std::unordered_set<std::string> wanted;
+    for (const auto& path : paths) {
+        if (!path.starts_with(prefix) || path.size() == prefix.size() || path.back() == '/') {
+            result.clear();
+            return false;
+        }
+        const std::string_view relative = std::string_view(path).substr(prefix.size());
+        wanted.emplace(relative);
+        for (auto slash = relative.find('/'); slash != relative.npos; slash = relative.find('/', slash + 1))
+            wanted.emplace(relative.substr(0, slash + 1));
+    }
+    bool complete = false;
+    return ListCheckedImpl(prefix, result, &complete, &wanted) && complete;
+}
+
+bool GoogleDriveProvider::ListCheckedImpl(const std::string& prefix, std::vector<FileInfo>& result,
+                                           bool* outComplete, const std::unordered_set<std::string>* wanted) {
     result.clear();
     if (outComplete) *outComplete = false;
 
@@ -1655,7 +1697,7 @@ bool GoogleDriveProvider::ListChecked(const std::string& prefix, std::vector<Fil
     std::vector<RemoteFile> remoteFiles;
     bool recursiveComplete = true;
     if (ShortcutSaveKey::IsShortcut(appId) && pathPrefix == "blobs/") {
-        if (!ListShortcutBlobs(listRoot, remoteFiles)) return false;
+        if (!ListShortcutBlobs(listRoot, remoteFiles, wanted)) return false;
     } else if (!ListRecursive(listRoot, "", remoteFiles, &recursiveComplete)) {
         return false;
     }

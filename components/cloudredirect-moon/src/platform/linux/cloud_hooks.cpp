@@ -1,6 +1,7 @@
 #include "cloud_hooks.h"
 #include "cloud_intercept.h"
 #include "app_sync_settings.h"
+#include "native_shortcut_account.h"
 #include "native_shortcut_cloud.h"
 #include "native_shortcut_paths.h"
 #include "shortcut_cloud_routing.h"
@@ -899,7 +900,7 @@ static int HandleShortcutReply(Shortcut shortcut, const char* method, const uint
     if (ShortcutCloudRouting::Select(shortcut, grant.token != 0) != Route::Dispatch)
         return FinishShortcutReply(flags, CloudIntercept::kEResultDisabled);
     const auto accountId = grant.account;
-    ProviderDeadline deadline(std::chrono::seconds(10));
+    ProviderDeadline deadline(std::chrono::seconds(10), NativeShortcutAccount::GetOwnerWaitPump());
 
     try {
         const auto location = NativeShortcutPaths::Resolve(accountId, shortcut.appId);
@@ -1108,7 +1109,7 @@ static void HandleShortcutNotification(Shortcut shortcut, const char* method,
                                        const std::vector<uint8_t>& body) noexcept {
     const auto grant = AuthorizeShortcut(shortcut);
     if (ShortcutCloudRouting::Select(shortcut, grant.token != 0) != Route::Dispatch) return;
-    ProviderDeadline deadline(std::chrono::seconds(10));
+    ProviderDeadline deadline(std::chrono::seconds(10), NativeShortcutAccount::GetOwnerWaitPump());
     ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized);
     try {
         auto fields = PB::Parse(body.data(), body.size());

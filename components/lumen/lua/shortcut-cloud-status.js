@@ -90,6 +90,9 @@
         // Never replay an older snapshot over a newer update from the page.
         if (window.loginStore?.accountName !== login || window.appDetailsStore !== store ||
             store.GetAppDetails(id) !== current) return;
+        // Don't turn an unsuccessful recovery into a new unavailable snapshot
+        // that the next readiness poll would try to refresh again.
+        if (current.bCloudAvailable !== true && next.bCloudAvailable !== true) return;
         store.AppDetailsChanged(next);
         // Only restore an explicit OFF after a fresh native read. Never switch
         // on automatically, or let two mounted views invert the same change.
@@ -113,18 +116,27 @@
       setVerified(null);
       if (!appid) return;
       const nativeId = details.unAppID;
-      let cancelled = false, timer, cancelDetails, lastKey = null;
+      let cancelled = false, timer, cancelDetails, lastKey = null, lastUnavailable = null;
+      let unavailableAttempts = 0;
       async function refresh() {
         const accountName = window.loginStore?.accountName;
         const ready = accountName && await requestReady(accountName, appid);
         if (cancelled) return;
         const nextKey = ready && accountName === window.loginStore?.accountName ?
           JSON.stringify([accountName, appid]) : null;
+        const current = nextKey ? window.appDetailsStore?.GetAppDetails?.(nativeId) : null;
+        const unavailable = current?.unAppID === nativeId && current.bCloudAvailable !== true ? current : null;
+        // One fresh read can also return unavailable during a transition.
+        // Retry within a bounded burst without feeding that reply back to the store.
+        if (unavailable !== lastUnavailable || nextKey !== lastKey) unavailableAttempts = 0;
+        lastUnavailable = unavailable;
+        const refreshUnavailable = unavailable && unavailableAttempts < 3;
         const restore = nextKey && ready.steam_disabled === true && canRestoreOptOut(nativeId) &&
-          window.appDetailsStore?.GetAppDetails?.(nativeId)?.bCloudEnabledForApp === true;
-        if (nextKey !== lastKey || restore) {
+          current?.bCloudEnabledForApp === true;
+        if (nextKey !== lastKey || restore || refreshUnavailable) {
+          if (unavailable) unavailableAttempts++;
+          if (nextKey !== lastKey) setVerified(nextKey);
           lastKey = nextKey;
-          setVerified(nextKey);
           cancelDetails?.();
           cancelDetails = nextKey ? refreshDetails(accountName, nativeId, restore) : undefined;
         }
