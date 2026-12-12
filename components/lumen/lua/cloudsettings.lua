@@ -16,6 +16,7 @@ local sha256 = require("sha256")
 local b64 = require("b64")
 local lfs = require("lfs")
 local utils = require("utils")
+local cloudgames = require("cloudgames")
 
 local cloudsettings = {}
 
@@ -75,12 +76,7 @@ function cloudsettings.pkce_challenge(verifier)
   return base64url(sha256.digest(verifier))
 end
 
--- build_auth_url(provider, redirect_uri, state, challenge, cfg) -> string.
--- `cfg` may carry <provider>_client_id / _client_secret to use this install's own
--- OAuth client instead of the shared public one (see provider_credentials).
-function cloudsettings.build_auth_url(provider, redirect_uri, state, challenge, cfg)
-  local p = cloudsettings.provider_credentials(provider, cfg)
-  if not p then return nil end
+local function build_auth_url(p, redirect_uri, state, challenge)
   local parts = {
     "client_id=" .. urlencode(p.client_id),
     "redirect_uri=" .. urlencode(redirect_uri),
@@ -95,10 +91,14 @@ function cloudsettings.build_auth_url(provider, redirect_uri, state, challenge, 
   return p.auth_url .. "?" .. table.concat(parts, "&")
 end
 
--- token_request_body(provider, code, redirect_uri, verifier, cfg) -> form body.
-function cloudsettings.token_request_body(provider, code, redirect_uri, verifier, cfg)
-  local p = cloudsettings.provider_credentials(provider, cfg)
-  if not p then return nil end
+-- `cfg` can select this install's own OAuth client (see provider_credentials).
+function cloudsettings.build_auth_url(provider, redirect_uri, state, challenge, cfg)
+  local p, err = cloudsettings.provider_credentials(provider, cfg)
+  if not p then return nil, err end
+  return build_auth_url(p, redirect_uri, state, challenge)
+end
+
+local function token_request_body(p, code, redirect_uri, verifier)
   local parts = {
     "code=" .. urlencode(code),
     "client_id=" .. urlencode(p.client_id),
@@ -109,6 +109,12 @@ function cloudsettings.token_request_body(provider, code, redirect_uri, verifier
   }
   if p.body_scope then parts[#parts + 1] = "scope=" .. urlencode(p.scope) end
   return table.concat(parts, "&")
+end
+
+function cloudsettings.token_request_body(provider, code, redirect_uri, verifier, cfg)
+  local p, err = cloudsettings.provider_credentials(provider, cfg)
+  if not p then return nil, err end
+  return token_request_body(p, code, redirect_uri, verifier)
 end
 
 -- parse_callback(request_line) -> code, state, error. Reads the query string
@@ -130,6 +136,10 @@ end
 -- ── config / token file IO ──────────────────────────────────────────────────
 
 function cloudsettings.default_config_path()
+  local xdg = os.getenv("XDG_CONFIG_HOME") or ""
+  if xdg:sub(1, 1) == "/" and not lfs.attributes("/.flatpak-info") then
+    return xdg .. "/CloudRedirect/config.json"
+  end
   local home = os.getenv("HOME") or ""
   if home == "" then return nil end
   return home .. "/.config/CloudRedirect/config.json"
@@ -139,36 +149,68 @@ local function dirname(path)
   return path:match("^(.*)/[^/]*$") or "."
 end
 
+local json_drops_null = json.decode('{"value":null}').value == nil
+
+local function decode_json_object(raw, ...)
+  local value = json.decode(raw)
+  if type(value) ~= "table" then return nil end
+  if json_drops_null and select("#", ...) > 0 and
+      (raw:find("null", 1, true) or raw:find("\\f", 1, true)) then
+    -- The host JSON fallback drops null and doesn't decode \f. For OAuth string
+    -- fields only, retain null as an invalid value and decode form feed as \u000c.
+    local in_string, skip_to = false, 0
+    local marked = raw:gsub('()(\\?.)', function(pos, part)
+      if pos < skip_to then return "" end
+      if part == '"' then in_string = not in_string end
+      if in_string then
+        if part == "\\f" then return "\\u000c" end
+      elseif part == "n" and raw:sub(pos, pos + 3) == "null" then
+        skip_to = pos + 4
+        return "false"
+      end
+    end)
+    local decoded = json.decode(marked)
+    for i = 1, select("#", ...) do
+      local key = select(i, ...)
+      value[key] = decoded[key]
+    end
+  end
+  return value
+end
+
+local function read_json_file(path, ...)
+  local f = path and io.open(path, "rb")
+  if not f then return nil end
+  local raw = f:read("*a") or ""
+  f:close()
+  local ok, value = pcall(decode_json_object, raw, ...)
+  return ok and value or nil
+end
+
 -- read_config(path) -> decoded table. A missing/unreadable/invalid file yields
 -- the local-only default the hook treats as "no cloud".
 function cloudsettings.read_config(path)
-  if not path then return { provider = "local" } end
-  local f = io.open(path, "rb")
-  if not f then return { provider = "local" } end
-  local data = f:read("*a") or ""
-  f:close()
-  if data == "" then return { provider = "local" } end
-  local ok, cfg = pcall(json.decode, data)
-  if not ok or type(cfg) ~= "table" then return { provider = "local" } end
+  local cfg = read_json_file(path, "gdrive_client_id", "gdrive_client_secret") or {}
   if cfg.provider == nil then cfg.provider = "local" end
   return cfg
 end
 
--- Atomic write of a config table (tmp + rename), creating the directory if
--- needed so a first-run setup works before the hook has ever written.
-local write_seq = 0
+local function replace_private_file(path, body)
+  local temp = path .. "." .. (nonce.hex(8) or tostring(os.time())) .. ".tmp"
+  if not privatefs.write_private(temp, body) then return false, "cannot write private temporary file" end
+  local ok_rename, err = os.rename(temp, path)
+  if not ok_rename then
+    os.remove(temp)
+    return false, err or "rename failed"
+  end
+  return true
+end
+
+-- config.json can contain OAuth secrets, so write it as privately as a token.
 local function write_config(path, cfg)
   if not path then return false, "no path" end
   os.execute("mkdir -p '" .. dirname(path):gsub("'", "'\\''") .. "' 2>/dev/null")
-  local tmp = string.format("%s.tmp.lumen.%d.%d", path, os.time(), write_seq)
-  write_seq = write_seq + 1
-  local w, werr = io.open(tmp, "wb")
-  if not w then return false, werr or "open failed" end
-  w:write(json.encode(cfg))
-  w:close()
-  local ok, rerr = os.rename(tmp, path)
-  if not ok then os.remove(tmp); return false, rerr or "rename failed" end
-  return true
+  return replace_private_file(path, json.encode(cfg))
 end
 
 -- Read-modify-write one config key, preserving every other key the hook wrote.
@@ -186,22 +228,10 @@ local function read_file_snapshot(path)
   return { path = path, exists = true, data = data }
 end
 
-local function restore_file_snapshot(snap, private)
+local function restore_file_snapshot(snap)
   if not snap or not snap.path then return end
   if not snap.exists then os.remove(snap.path); return end
-  if private then
-    local ok, value = pcall(json.decode, snap.data or "")
-    if ok and type(value) == "table" then
-      cloudsettings.write_token_file(snap.path, value)
-      return
-    end
-  end
-  local tmp = snap.path .. ".rollback.lumen"
-  local f = io.open(tmp, "wb")
-  if not f then return end
-  f:write(snap.data or "")
-  f:close()
-  os.rename(tmp, snap.path)
+  replace_private_file(snap.path, snap.data)
 end
 
 local function default_credential_name(provider)
@@ -254,15 +284,15 @@ local token_path_for = cloudsettings.token_path_for
 -- followed and a re-authentication never leaves a half-written token behind.
 function cloudsettings.write_token_file(path, payload)
   if type(path) ~= "string" or path == "" then return false end
-  local body = json.encode(payload or {})
-  local temp = path .. "." .. (nonce.hex(8) or tostring(os.time())) .. ".tmp"
-  if not privatefs.write_private(temp, body) then return false end
-  local ok_rename = os.rename(temp, path)
-  if not ok_rename then
-    os.remove(temp)
-    return false
-  end
-  return true
+  return replace_private_file(path, json.encode(payload or {}))
+end
+
+local INVALID_GDRIVE_CLIENT =
+  "Google Drive OAuth requires both gdrive_client_id and gdrive_client_secret without ASCII whitespace or NUL"
+local GDRIVE_CLIENT_CHANGED = "Google Drive OAuth client changed; authorize again"
+
+local function valid_oauth_field(value)
+  return type(value) == "string" and value ~= "" and not value:find("[%z \t\n\v\f\r]")
 end
 
 -- provider_credentials(provider, cfg) -> a copy of the provider table with the
@@ -279,29 +309,41 @@ function cloudsettings.provider_credentials(provider, cfg)
   for k, v in pairs(base) do out[k] = v end
   local id = cfg[tostring(provider) .. "_client_id"]
   local secret = cfg[tostring(provider) .. "_client_secret"]
-  if type(id) == "string" and id ~= "" then out.client_id = id end
-  if type(secret) == "string" and secret ~= "" then out.client_secret = secret end
+  if provider == "gdrive" then
+    if (id == nil or id == "") and (secret == nil or secret == "") then return out end
+    if not valid_oauth_field(id) or not valid_oauth_field(secret) then
+      return nil, INVALID_GDRIVE_CLIENT
+    end
+    out.client_id, out.client_secret = id, secret
+  else
+    if type(id) == "string" and id ~= "" then out.client_id = id end
+    if type(secret) == "string" and secret ~= "" then out.client_secret = secret end
+  end
   return out
 end
 
-local function has_refresh_token(token_file)
-  local f = io.open(token_file, "rb")
-  if not f then return false end
-  local data = f:read("*a") or ""
-  f:close()
-  local ok, tok = pcall(json.decode, data)
-  if not ok or type(tok) ~= "table" then return false end
-  return type(tok.refresh_token) == "string" and tok.refresh_token ~= ""
+local function same_oauth_client(a, b)
+  return a ~= nil and b ~= nil and a.client_id == b.client_id and a.client_secret == b.client_secret
 end
 
-local function read_json_file(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
-  local raw = f:read("*a") or ""
-  f:close()
-  local ok, value = pcall(json.decode, raw)
-  if not ok or type(value) ~= "table" then return nil end
-  return value
+local function read_oauth_token(path, provider)
+  if provider == "gdrive" then return read_json_file(path, "oauth_client_id") end
+  return read_json_file(path)
+end
+
+local function has_refresh_token(token)
+  return token ~= nil and type(token.refresh_token) == "string" and token.refresh_token ~= ""
+end
+
+local function oauth_token_error(provider, token, client, require_binding)
+  if provider == "gdrive" and not client then return INVALID_GDRIVE_CLIENT end
+  if not has_refresh_token(token) then return "provider not authenticated" end
+  -- Only an already stored legacy token may lack the binding. The hook will
+  -- verify it on refresh before using it with a custom Google client.
+  if provider == "gdrive" and (require_binding or token.oauth_client_id ~= nil) and
+      token.oauth_client_id ~= client.client_id then
+    return "Google Drive token does not match the configured OAuth client; authorize again"
+  end
 end
 
 local function nonempty(value)
@@ -349,9 +391,19 @@ local function provider_status(config_path, provider, cfg)
   end
   local path = token_path_for(config_path, provider, cfg)
   if provider == "gdrive" or provider == "onedrive" then
+    local staged = staged_tokens[provider]
+    local has_pending = staged ~= nil
+    local client, require_binding
+    if provider == "gdrive" then
+      client = cloudsettings.provider_credentials(provider, cfg)
+      if not client then return { authenticated = false, pending = false } end
+      require_binding = not same_oauth_client(client, PROVIDERS.gdrive)
+      has_pending = staged ~= nil and same_oauth_client(staged.google_client, client) and
+        not oauth_token_error(provider, read_oauth_token(staged.path, provider), client, true)
+    end
     return {
-      authenticated = has_refresh_token(path),
-      pending = staged_tokens[provider] ~= nil,
+      authenticated = not oauth_token_error(provider, read_oauth_token(path, provider), client, require_binding),
+      pending = has_pending,
     }
   end
   local value = read_json_file(path)
@@ -364,9 +416,8 @@ end
 -- ── RPC-facing operations (return JSON strings) ─────────────────────────────
 
 -- status(config_path) -> {success, provider, authenticated, sync_achievements,
--- sync_playtime}. authenticated = the current provider's token file carries a
--- non-empty refresh_token (the only thing the hook needs; it re-mints access
--- tokens itself).
+-- sync_playtime}. A legacy Google refresh token stays on disk, but the UI only
+-- treats it as connected under a custom client once the hook records a matching ID.
 function cloudsettings.status(config_path)
   local cfg = cloudsettings.read_config(config_path)
   local provider = cfg.provider or "local"
@@ -438,23 +489,35 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
 
   local cfg = cloudsettings.read_config(config_path)
   local source_provider = cfg.provider or "local"
-  local snapshots = { { value = read_file_snapshot(config_path), private = false } }
+  local snapshots = { read_file_snapshot(config_path) }
   local final_token
-  local staged_token
+  local promoted_token
   if provider == "gdrive" or provider == "onedrive" then
     final_token = token_path_for(config_path, provider, cfg)
-    staged_token = staged_tokens[provider]
-    if not staged_token and not has_refresh_token(final_token) then
-      return json.encode({ success = false, error = "provider not authenticated" })
+    local staged = staged_tokens[provider]
+    local client
+    if provider == "gdrive" then
+      local err
+      client, err = cloudsettings.provider_credentials(provider, cfg)
+      if not client then return json.encode({ success = false, error = err }) end
+      if staged and not same_oauth_client(staged.google_client, client) then
+        return json.encode({ success = false, error = GDRIVE_CLIENT_CHANGED })
+      end
     end
-    snapshots[#snapshots + 1] = {
-      value = read_file_snapshot(final_token), private = true,
-    }
+    local token = read_oauth_token(staged and staged.path or final_token, provider)
+    local err
+    if not staged or provider == "gdrive" then
+      err = oauth_token_error(provider, token, client, staged ~= nil)
+    elseif not token then
+      err = "cannot promote token"
+    end
+    if err then return json.encode({ success = false, error = err }) end
+    if staged then promoted_token = token end
   elseif provider == "r2" or provider == "s3" then
     final_token = token_path_for(config_path, provider, cfg)
-    snapshots[#snapshots + 1] = {
-      value = read_file_snapshot(final_token), private = true,
-    }
+  end
+  if final_token then
+    snapshots[#snapshots + 1] = read_file_snapshot(final_token)
   end
 
   local sign_out = request.sign_out_provider
@@ -462,28 +525,18 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
   if supported[sign_out] and sign_out ~= "local" and sign_out ~= "folder" then
     sign_out_path = token_path_for(config_path, sign_out, cfg)
     if sign_out_path ~= final_token then
-      snapshots[#snapshots + 1] = {
-        value = read_file_snapshot(sign_out_path), private = true,
-      }
+      snapshots[#snapshots + 1] = read_file_snapshot(sign_out_path)
     end
   end
 
   local function rollback()
     for i = #snapshots, 1, -1 do
-      restore_file_snapshot(snapshots[i].value, snapshots[i].private)
+      restore_file_snapshot(snapshots[i])
     end
   end
 
-  if staged_token then
-    local f = io.open(staged_token, "rb")
-    local raw = f and (f:read("*a") or "") or ""
-    if f then f:close() end
-    local ok_token, token = pcall(json.decode, raw)
-    if not ok_token or type(token) ~= "table" or
-        not cloudsettings.write_token_file(final_token, token) then
-      rollback()
-      return json.encode({ success = false, error = "cannot promote token" })
-    end
+  if promoted_token and not cloudsettings.write_token_file(final_token, promoted_token) then
+    return json.encode({ success = false, error = "cannot promote token" })
   end
 
 
@@ -587,10 +640,7 @@ function cloudsettings.apply_and_restart(config_path, request, deps)
     return json.encode({ success = false, error = tostring(restart_err or "restart failed") })
   end
 
-  for staged_provider, path in pairs(staged_tokens) do
-    os.remove(path)
-    staged_tokens[staged_provider] = nil
-  end
+  cloudsettings.discard_pending()
   return json.encode({ success = true, restarting = true })
 end
 
@@ -690,8 +740,8 @@ local function folder_appids(root, account)
 end
 
 function cloudsettings.discard_pending()
-  for provider, path in pairs(staged_tokens) do
-    os.remove(path)
+  for provider, staged in pairs(staged_tokens) do
+    os.remove(staged.path)
     staged_tokens[provider] = nil
   end
   return json.encode({ success = true })
@@ -747,14 +797,17 @@ end
 
 -- authorize(config_path, provider, deps) -> {status="waiting"|... }.
 function cloudsettings.authorize(config_path, provider, deps)
-  local p = PROVIDERS[provider]
-  if not p then return json.encode({ status = "error", error = "unknown provider" }) end
-  local d = resolve_deps(deps)
+  if not PROVIDERS[provider] then
+    return json.encode({ status = "error", error = "unknown provider" })
+  end
 
   -- close any stale pending listener before starting fresh
   if pending and pending.listener then pcall(function() pending.listener:close() end) end
   pending = nil
 
+  local p, err = cloudsettings.provider_credentials(provider, cloudsettings.read_config(config_path))
+  if not p then return json.encode({ status = "error", error = err }) end
+  local d = resolve_deps(deps)
   local ok_srv, srv = pcall(d.socket.tcp)
   if not ok_srv or not srv then
     return json.encode({ status = "error", error = "socket unavailable" })
@@ -776,12 +829,12 @@ function cloudsettings.authorize(config_path, provider, deps)
   local verifier = d.gen_random(64)
   local challenge = cloudsettings.pkce_challenge(verifier)
   local redirect_uri = "http://localhost:" .. tostring(port) .. p.redirect_path
-  local auth_url = cloudsettings.build_auth_url(provider, redirect_uri, state,
-    challenge, cloudsettings.read_config(config_path))
+  local auth_url = build_auth_url(p, redirect_uri, state, challenge)
 
   pending = {
     listener = srv, provider = provider, state = state, verifier = verifier,
     redirect_uri = redirect_uri, config_path = config_path,
+    google_client = provider == "gdrive" and p or nil,
     deadline = d.now() + CALLBACK_TIMEOUT,
   }
   -- Return the URL for the frontend to open. Opening is NOT done here: a bare
@@ -804,7 +857,7 @@ end
 local CLOSE_HTML =
   "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n" ..
   "<html><body style=\"font-family:sans-serif;text-align:center;padding:60px;" ..
-  "background:#1e1e1e;color:#fff\"><h1>Signed in</h1>" ..
+  "background:#1e1e1e;color:#fff\"><h1>%s</h1>" ..
   "<p>You can close this window and return to Steam.</p></body></html>"
 
 local function finish(status_tbl)
@@ -824,9 +877,13 @@ function cloudsettings.auth_poll(deps)
     return json.encode({ status = "waiting" }) -- aerr == "timeout": nothing yet
   end
 
+  local provider = pending.provider
   client:settimeout(2)
   local reqline = client:receive("*l") or ""
-  pcall(function() client:send(CLOSE_HTML) end)
+  -- The callback is acknowledged before validation/exchange, so it must not
+  -- claim that Google sign-in succeeded. Steam shows the actual poll result.
+  local title = provider == "gdrive" and "Check sign-in in Steam" or "Signed in"
+  pcall(function() client:send(CLOSE_HTML:format(title)) end)
   pcall(function() client:close() end)
 
   local code, state, cberr = cloudsettings.parse_callback(reqline)
@@ -837,13 +894,17 @@ function cloudsettings.auth_poll(deps)
     return finish({ status = "error", error = cberr or "no code" })
   end
 
-  local provider = pending.provider
   local config_path = pending.config_path
-  local cfg = cloudsettings.read_config(config_path)
-  local body = cloudsettings.token_request_body(provider, code,
-    pending.redirect_uri, pending.verifier, cfg)
-  local resp, herr = d.http.post(
-    cloudsettings.provider_credentials(provider, cfg).token_url, body, {
+  local p, err = cloudsettings.provider_credentials(provider, cloudsettings.read_config(config_path))
+  if not p then return finish({ status = "error", error = err }) end
+  if pending.google_client then
+    if not same_oauth_client(pending.google_client, p) then
+      return finish({ status = "error", error = GDRIVE_CLIENT_CHANGED })
+    end
+    p = pending.google_client
+  end
+  local body = token_request_body(p, code, pending.redirect_uri, pending.verifier)
+  local resp, herr = d.http.post(p.token_url, body, {
     headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
     timeout = 30,
   })
@@ -852,22 +913,31 @@ function cloudsettings.auth_poll(deps)
       error = "token exchange failed: " .. tostring(herr or (resp and resp.status)) })
   end
   local ok_tok, tok = pcall(json.decode, resp.body or "")
-  if not ok_tok or type(tok) ~= "table" or not tok.refresh_token or tok.refresh_token == "" then
+  if not ok_tok or type(tok) ~= "table" or not tok.refresh_token or tok.refresh_token == "" or
+      (provider == "gdrive" and type(tok.refresh_token) ~= "string") then
     return finish({ status = "error", error = "no refresh token in response" })
   end
 
+  local cfg = cloudsettings.read_config(config_path)
+  if pending.google_client then
+    local current, current_err = cloudsettings.provider_credentials(provider, cfg)
+    if not current then return finish({ status = "error", error = current_err }) end
+    if not same_oauth_client(p, current) then
+      return finish({ status = "error", error = GDRIVE_CLIENT_CHANGED })
+    end
+  end
   local expires_in = tonumber(tok.expires_in) or 3600
-  local token_file = token_path_for(config_path, provider, cloudsettings.read_config(config_path))
-  local staged_file = token_file .. ".lumen-pending"
+  local staged_file = token_path_for(config_path, provider, cfg) .. ".lumen-pending"
   if not cloudsettings.write_token_file(staged_file, {
         access_token = tok.access_token or "",
         refresh_token = tok.refresh_token,
         expires_at = d.now() + expires_in,
+        oauth_client_id = provider == "gdrive" and p.client_id or nil,
       }) then
     return finish({ status = "error", error = "cannot write token" })
   end
 
-  staged_tokens[provider] = staged_file
+  staged_tokens[provider] = { path = staged_file, google_client = pending.google_client }
   return finish({ status = "done", authenticated = true, pending = true })
 end
 
@@ -893,9 +963,8 @@ local function is_storage_metadata(path)
 end
 
 function cloudsettings.default_storage_root()
-  local home = os.getenv("HOME") or ""
-  if home == "" then return nil end
-  return home .. "/.config/CloudRedirect/storage"
+  local cp = cloudsettings.default_config_path()
+  return cp and dirname(cp) .. "/storage"
 end
 
 -- The account folder names under storage/ are 32-bit Steam account ids. Steam's
@@ -927,6 +996,22 @@ local function steam_root_guess()
   return nil
 end
 
+local function login_account(root, key)
+  if not root or not key then return nil end
+  local f = io.open(root .. "/config/loginusers.vdf", "rb")
+  if not f then return nil end
+  local text = f:read(1024 * 1024) or ""; f:close()
+  for sid, block in text:gmatch('"(%d+)"%s*(%b{})') do
+    local id = math.tointeger(tonumber(sid))
+    local name = block:match('"[Aa]ccount[Nn]ame"%s*"([^"]+)"')
+    if id and name then
+      local account = id - STEAMID64_BASE
+      if type(key) == "number" and key == account then return name end
+      if type(key) == "string" and name:lower() == key:lower() then return account end
+    end
+  end
+end
+
 local function load_account_names()
   local root = steam_root_guess()
   if not root then return {} end
@@ -956,10 +1041,11 @@ end
 -- metadata files. Walks the tree with lfs rather than spawning `find`: the path
 -- comes from the hook's storage root, and quoting it correctly forever is a
 -- weaker guarantee than not involving a shell.
-local function scan_app_dir(dir)
+local function scan_app_dir(dir, shortcut)
   local files, size = 0, 0
   local ok_lfs, lfs = pcall(require, "lfs")
   if not ok_lfs then return 0, 0 end
+
   -- symlinkattributes, not attributes: `find` without -L did not follow links,
   -- and following them here would let a symlink pointing at an ancestor recurse
   -- until Lua overflows its stack, turning a stats read into an RPC error. The
@@ -974,7 +1060,8 @@ local function scan_app_dir(dir)
       if mode == "directory" then
         walk(full, rel, depth + 1)
       elseif mode == "file" then
-        if not is_storage_metadata(rel) then
+        -- An old shortcut archive is not a save managed by the current sync.
+        if not is_storage_metadata(rel) and not (shortcut and rel == "shortcut-saves.zip") then
           files = files + 1
           size = size + (lfs.symlinkattributes(full, "size") or 0)
         end
@@ -997,8 +1084,9 @@ end
 -- floats to the top and becomes the default filter). Names via loginusers.vdf.
 -- list_apps(storage_root[, account_names_override]) — account_names_override is
 -- a {accountid=persona} map used instead of reading loginusers.vdf (tests).
-function cloudsettings.list_apps(storage_root, account_names_override)
+function cloudsettings.list_apps(storage_root, account_names_override, games)
   storage_root = storage_root or cloudsettings.default_storage_root()
+  games = games or {}
   local apps = {}
   local acct_files, acct_size = {}, {}
   if storage_root then
@@ -1008,9 +1096,10 @@ function cloudsettings.list_apps(storage_root, account_names_override)
         local acctdir = storage_root .. "/" .. acct
         for _, app in ipairs(list_dir(acctdir)) do
           if app ~= "0" and app:match("^%d+$") then
-            local files, size = scan_app_dir(acctdir .. "/" .. app)
+            local id = math.tointeger(tonumber(app))
+            local files, size = scan_app_dir(acctdir .. "/" .. app, id and id >= 0x80000000)
             apps[#apps + 1] = {
-              appid = math.tointeger(tonumber(app)), account = acctid,
+              appid = id, account = acctid,
               files = files, size = size,
               location = "local", ["local"] = true, remote = false,
             }
@@ -1031,6 +1120,9 @@ function cloudsettings.list_apps(storage_root, account_names_override)
   local acct_set = {}
   for id in pairs(acct_files) do acct_set[id] = true end
   for id in pairs(names) do acct_set[id] = true end
+  for _, game in ipairs(games) do
+    if game.account then acct_set[game.account] = true end
+  end
   local accounts = {}
   for id in pairs(acct_set) do
     accounts[#accounts + 1] = { id = id, name = names[id] or "",
@@ -1049,19 +1141,12 @@ function cloudsettings.list_apps(storage_root, account_names_override)
     return a.account < b.account
   end)
   return json.encode({ success = true, accounts = json.array(accounts),
-                       apps = json.array(apps) })
+                       apps = json.array(apps), games = json.array(games) })
 end
 
--- Read the stored refresh token for a provider (nil if absent/empty).
-local function read_refresh_token(config_path, provider, cfg)
-  local tf = token_path_for(config_path, provider, cfg or cloudsettings.read_config(config_path))
-  local f = io.open(tf, "rb"); if not f then return nil end
-  local data = f:read("*a"); f:close()
-  local ok, t = pcall(json.decode, data or "")
-  if ok and type(t) == "table" and type(t.refresh_token) == "string" and t.refresh_token ~= "" then
-    return t.refresh_token
-  end
-  return nil
+local function read_refresh_token(config_path, provider, cfg, client)
+  local token = read_oauth_token(token_path_for(config_path, provider, cfg), provider)
+  if not oauth_token_error(provider, token, client) then return token.refresh_token end
 end
 
 -- remote_apps(config_path, account, local_appids[, deps]) -> JSON. Enumerates
@@ -1075,9 +1160,17 @@ function cloudsettings.remote_apps(config_path, account, local_appids, deps)
     return json.encode({ success = true, appids = json.array({}), apps = json.array({}),
                          provider = provider, reason = "local" })
   end
-  local rt = read_refresh_token(config_path, provider, cfg)
+  local client = provider == "gdrive" and cloudsettings.provider_credentials(provider, cfg) or nil
+  local rt = read_refresh_token(config_path, provider, cfg, client)
   if not rt then
     return json.encode({ success = false, reason = "not_authenticated", provider = provider })
+  end
+  -- The legacy detailed Lua listing only refreshes with the shipped client.
+  -- Never send a custom client's token down that path (including legacy tokens
+  -- of unknown origin). The UI's presence listing below delegates to the CLI.
+  if provider == "gdrive" and not same_oauth_client(client, PROVIDERS.gdrive) then
+    return json.encode({ success = false, provider = provider,
+                         error = "custom Google Drive OAuth requires the CloudRedirect CLI" })
   end
   local acct = math.tointeger(tonumber(account))
   if not acct then return json.encode({ success = false, error = "bad account" }) end
@@ -1104,6 +1197,12 @@ function cloudsettings.remote_appids(config_path, account, deps)
     return json.encode({ success = true, appids = json.array(appids), provider = provider })
   end
   local use_cache = provider == "gdrive"
+  if use_cache then
+    local client = cloudsettings.provider_credentials(provider, cfg)
+    if not read_refresh_token(config_path, provider, cfg, client) then
+      return json.encode({ success = false, reason = "not_authenticated", provider = provider })
+    end
+  end
   if use_cache or provider == "r2" or provider == "s3" then
     local args = { provider, tostring(acct) }
     if use_cache then args[3] = "--cached" end
@@ -1157,9 +1256,28 @@ local function decode_arg(json_str)
   return {}
 end
 
--- register(registry[, config_path]): install the Cloud Saves RPCs. The path
--- is injectable for host tests; nil uses the real ~/.config/CloudRedirect path.
-function cloudsettings.register(registry, config_path)
+-- The boot-supplied query verifies CloudRedirect's private native endpoint and
+-- its reply. Neither the frontend nor the legacy helper can choose the endpoint.
+function cloudsettings.cloud_shortcut_status(request, config_path, deps)
+  local unavailable = { ready = false }
+  local login = request.login
+  local appid = type(request.appid) == "number" and math.tointeger(request.appid)
+  if type(login) ~= "string" or login == "" or #login > 128 or not appid or
+      appid < 0x80000000 or appid > 0xffffffff then return unavailable end
+  if not config_path or not deps or type(deps.query) ~= "function" then return unavailable end
+  local root = steam_root_guess()
+  local account = login_account(root, login)
+  if not account or account < 1 or account > 0xffffffff then return unavailable end
+  local ok, ready = pcall(deps.query, dirname(config_path), root, account, appid)
+  if not ok or ready ~= true then return unavailable end
+  local enabled = cloudgames.steam_preference(dirname(config_path) .. "/app-sync.json", account, appid)
+  if enabled == nil then return unavailable end
+  return { ready = true, account = account, appid = appid, steam_disabled = not enabled }
+end
+
+-- register(registry[, config_path[, shortcut_deps]]): install the Cloud Saves
+-- RPCs. A nil path uses the real ~/.config/CloudRedirect path.
+function cloudsettings.register(registry, config_path, shortcut_deps)
   local cp = config_path or cloudsettings.default_config_path()
   registry.LumenCloudStatus = function() return cloudsettings.status(cp) end
   registry.LumenCloudSetProvider = function(j)
@@ -1199,7 +1317,36 @@ function cloudsettings.register(registry, config_path)
   registry.LumenCloudOpenUrl = function(j)
     return cloudsettings.open_url(decode_arg(j).url)
   end
-  registry.LumenCloudApps = function() return cloudsettings.list_apps() end
+  local game_config_path = cp and dirname(cp) .. "/app-sync.json"
+  registry.LumenCloudApps = function()
+    local cfg, err = cloudgames.read(game_config_path)
+    if not cfg then return json.encode({ success = false, error = err }) end
+    local games = cloudgames.list(cfg, steam_root_guess())
+    return cloudsettings.list_apps(dirname(cp) .. "/storage", nil, games)
+  end
+  registry.LumenCloudSetGame = function(j)
+    local root = steam_root_guess()
+    local game, err = cloudgames.set(game_config_path, root, decode_arg(j))
+    if not game then return json.encode({ success = false, error = err }) end
+    return json.encode({ success = true, game = game })
+  end
+  registry.LumenCloudShortcutArtwork = function(j)
+    local r, root = decode_arg(j), steam_root_guess()
+    local art, account, appid = cloudgames.shortcut_artwork(root, r.account, r.appid)
+    -- When there's no custom art, the CDP relay can ask the current user's
+    -- library for Steam's own extracted icon for this shortcut.
+    return json.encode({ art = art, appid = appid, login = login_account(root, account) })
+  end
+  registry.LumenCloudShortcutStatus = function(j)
+    return json.encode(cloudsettings.cloud_shortcut_status(decode_arg(j), cp, shortcut_deps))
+  end
+  registry.LumenCloudShortcutPreference = function(j)
+    local r = decode_arg(j)
+    local target = cloudsettings.cloud_shortcut_status(r, cp, shortcut_deps)
+    if not target.ready or type(r.enabled) ~= "boolean" then return '{"success":false}' end
+    local enabled = cloudgames.steam_preference(game_config_path, target.account, target.appid, r.enabled)
+    return json.encode({ success = enabled == r.enabled })
+  end
   registry.LumenCloudRemoteApps = function(j)
     local r = decode_arg(j)
     -- The settings list only needs presence, not per-app metadata requests.

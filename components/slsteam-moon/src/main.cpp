@@ -6,6 +6,7 @@
 #include "audit_log.hpp"
 #include "audit_policy.hpp"
 #include "audit_symbols.hpp"
+#include "native_shortcut_metadata.hpp"
 #include "config.hpp"
 #include "decompiler.hpp"
 #include "globals.hpp"
@@ -868,6 +869,7 @@ namespace
 			case AuditBinding::Symbol::PosixSpawn: return "posix_spawn";
 			case AuditBinding::Symbol::PosixSpawnp: return "posix_spawnp";
 			case AuditBinding::Symbol::LocalStatsEpoch: return "slsteam_local_stats_epoch_v1";
+			case AuditBinding::Symbol::ShortcutMetadata: return "slsteam_shortcut_metadata_v1";
 			default: return "<unknown>";
 		}
 	}
@@ -1046,6 +1048,9 @@ static uintptr_t symbind(uintptr_t value, uintptr_t* refcook, uintptr_t* defcook
 	{
 		case AuditBinding::Symbol::LocalStatsEpoch:
 			return reinterpret_cast<uintptr_t>(&slsteam_local_stats_epoch_v1);
+		case AuditBinding::Symbol::ShortcutMetadata:
+			if (!AuditBinding::hasSuffix(auditObjectName(defcook), "/cloud_redirect.so")) return orig;
+			return reinterpret_cast<uintptr_t>(&NativeShortcutMetadata::slsteam_shortcut_metadata_v1);
 		case AuditBinding::Symbol::Execv:
 			if (!g_realExecv) g_realExecv = reinterpret_cast<execv_t>(orig);
 			return reinterpret_cast<uintptr_t>(&cefExecv);
@@ -1164,7 +1169,7 @@ static void setupGuarded()
 }
 
 extern "C" unsigned int la_objopen(struct link_map* map,
-                                   __attribute__((unused)) Lmid_t lmid,
+                                   Lmid_t lmid,
                                    __attribute__((unused)) uintptr_t* cookie)
 {
 	if (g_auditInactive.load(std::memory_order_acquire))
@@ -1179,6 +1184,19 @@ extern "C" unsigned int la_objopen(struct link_map* map,
 		}
 		if (setupSuccess)
 		{
+			if (lmid == LM_ID_BASE && AuditBinding::hasSuffix(map->l_name, "/steamclient.so"))
+			{
+				// CloudRedirect is preloaded in this namespace. Do not open a
+				// library from the loader callback or arm the bridge without it.
+				for (const auto* image = map->l_prev; image; image = image->l_prev)
+				{
+					if (image->l_name && AuditBinding::hasSuffix(image->l_name, "/cloud_redirect.so"))
+					{
+						NativeShortcutMetadata::ObserveFirstClientMapping(*map);
+						break;
+					}
+				}
+			}
 			decompileBeforeRelocation(map->l_name);
 		}
 		load();
@@ -1191,6 +1209,12 @@ extern "C" unsigned int la_objopen(struct link_map* map,
 	const bool bindAll = !g_auditPolicyReady.load(std::memory_order_acquire)
 		|| g_auditBindAll.load(std::memory_order_acquire);
 	return AuditBinding::flagsForObject(map ? map->l_name : nullptr, bindAll);
+}
+
+extern "C" unsigned int la_objclose(uintptr_t* cookie)
+{
+	if (cookie && *cookie) NativeShortcutMetadata::ObserveClientClose(*reinterpret_cast<const link_map*>(*cookie));
+	return 0;
 }
 
 extern "C" void la_preinit(__attribute__((unused)) uintptr_t* cookie)

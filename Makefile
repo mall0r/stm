@@ -21,7 +21,7 @@ build-slsteam:
 	$(MAKE) -C components/slsteam-moon -f build.mk -j$(JOBS)
 
 build-cloudredirect:
-	cmake -S components/cloudredirect-moon -B components/cloudredirect-moon/build-64 -DCMAKE_BUILD_TYPE=Release
+	cmake -S components/cloudredirect-moon -B components/cloudredirect-moon/build-64 -DCMAKE_BUILD_TYPE=Release -DSTM_TEST_ISOLATED_CLOUD=OFF
 	cmake --build components/cloudredirect-moon/build-64 --target cloud_redirect cloud_redirect_cli -j$(JOBS)
 
 build-lumen:
@@ -46,7 +46,13 @@ test-lumen: build-lumen
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_sandbox.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_peerauth.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_privatefs.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudgames.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_inject.lua
 	@if command -v node >/dev/null 2>&1; then \
+		node $(LUMEN_DIR)/tools/test_cloud_remote_ui.js && \
+		node $(LUMEN_DIR)/tools/test_library_shortcuts.js && \
+		(cd $(LUMEN_DIR) && node tools/test_gamepad_toasts.js) && \
+		node $(LUMEN_DIR)/tools/test_shortcut_cloud_status.js && \
 		node $(LUMEN_DIR)/tools/test_manifest_pin_ui.js && \
 		node $(LUMEN_DIR)/tools/test_updates_cache.js; \
 	fi

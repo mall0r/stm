@@ -95,16 +95,6 @@ static std::string ManifestLocalPath(uint32_t accountId, uint32_t appId) {
         + std::to_string(appId) + std::string(kPathSepStr) + kManifestFilename;
 }
 
-static std::string ShaToHex(const std::vector<uint8_t>& sha) {
-    std::string hex;
-    hex.reserve(sha.size() * 2);
-    for (uint8_t b : sha) {
-        char buf[3];
-        snprintf(buf, sizeof(buf), "%02x", b);
-        hex += buf;
-    }
-    return hex;
-}
 
 static std::vector<uint8_t> HexToSha(const std::string& hex) {
     constexpr size_t kMaxShaHexLength = 40;

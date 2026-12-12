@@ -6,6 +6,11 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#ifdef __linux__
+#include "shortcut_access.h"
+#include <memory>
+namespace CloudStorage { struct StateFetchResult; }
+#endif
 
 namespace CloudIntercept {
 
@@ -29,6 +34,13 @@ struct UploadBatchState {
     std::unordered_set<std::string> deletes;
     std::unordered_map<std::string, uint32_t> filePlatforms; // filename -> platforms_to_sync
     std::unordered_map<std::string, UploadFileMeta> uploadMeta; // filename -> uploaded sha/size/ts
+#ifdef __linux__
+    ShortcutAccess::Grant grant{};
+    std::shared_ptr<const CloudStorage::StateFetchResult> shortcutBase;
+    std::unordered_map<std::string, UploadFileMeta> expectedUploads;
+    std::unordered_set<std::string> expectedDeletes;
+    std::unordered_map<std::string, std::vector<uint8_t>> pendingPuts;
+#endif
 };
 
 // Allocate the next unique batch ID (monotonic per process).
@@ -40,6 +52,24 @@ uint64_t BatchTracker_ActiveId(uint32_t accountId, uint32_t appId);
 // Create a new batch for this (account, app) with the given batch ID.
 void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, uint64_t assignedCN, uint64_t appBuildId,
                         int declaredUploads = 0, int declaredDeletes = 0);
+
+#ifdef __linux__
+void BatchTracker_BeginShortcut(UploadBatchState batch);
+
+// Snapshot a declared operation without copying the whole batch. For a PUT,
+// require the URL's batchId and an announced SHA, then validate the grant outside the lock.
+struct ShortcutFile {
+    uint64_t batchId = 0;
+    ShortcutAccess::Grant grant{};
+    UploadFileMeta expected;
+};
+ShortcutFile BatchTracker_ShortcutFile(uint32_t accountId, uint32_t appId,
+                                       const std::string& filename, bool deleting = false);
+bool BatchTracker_Put(const ShortcutFile& file, const std::string& filename, std::vector<uint8_t> bytes);
+bool BatchTracker_TakePut(const ShortcutFile& file, const std::string& filename, std::vector<uint8_t>& bytes);
+bool BatchTracker_ExpectUpload(const ShortcutFile& file, const std::string& filename,
+                               UploadFileMeta meta, uint32_t platforms);
+#endif
 
 // Record a file upload in the active batch with the uploaded bytes' SHA/size/ts.
 // No-op if no active batch.

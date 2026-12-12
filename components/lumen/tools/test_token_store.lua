@@ -161,8 +161,42 @@ do
   ok(type(d.client_id) == "string" and d.client_id ~= "",
     "the shipped default remains when nothing is configured")
   ok(d.client_id ~= "OWN-ID", "the default is not the override")
+  for _, empty in ipairs({ { gdrive_client_id = "" }, { gdrive_client_secret = "" },
+                           { gdrive_client_id = "", gdrive_client_secret = "" } }) do
+    local selected = cloudsettings.provider_credentials("gdrive", empty)
+    ok(selected and selected.client_id == d.client_id and selected.client_secret == d.client_secret,
+      "two absent or empty values keep the default pair")
+  end
   ok(cloudsettings.provider_credentials("nope", {}) == nil,
     "an unknown provider has no credentials")
+end
+
+do
+  local function rejects(cfg)
+    local selected, err = cloudsettings.provider_credentials("gdrive", cfg)
+    ok(selected == nil and type(err) == "string", "reject malformed Google OAuth pair")
+  end
+  rejects({ gdrive_client_id = "OWN-ID" })
+  rejects({ gdrive_client_secret = "OWN-SECRET" })
+  rejects({ gdrive_client_id = false, gdrive_client_secret = false })
+  for _, bad in ipairs({ "", false, 42, {}, "id suffix", "id\tsuffix", "id\nsuffix",
+                         "id\rsuffix", "id\vsuffix", "id\fsuffix", "id\0suffix" }) do
+    rejects({ gdrive_client_id = bad, gdrive_client_secret = "OWN-SECRET" })
+    rejects({ gdrive_client_id = "OWN-ID", gdrive_client_secret = bad })
+  end
+
+  local incomplete = { gdrive_client_id = "OWN-ID" }
+  ok(cloudsettings.build_auth_url("gdrive", "http://localhost", "state", "challenge", incomplete) == nil,
+    "incomplete Google configuration cannot build an authorization URL")
+  ok(cloudsettings.token_request_body("gdrive", "code", "http://localhost", "verifier", incomplete) == nil,
+    "incomplete Google configuration cannot build an exchange body")
+
+  local onedrive = cloudsettings.provider_credentials("onedrive", {})
+  local overridden = cloudsettings.provider_credentials("onedrive", {
+    gdrive_client_id = false, onedrive_client_id = "OTHER-ID",
+  })
+  ok(overridden.client_id == "OTHER-ID" and overridden.client_secret == onedrive.client_secret,
+    "OneDrive retains independent overrides")
 end
 
 os.execute("rm -rf " .. base)

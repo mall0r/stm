@@ -14,6 +14,7 @@ const char* CR_GetVersion() { return CR_VERSION_STRING; }
 #include "http_server.h"
 #include "init_stop.h"
 #include "legacy_metadata_cleanup.h"
+#include "native_shortcut_cloud.h"
 #include "log.h"
 #include "rpc_handlers.h"
 #include "steam_kv_injector.h"
@@ -723,7 +724,11 @@ static void OnUnload()
     if (g_initialized.load(std::memory_order_acquire))
     {
         CloudHooks::BeginShutdown();
-        VtableHook::RemoveHooks(g_vtableInfo);
+#ifndef STM_TEST_ISOLATED_CLOUD
+        // A pinned client can still issue exit RPCs for a borrowed rule.
+        // Keep classifying those requests; unrelated traffic passes through.
+        if (!NativeShortcutCloud::HasPublishedRules()) VtableHook::RemoveHooks(g_vtableInfo);
+#endif
     }
 
     // No-op (sync-icon state writer was never wired up); kept for contract.

@@ -7,6 +7,16 @@
 #include "local_storage.h"
 #include "log.h"
 #include "manifest_store.h"
+#include "shortcut_save_key.h"
+#ifdef __linux__
+#include "cloud_provider_base.h"
+#include "cloud_work_queue.h"
+#include "shortcut_access.h"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include <atomic>
 #include <chrono>
@@ -57,6 +67,16 @@ inline int64_t NowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
+
+#ifdef __linux__
+struct MirrorCheck {
+    ShortcutAccess::Grant grant;
+    uint64_t cn = 0;
+    int64_t checkAfterMs = 0;
+};
+std::mutex g_mirrorCheckMutex;
+std::unordered_map<uint64_t, MirrorCheck> g_mirrorChecks;
+#endif
 
 } // namespace
 
@@ -162,6 +182,10 @@ void AppState_Init(ICloudProvider* provider) {
 
 void AppState_Shutdown() {
     g_stateProvider = nullptr;
+#ifdef __linux__
+    std::lock_guard lock(g_mirrorCheckMutex);
+    g_mirrorChecks.clear();
+#endif
 }
 
 bool CloudAppState::hasActiveSession() const {
@@ -169,16 +193,6 @@ bool CloudAppState::hasActiveSession() const {
 }
 
 
-static std::string ShaToHex(const std::vector<uint8_t>& sha) {
-    std::string hex;
-    hex.reserve(sha.size() * 2);
-    for (uint8_t b : sha) {
-        char buf[3];
-        snprintf(buf, sizeof(buf), "%02x", b);
-        hex += buf;
-    }
-    return hex;
-}
 
 static std::vector<uint8_t> HexToSha(const std::string& hex) {
     constexpr size_t kMaxShaHexLength = 40;
@@ -194,8 +208,14 @@ static std::vector<uint8_t> HexToSha(const std::string& hex) {
     return sha;
 }
 
-std::string SerializeState(const CloudAppState& state) {
+static std::string SerializeStateForAlias(const CloudAppState& state, const std::string& shortcutAlias) {
     Json::Value root = Json::Object();
+    if (!shortcutAlias.empty()) {
+        root.objVal["shortcut_alias"] = Json::String(shortcutAlias);
+        auto& relativePaths = root.objVal["shortcut_relative_paths"];
+        relativePaths.type = Json::Type::Bool;
+        relativePaths.boolVal = true;
+    }
     root.objVal["v"] = Json::Number((double)state.version);
     root.objVal["cn"] = Json::Number((double)state.cn);
     root.objVal["build_id"] = Json::Number((double)state.appBuildId);
@@ -243,18 +263,20 @@ std::string SerializeState(const CloudAppState& state) {
             obj.objVal["root"] = Json::Number((double)entry.rootIndex);
         if (entry.machineIndex != 0)
             obj.objVal["machine"] = Json::Number((double)entry.machineIndex);
-        files.objVal[name] = std::move(obj);
+        const auto key = shortcutAlias.empty() ? name : name.substr(shortcutAlias.size() + 1);
+        files.objVal[key] = std::move(obj);
     }
     root.objVal["files"] = std::move(files);
 
     return Json::Stringify(root);
 }
 
-bool DeserializeState(const std::string& json, CloudAppState& outState) {
-    outState = {};
-    if (json.empty()) return false;
+std::string SerializeState(const CloudAppState& state) {
+    return SerializeStateForAlias(state, {});
+}
 
-    auto root = Json::Parse(json);
+static bool DeserializeStateObject(const Json::Value& root, CloudAppState& outState) {
+    outState = {};
     if (root.type != Json::Type::Object) {
         LOG("[AppState] DeserializeState: invalid JSON root type=%d", (int)root.type);
         return false;
@@ -318,7 +340,45 @@ bool DeserializeState(const std::string& json, CloudAppState& outState) {
     return true;
 }
 
-static constexpr const char* kStateFilename = "state.cloudredirect";
+bool DeserializeState(const std::string& json, CloudAppState& outState) {
+    return DeserializeStateObject(Json::Parse(json), outState);
+}
+
+// Older shortcut helpers shared the account/AppID namespace but used manual/
+// keys. A separate marker distinguishes even an empty old inventory from a
+// native inventory that intentionally contains no saves.
+static bool DeserializeShortcutState(const std::string& json, uint32_t account, uint32_t app,
+                                     CloudAppState& state) {
+    Json::Value root;
+    if (!Json::ParseStrict(json, root) || root.type != Json::Type::Object ||
+        root["shortcut_alias"].str() != ShortcutSaveKey::Alias(account, app) ||
+        root["v"].number() != 2 || root["files"].type != Json::Type::Object) return false;
+    const auto safeNumber = [](const auto& self, const Json::Value& v) -> bool {
+        if (v.type == Json::Type::Number)
+            return v.number() >= 0 && v.number() <= 9007199254740991.0 && std::trunc(v.number()) == v.number();
+        for (const auto& [key, value] : v.objVal) if (!self(self, value)) return false;
+        for (const auto& value : v.arrVal) if (!self(self, value)) return false;
+        return true;
+    };
+    if (root["cn"].type != Json::Type::Number || !safeNumber(safeNumber, root)) return false;
+    const bool relativePaths = root["shortcut_relative_paths"].boolean();
+    if (root.has("shortcut_relative_paths") && !relativePaths) return false;
+    const auto prefix = ShortcutSaveKey::Alias(account, app) + '/';
+    Json::Value files = Json::Object();
+    for (auto& [name, file] : root.objVal.at("files").objVal) {
+        const auto& sha = file["sha"].str();
+        const auto key = relativePaths ? prefix + name : name;
+        const auto relative = ShortcutSaveKey::Relative(account, app, key);
+        if (relative.empty() || IsReservedBlobFilename(relative) || file.type != Json::Type::Object ||
+            file["ts"].type != Json::Type::Number || file["size"].type != Json::Type::Number ||
+            file["size"].number() > UINT32_MAX || sha.size() != 40 ||
+            sha.find_first_not_of("0123456789abcdef") != sha.npos) return false;
+        files.objVal.emplace(key, std::move(file));
+    }
+    root.objVal["files"] = std::move(files);
+    return DeserializeStateObject(root, state);
+}
+
 static constexpr size_t MAX_STATE_SIZE = 16 * 1024 * 1024; // 16 MB
 
 // allowLegacyMigration=false reads canonical state without migration side effects;
@@ -332,7 +392,10 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
 
     std::string statePath = CloudMetadataPath(accountId, appId, kStateFilename);
     std::vector<uint8_t> data;
-    if (g_stateProvider->Download(statePath, data)) {
+    using StateRead = ICloudProvider::StateRead;
+    const auto read = g_stateProvider->ReadAppState(statePath, data);
+    if (read == StateRead::Empty) return { StateFetchStatus::NotFound, {} };
+    if (read == StateRead::Downloaded) {
         if (data.size() > MAX_STATE_SIZE) {
             LOG("[AppState] FetchCloudState app %u: state file too large (%zu bytes)",
                 appId, data.size());
@@ -340,7 +403,9 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         }
         std::string json(data.begin(), data.end());
         CloudAppState state;
-        if (!DeserializeState(json, state)) {
+        const bool valid = ShortcutSaveKey::IsShortcut(appId)
+            ? DeserializeShortcutState(json, accountId, appId, state) : DeserializeState(json, state);
+        if (!valid) {
             LOG("[AppState] FetchCloudState app %u: parse failed", appId);
             return { StateFetchStatus::ParseFailed, {} };
         }
@@ -351,8 +416,23 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         return { StateFetchStatus::Ok, std::move(state) };
     }
 
-    auto existsStatus = g_stateProvider->CheckExists(statePath);
-    if (existsStatus == ICloudProvider::ExistsStatus::Missing) {
+    if (read == StateRead::Legacy || read == StateRead::ProbeLegacy) {
+        if (ShortcutSaveKey::IsShortcut(appId)) {
+            if (read == StateRead::Legacy) {
+                LOG("[AppState] Shortcut app %u: existing legacy or incomplete backup; refusing migration", appId);
+                return { StateFetchStatus::ParseFailed, {} };
+            }
+            for (const auto* name : {CloudIntercept::kManifestFilename, CloudIntercept::kLegacyManifestFilename,
+                                     CloudIntercept::kCNFilename, CloudIntercept::kLegacyCNFilename}) {
+                const auto legacy = g_stateProvider->CheckExists(CloudMetadataPath(accountId, appId, name));
+                if (legacy == ICloudProvider::ExistsStatus::Error) return { StateFetchStatus::FetchFailed, {} };
+                if (legacy == ICloudProvider::ExistsStatus::Exists) {
+                    LOG("[AppState] Shortcut app %u: existing legacy or incomplete backup; refusing migration", appId);
+                    return { StateFetchStatus::ParseFailed, {} };
+                }
+            }
+            return { StateFetchStatus::NotFound, {} };
+        }
         // No canonical state: nothing to migrate from when the caller forbids it
         // (e.g. PublishCloudState's regression re-check). Absent state means there
         // is no newer cloud CN to regress against, so report NotFound.
@@ -449,6 +529,9 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
 // cache so the serve path always sees CR's most recent observation.
 StateFetchResult FetchCloudState(uint32_t accountId, uint32_t appId) {
     StateFetchResult result = FetchCloudStateLive(accountId, appId);
+#ifdef __linux__
+    if (ShortcutSaveKey::IsShortcut(appId)) return result;
+#endif
     RefreshServeCache(accountId, appId, result);
     return result;
 }
@@ -468,6 +551,11 @@ static constexpr int kCircuitTripThreshold = 2;             // consecutive timeo
 
 StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
                                         int deadlineMs) {
+#ifdef __linux__
+    // The dispatch grant is thread-local. Never warm an account/app cache from
+    // a detached shortcut request that can outlive the authenticated session.
+    if (ShortcutSaveKey::IsShortcut(appId)) return FetchCloudStateForServe(accountId, appId);
+#endif
     uint64_t key = ((uint64_t)accountId << 32) | appId;
     bool spawn = true;
     // Circuit open: provider recently timed out -> don't wait, serve local now.
@@ -540,6 +628,15 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
 
 // Serve-path accessor: reuse a recent snapshot when provably safe, else live.
 StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
+#ifdef __linux__
+    if (ShortcutSaveKey::IsShortcut(appId)) {
+        const auto grant = ShortcutAccess::Capture(accountId, appId);
+        if (!ShortcutAccess::Valid(grant)) return {};
+        auto result = FetchCloudStateLive(accountId, appId);
+        if (!ShortcutAccess::Valid(grant)) return {};
+        return result;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(g_serveCacheMtx);
         auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
@@ -567,8 +664,103 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
     return fetchFut.get();
 }
 
+#ifdef __linux__
+static std::string_view ShortcutMirrorToken(uint32_t accountId, uint32_t appId) {
+    const auto path = ShortcutAccess::GetSteamPath(accountId, appId);
+    return path && path.token == ShortcutSaveKey::DataToken ? ShortcutSaveKey::DataToken : ShortcutSaveKey::NativeToken;
+}
+
+void ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn) {
+    if (!cn || !ShortcutSaveKey::IsShortcut(appId) || IsShuttingDown()) return;
+    const auto context = ShortcutAccess::CaptureContext(accountId, appId);
+    if (!context.grant.token) return;
+
+    std::lock_guard lock(g_mirrorCheckMutex);
+    auto& last = g_mirrorChecks[ServeCacheKey(accountId, appId)];
+    const auto now = NowMs();
+    if (last.grant == context.grant && last.cn == cn && now < last.checkAfterMs) return;
+    CloudWorkQueue::WorkItem work{};
+    work.type = CloudWorkQueue::WorkItem::ShortcutMirrors;
+    work.cloudPath = CloudMetadataPath(accountId, appId, kStateFilename);
+    work.bestEffort = true;
+    work.shortcut = context;
+    work.shortcutCN = cn;
+    work.shortcutRootToken = ShortcutMirrorToken(accountId, appId);
+    CloudWorkQueue::EnqueueWork(std::move(work));
+    last = {context.grant, cn, now + 180000};
+}
+
+bool RepairShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t minCN, std::string_view token) {
+    const auto grant = ShortcutAccess::Capture(accountId, appId);
+    const auto key = ServeCacheKey(accountId, appId);
+    const auto authorized = [&] {
+        if (IsShuttingDown() || !ShortcutAccess::Valid(grant)) return false;
+        std::lock_guard lock(g_mirrorCheckMutex);
+        const auto it = g_mirrorChecks.find(key);
+        return it != g_mirrorChecks.end() && it->second.grant == grant && it->second.cn == minCN;
+    };
+    InflightSyncScope guard;
+    if (!guard || !authorized()) return false;
+    ProviderDeadline deadline(std::chrono::seconds(20));
+
+    // Read the committed state on the worker: never rewrite mirrors from a
+    // queued snapshot that could predate another device's commit.
+    const auto current = FetchCloudStateLive(accountId, appId, /*allowLegacyMigration=*/false);
+    if (current.status != StateFetchStatus::Ok || current.state.cn < minCN || !authorized()) return false;
+
+    std::vector<std::string_view> paths;
+    paths.reserve(current.state.files.size());
+    for (const auto& entry : current.state.files)
+        paths.push_back(ShortcutSaveKey::Relative(accountId, appId, entry.first));
+    std::sort(paths.begin(), paths.end());
+    std::string fileTokens;
+    for (const auto path : paths) {
+        fileTokens += path;
+        fileTokens += '\t';
+        fileTokens += token;
+        fileTokens += '\n';
+    }
+    const auto mirror = [&](const char* name, const std::string& data) {
+        if (!authorized()) return false;
+        std::vector<uint8_t> previous;
+        const auto path = CloudMetadataPath(accountId, appId, name);
+        if (g_stateProvider->Download(path, previous) &&
+            std::equal(previous.begin(), previous.end(), data.begin(), data.end(),
+                       [](uint8_t a, char b) { return a == static_cast<uint8_t>(b); })) return true;
+        if (!authorized()) return false;
+        if (UploadCloudMetadataText(accountId, appId, name, data)) return true;
+        LOG("[AppState] Shortcut app %u: could not refresh mirror %s", appId, name);
+        return false;
+    };
+    if (!mirror(CloudIntercept::kRootTokenFilename, std::string(token) + '\n') ||
+        !mirror(CloudIntercept::kFileTokensFilename, fileTokens) ||
+        !mirror(CloudIntercept::kCNFilename, std::to_string(current.state.cn))) return false;
+
+    {
+        std::lock_guard lock(g_mirrorCheckMutex);
+        auto it = g_mirrorChecks.find(key);
+        if (it != g_mirrorChecks.end() && it->second.grant == grant && it->second.cn == minCN)
+            it->second = {grant, current.state.cn, (std::numeric_limits<int64_t>::max)()};
+    }
+    LOG("[AppState] Shortcut mirrors app %u: confirmed at CN=%llu", appId, (unsigned long long)current.state.cn);
+    return true;
+}
+#endif
+
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
-                       const CloudAppState& state, bool lockOnly) {
+                       const CloudAppState& state, bool lockOnly, const StateFetchResult* shortcutBase) {
+    const bool shortcut = ShortcutSaveKey::IsShortcut(appId);
+#ifdef __linux__
+    const auto grant = shortcutBase ? ShortcutAccess::Capture(accountId, appId) : ShortcutAccess::Grant{};
+    const auto authorized = [&] { return !shortcutBase || (shortcut && ShortcutAccess::Valid(grant)); };
+    if (!authorized()) return false;
+#endif
+    if (shortcut) {
+        for (const auto& [name, file] : state.files) {
+            const auto relative = ShortcutSaveKey::Relative(accountId, appId, name);
+            if (relative.empty() || IsReservedBlobFilename(relative) || file.sha.size() != 20) return false;
+        }
+    }
     InflightSyncScope guard;
     if (!guard) return false;
     if (!g_stateProvider || !g_stateProvider->IsAuthenticated()) {
@@ -576,27 +768,21 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
         return false;
     }
 
-    // Heal or drop any manifest entry whose blob isn't durable on the provider, so
-    // we never publish a state pointing at blobs that 404 elsewhere. lockOnly skips
-    // it: a session-release publish reuses the manifest CompleteBatch just verified.
-    CloudAppState verified = state;
-    if (!lockOnly &&
-        !VerifyAndHealManifestForPublish(accountId, appId, verified)) {
-        LOG("[AppState] PublishCloudState app %u: cannot verify blobs, deferring publish", appId);
-        return false;
-    }
-
-    // Refuse to move the changenumber backward, like the real server. Re-fetch the
-    // cloud CN and reject a stale RMW (e.g. the session lock republish) that would
-    // clobber a newer CN another machine published in the window. Equal CN is fine.
-    {
-        auto current = FetchCloudStateLive(accountId, appId,
-                                           /*allowLegacyMigration=*/false);
-        if (current.status == StateFetchStatus::Ok && current.state.cn > verified.cn) {
+    const auto canPublish = [&] {
+#ifdef __linux__
+        if (!authorized()) return false;
+#endif
+        auto current = FetchCloudStateLive(accountId, appId, /*allowLegacyMigration=*/false);
+        // A different writer may have used the same CN, or changed only the lock.
+        if (shortcutBase && (current.status != shortcutBase->status || current.state != shortcutBase->state)) {
+            LOG("[AppState] Shortcut app %u: cloud base changed during update", appId);
+            return false;
+        }
+        if (current.status == StateFetchStatus::Ok && current.state.cn > state.cn) {
             LOG("[AppState] PublishCloudState app %u: REFUSED -- cloud CN=%llu is newer than "
                 "publish CN=%llu (would regress changelist); leaving cloud state intact",
                 appId, (unsigned long long)current.state.cn,
-                (unsigned long long)verified.cn);
+                (unsigned long long)state.cn);
             return false;
         }
         // Fail-closed: an inconclusive re-fetch can't prove we won't regress a newer
@@ -609,19 +795,50 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
                 appId, static_cast<int>(current.status));
             return false;
         }
-    }
+        return true;
+    };
 
-    std::string json = SerializeState(verified);
+    // Guard legacy callers before healing. Native commits only verify the exact
+    // CAS paths and compare their base again immediately before publication.
+    if (shortcut && !shortcutBase && !lockOnly && !canPublish()) return false;
+    CloudAppState verified = state;
+    if (!lockOnly && !VerifyAndHealManifestForPublish(accountId, appId, verified)) {
+        LOG("[AppState] PublishCloudState app %u: cannot verify blobs, deferring publish", appId);
+        return false;
+    }
+    // Recheck after any blob I/O so a stale session can't regress the changelist.
+    if (!canPublish()) return false;
+
+    std::string json = shortcut
+        ? SerializeStateForAlias(verified, ShortcutSaveKey::Alias(accountId, appId)) : SerializeState(verified);
     std::string statePath = CloudMetadataPath(accountId, appId, kStateFilename);
 
+#ifdef __linux__
+    if (shortcutBase) {
+        CloudAppState roundTrip;
+        if (json.size() > MAX_STATE_SIZE || !DeserializeShortcutState(json, accountId, appId, roundTrip) ||
+            roundTrip != verified || !authorized() || IsShuttingDown()) return false;
+    }
+#endif
     if (!g_stateProvider->Upload(statePath,
             reinterpret_cast<const uint8_t*>(json.data()), json.size())) {
         LOG("[AppState] PublishCloudState app %u: upload failed", appId);
         return false;
     }
 
-    // Keep cn.cloudredirect in sync for lightweight CN probes.
-    if (state.cn > 0) {
+#ifdef __linux__
+    if (shortcutBase && !lockOnly && authorized()) {
+        const std::string token(ShortcutMirrorToken(accountId, appId));
+        std::unordered_map<std::string, std::string> tokens;
+        for (const auto& entry : verified.files)
+            tokens.emplace(ShortcutSaveKey::Relative(accountId, appId, entry.first), token);
+        LocalMetadataStore::SaveRootTokens(accountId, appId, {token});
+        LocalMetadataStore::SaveFileTokens(accountId, appId, tokens, {token});
+        // The native deadline covers the state commit, not its compatibility copies.
+        ScheduleShortcutMirrors(accountId, appId, verified.cn);
+    }
+#endif
+    if (!shortcutBase && state.cn > 0) {
         std::string cnStr = std::to_string(state.cn);
         std::string cnPath = CloudMetadataPath(accountId, appId,
             CloudIntercept::kCNFilename);
@@ -629,6 +846,9 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
             reinterpret_cast<const uint8_t*>(cnStr.data()), cnStr.size());
     }
 
+#ifdef __linux__
+    if (!authorized()) return false;
+#endif
     // A local mutation just landed: the serve cache's snapshot is now stale.
     // Drop it so the next serve read re-fetches (and re-warms with the new cn).
     InvalidateServeCache(accountId, appId);
@@ -639,6 +859,23 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
 }
 
 void ReleaseCloudSession(uint32_t accountId, uint32_t appId, uint64_t clientId) {
+#ifdef __linux__
+    if (ShortcutSaveKey::IsShortcut(appId)) {
+        // A legacy detached ExitSync worker has no dispatch scope. In particular,
+        // it must not release a newer session with the same Steam client ID.
+        const auto grant = ShortcutAccess::Capture(accountId, appId);
+        if (!clientId || !ShortcutAccess::Valid(grant)) return;
+        auto mutex = AcquireAppSyncMutex(accountId, appId);
+        std::lock_guard lock(*mutex);
+        auto base = FetchCloudStateForServe(accountId, appId);
+        if (base.status != StateFetchStatus::Ok || base.state.session.clientId != clientId) return;
+        auto state = base.state;
+        state.session = {};
+        if (!ShortcutAccess::Valid(grant) || !PublishCloudState(accountId, appId, state, true, &base))
+            LOG("[AppState] Shortcut app %u: session release refused or failed", appId);
+        return;
+    }
+#endif
     // Wait for any deferred CompleteBatch publish to land before releasing the
     // session. This ensures the cloud state is durable (at the batch CN) before
     // another machine can acquire and fetch it.

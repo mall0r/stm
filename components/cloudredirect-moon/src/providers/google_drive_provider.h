@@ -12,11 +12,14 @@
 
 class GoogleDriveProvider : public CloudProviderBase {
 public:
+    explicit GoogleDriveProvider(const std::string& configJson = {});
+    bool Init(const std::string& tokenPath) override;
     const char* Name() const override { return "Google Drive"; }
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
+    StateRead ReadAppState(const std::string& path, std::vector<uint8_t>& data) override;
     bool Remove(const std::string& path) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
@@ -39,9 +42,21 @@ protected:
     const char* TokenEndpointPath() const override { return "/token"; }
     const char* AuthFailureName() const override { return "Google Drive"; }
     std::string BuildRefreshBody(const std::string& refreshToken) const override;
+    std::string_view OAuthClientId() const noexcept override { return m_clientId; }
+    bool VerifyUnboundToken() const noexcept override { return m_customOAuthClient; }
     bool IsRateLimited(int status, const std::string& body) const override;
+    uint64_t ApiSpacingMs() const noexcept override {
+        // More conservative for the rest of a session if Drive has already
+        // throttled it. Long media transfers may still run in parallel.
+        return m_quotaBlockedUntilMs.load(std::memory_order_relaxed) ? 500 : 250;
+    }
 
 private:
+    std::string m_clientId;
+    std::string m_clientSecret;
+    bool m_validOAuthConfig = true;
+    bool m_customOAuthClient = false;
+
     // Google Drive folder/file ID cache
     std::unordered_map<std::string, std::string> m_folders;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
@@ -67,21 +82,24 @@ private:
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,
                                        std::string* outId = nullptr, bool repairDuplicates = true);
     LookupStatus LookupRootFolder(std::string* outId = nullptr);
-    LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr);
+    LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr,
+                                     bool recheckMissing = false);
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
                                  std::string* outId = nullptr);
-    std::string FindDriveFolder(const std::string& name, const std::string& parentId);
+
     std::string CreateDriveFolder(const std::string& name, const std::string& parentId);
     std::string GetRootFolder();
     std::string GetAccountFolder(uint32_t accountId);
-    std::string GetAppFolder(uint32_t accountId, uint32_t appId);
+    std::string GetAppFolder(uint32_t accountId, uint32_t appId, bool* created = nullptr);
     LookupStatus ResolveSubfolders(const std::string& parentId, const std::string& relDir,
-                                   std::string* outId, bool create);
+                                   std::string* outId, bool create,
+                                   bool parentCreated, bool* outCreated);
 
     // File operations
     struct DriveFileInfo {
         std::string id;
         std::string name;
+        std::string parent;
         int64_t modifiedTime = 0;
         int64_t size = 0;
         bool isFolder = false;
@@ -99,6 +117,9 @@ private:
         bool ok = false;
     };
 
+    bool ListChildren(const std::vector<std::string>& parents, bool foldersOnly,
+                      std::vector<DriveFileInfo>& result);
+    bool ListShortcutBlobs(const std::string& root, std::vector<RemoteFile>& out);
     std::vector<DriveFileInfo> ListFolder(const std::string& folderId, bool* ok = nullptr,
                                          bool foldersOnly = false);
     bool ListRecursive(const std::string& folderId, const std::string& prefix,
@@ -125,6 +146,7 @@ private:
     bool DeleteById(const std::string& fileId);
     LookupStatus ResolvePath(uint32_t accountId, uint32_t appId, const std::string& filename,
                              std::string& outParentId, std::string& outLeafName,
-                             bool create);
+                             bool create, bool* parentCreated = nullptr);
+    bool UploadShortcutBlob(const UploadItem& item);
     bool DoDriveDelete(uint32_t accountId, uint32_t appId, const std::string& filename);
 };

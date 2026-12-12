@@ -124,6 +124,77 @@ local SAMPLE = {
   { title = "Friends",         url = "https://steamcommunity.com/chat",      webSocketDebuggerUrl = "ws://localhost:8080/devtools/page/E" },
 }
 
+-- Exercise real discovery and attach ordering over in-memory HTTP/WebSocket
+-- replies. The shortcut patch must not open a pre-login CDP connection or
+-- pull the regular bundle ahead of document readiness.
+do
+  local socket, peerauth = require("socket"), require("peerauth")
+  local json, wsframe = require("json"), require("wsframe")
+  local old_tcp, old_verify = socket.tcp, peerauth.verify_cached
+  local targets, peers = { SAMPLE[1], SAMPLE[2] }, {}
+  peerauth.verify_cached = function() return true end
+  socket.tcp = function()
+    local c = { commands = {}, settimeout = function() end,
+      connect = function() return true end, close = function() end }
+    function c:send(data)
+      if data:find("GET /json ", 1, true) == 1 then
+        local body = json.encode(targets)
+        self.reply = "HTTP/1.1 200 OK\r\nContent-Length: " .. #body .. "\r\n\r\n" .. body
+      elseif data:find("GET /devtools/page/", 1, true) == 1 then
+        local id = data:match("GET /devtools/page/(%w+)")
+        local key = data:match("Sec%-WebSocket%-Key: ([^\r]+)")
+        self.reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+          .. "Sec-WebSocket-Accept: " .. wsframe.expected_accept(key) .. "\r\n\r\n"
+        peers[id] = self
+      else
+        self.commands[#self.commands + 1] = json.decode((wsframe.decode_frame(data)))
+      end
+      return #data
+    end
+    function c:receive(n)
+      if n == "*a" then
+        local event = self.event
+        self.event = nil
+        return nil, "timeout", event
+      end
+      local chunk = self.reply:sub(1, n)
+      self.reply = self.reply:sub(n + 1)
+      return chunk
+    end
+    return c
+  end
+  local assets = { shortcut_cloud_js = "cloud-patch", js = { "ordinary-bundle" } }
+  local state = injector.new({ channels = {
+    { titles = { Steam = true, SharedJSContext = true }, assets = assets },
+  } })
+  state:tick()
+  assert_true(next(peers) == nil, "shortcut patch doesn't bypass the shell boot gate")
+  targets[3] = { title = "Supernav" }
+  state.next_attempt = 0
+  state:tick()
+  local shared, shell = peers.B.commands, peers.A.commands
+  assert_true(shared[3].method == "Runtime.addBinding"
+      and shared[4].method == "Page.addScriptToEvaluateOnNewDocument"
+      and shared[4].params.source == assets.shortcut_cloud_js
+      and shared[5].method == "Runtime.evaluate"
+      and shared[5].params.expression == assets.shortcut_cloud_js
+      and shared[6].params.expression == "document.readyState" and #shared == 6,
+    "arm the SharedJSContext patch for current and future documents before the DOM gate")
+  assert_true(#shell == 4 and shell[4].params.expression == "document.readyState",
+    "a different target doesn't receive the shortcut preload")
+  peers.B.event = wsframe.encode_text(json.encode({ method = "Page.loadEventFired" }))
+  state:tick()
+  assert_true(#shared == 9 and shared[7].params.expression:find("__lumenKey", 1, true)
+      and shared[8].params.expression == "window.__lumenInstallLiveShortcutCloud?.()"
+      and shared[9].params.expression == assets.js[1],
+    "live Cloud integration starts after the DOM gate and connection token")
+  peers.A.event = wsframe.encode_text(json.encode({ method = "Page.loadEventFired" }))
+  state:tick()
+  assert_true(#shell == 6 and shell[6].params.expression == assets.js[1],
+    "other targets get ordinary assets only")
+  socket.tcp, peerauth.verify_cached = old_tcp, old_verify
+end
+
 -- Opening a menu/modal must follow the surface that is actually composited on
 -- top. A Store/Community target may stay alive after navigation, so its URL is
 -- not proof that it is visible. The probe and the call are one CDP evaluation

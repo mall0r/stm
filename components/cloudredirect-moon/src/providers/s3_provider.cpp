@@ -188,7 +188,9 @@ HttpUtil::HttpResp S3Provider::SignedRequest(
         if (attempt > 0) {
             int baseMs = 1000 * (1 << (attempt - 1));
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
-            std::this_thread::sleep_for(std::chrono::milliseconds(baseMs + jitter));
+            const auto delay = std::chrono::milliseconds(baseMs + jitter);
+            if (ProviderDeadline::Limit(delay) < delay) return resp;
+            std::this_thread::sleep_for(delay);
         }
 
         std::string amzDate, dateStamp;

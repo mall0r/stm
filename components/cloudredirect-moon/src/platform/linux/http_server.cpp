@@ -1,10 +1,20 @@
 #include "http_server.h"
+#include "app_sync_settings.h"
+#include "batch_tracker.h"
+#include "cloud_intercept.h"
+#include "native_shortcut_cloud.h"
 #include "file_util.h"
 #include "cloud_storage.h"
 #include "log.h"
 #include "miniz.h"
+#include "shortcut_save_key.h"
 
 #include <sys/socket.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -36,6 +46,10 @@ static constexpr int MAX_CONCURRENT_CONNECTIONS = 64;
 // At the cap, wait this long for a connection to free before sending 503 (backpressure).
 static constexpr int kAcceptBackpressureMaxMs = 5000;
 static std::thread g_serverThread;
+static std::thread g_readyThread;
+static int g_readyFd = -1;
+static int g_readyDirFd = -1;
+static constexpr char kReadySocket[] = "query.sock";
 struct ClientThread {
     std::thread thread;
     std::shared_ptr<std::atomic<bool>> done;
@@ -357,6 +371,21 @@ static void HandleConnection(int clientFd) {
         return;
     }
     
+    const bool shortcut = ShortcutSaveKey::IsShortcut(appId);
+    const auto grant = shortcut ? NativeShortcutCloud::Authorize(accountId, appId) : ShortcutAccess::Grant{};
+    ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized);
+    const auto permitted = [&] {
+        if (!shortcut) return AppSyncSettings::SteamEnabled(appId);
+        return g_running.load() && ShortcutSaveKey::Contains(accountId, appId, filename) &&
+               ShortcutAccess::Valid(grant);
+    };
+    const auto deny = [&] {
+        const char* resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        send(clientFd, resp, strlen(resp), MSG_NOSIGNAL);
+        close(clientFd);
+    };
+    if (!permitted()) { deny(); return; }
+
     std::string filePath = BlobPath(accountId, appId, filename);
     
     // Defense-in-depth: canonical path containment check
@@ -370,6 +399,12 @@ static void HandleConnection(int clientFd) {
     
     // Handle upload (PUT)
     if (isUpload) {
+        CloudIntercept::ShortcutFile put;
+        if (shortcut) {
+            put = CloudIntercept::BatchTracker_ShortcutFile(accountId, appId, filename);
+            if (!put.batchId || put.grant != grant || put.expected.sha.size() != 20 ||
+                !rawFilename.ends_with("?batch=" + std::to_string(put.batchId))) { deny(); return; }
+        }
         uint64_t contentLength = 0;
         bool hasContentLength = false;
         // Case-insensitive Content-Length search (headers only, exclude body)
@@ -458,12 +493,27 @@ static void HandleConnection(int clientFd) {
         
         // Decompress Steam's ZIP wrapper (single entry named "z") if present
         std::vector<uint8_t> decompressed;
-        if (TryDecompressZip(bodyData, decompressed)) {
+        if ((!shortcut || bodyData.size() != put.expected.size) && TryDecompressZip(bodyData, decompressed)) {
             LOG("[HttpServer] PUT %s -> decompressed %zu -> %zu bytes",
                 path.c_str(), bodyData.size(), decompressed.size());
             bodyData = std::move(decompressed);
         }
         
+        // The opt-in or active account may have changed during the upload.
+        if (!permitted()) { deny(); return; }
+        if (shortcut) {
+            if (!CloudIntercept::BatchTracker_Put(put, filename, std::move(bodyData))) {
+                if (!permitted()) { deny(); return; }
+                const char* failed = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+                send(clientFd, failed, strlen(failed), MSG_NOSIGNAL);
+                close(clientFd);
+                return;
+            }
+            const char* ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            send(clientFd, ok, strlen(ok), MSG_NOSIGNAL);
+            close(clientFd);
+            return;
+        }
         auto parent = std::filesystem::path(filePath).parent_path();
         std::error_code ec;
         std::filesystem::create_directories(parent, ec);
@@ -494,9 +544,21 @@ static void HandleConnection(int clientFd) {
         return;
     }
     
-    // Download (GET) - use RetrieveBlob which fetches from cloud on cache miss
+    // A shortcut download must match the SHA advertised by the changelist.
+    std::string expectedSha;
+    if (shortcut) {
+        const auto param = std::string_view(rawFilename).find("?sha=");
+        if (param == std::string_view::npos) { deny(); return; }
+        expectedSha = rawFilename.substr(param + 5, 40);
+        if (expectedSha.size() != 40 || expectedSha.find_first_not_of("0123456789abcdef") != expectedSha.npos ||
+            rawFilename.substr(param + 45) != ShortcutAccess::VersionQuery(grant)) {
+            deny();
+            return;
+        }
+    }
     bool found = false;
-    std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+    std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found, expectedSha);
+    if (shortcut && !permitted()) { deny(); return; }
     
     if (!found) {
         LOG("[HttpServer] File not found (local or cloud): %s", filename.c_str());
@@ -516,6 +578,7 @@ static void HandleConnection(int clientFd) {
     
     size_t sent = 0;
     while (sent < data.size()) {
+        if (shortcut && (sent % (1024 * 1024) == 0) && !permitted()) { close(clientFd); return; }
         size_t toSend = std::min(data.size() - sent, (size_t)65536);
         ssize_t n = send(clientFd, reinterpret_cast<const char*>(data.data() + sent), toSend, 0);
         if (n <= 0) {
@@ -528,6 +591,85 @@ static void HandleConnection(int clientFd) {
     
     LOG("[HttpServer] Served %s (%zu bytes)", filename.c_str(), sent);
     close(clientFd);
+}
+
+// Readiness is a separate Unix socket. Do not let sidecar clients through the
+// TCP blob listener's same-process check, even if they run under our UID.
+static void HandleReadyQuery(int fd) {
+    struct ucred peer{};
+    socklen_t len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 ||
+        len != sizeof(peer) || peer.uid != geteuid()) return;
+
+    struct pollfd input{fd, POLLIN, 0};
+    uint32_t request[2]; // one packet: big-endian account ID and shortcut AppID
+    if (poll(&input, 1, 250) != 1 || !(input.revents & POLLIN) ||
+        recv(fd, request, sizeof(request), MSG_TRUNC) != sizeof(request)) return;
+
+    const uint32_t account = ntohl(request[0]);
+    const uint32_t app = ntohl(request[1]);
+    if (g_running && account != 0 && (app & 0x80000000u) &&
+        account == CloudIntercept::GetAccountId() && NativeShortcutCloud::CanShowProperties(account, app) &&
+        account == CloudIntercept::GetAccountId() && g_running) {
+        // Echo only the verified pair. Any other outcome closes without data.
+        send(fd, request, sizeof(request), MSG_NOSIGNAL);
+    }
+}
+
+static bool StartReadyServer(const std::string& blobRoot) {
+    const auto path = std::filesystem::path(blobRoot).parent_path() / "shortcut-ready";
+    if (!path.is_absolute()) return false;
+    if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    const int dir = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    struct stat st{};
+    if (fstat(dir, &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 07777) != 0700 ||
+        flock(dir, LOCK_EX | LOCK_NB) != 0) {
+        close(dir);
+        return false;
+    }
+
+    // Hold the directory lock until shutdown: replace a stale socket, never a
+    // running server or another type of file. Pin the directory during bind.
+    const bool exists = fstatat(dir, kReadySocket, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (exists ? (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid() ||
+                  unlinkat(dir, kReadySocket, 0) != 0) : errno != ENOENT) {
+        close(dir);
+        return false;
+    }
+    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        close(dir);
+        return false;
+    }
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/%s", dir, kReadySocket);
+    const bool bound = bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0;
+    if (bound && fchmodat(dir, kReadySocket, 0600, 0) == 0 && listen(fd, 8) == 0) {
+        try {
+            g_readyThread = std::thread([fd]() {
+                while (g_running) {
+                    const int client = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+                    if (client < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    HandleReadyQuery(client);
+                    close(client);
+                }
+            });
+            g_readyDirFd = dir;
+            g_readyFd = fd;
+            return true;
+        } catch (...) {
+            // A readiness listener failure must not disable blob transfers.
+        }
+    }
+    if (bound) unlinkat(dir, kReadySocket, 0);
+    close(fd);
+    close(dir);
+    return false;
 }
 
 namespace HttpServer {
@@ -648,6 +790,11 @@ bool Start(const std::string& blobRoot, uint32_t accountId) {
         }
     });
 
+    try {
+        if (!StartReadyServer(blobRoot)) LOG("[HttpServer] Shortcut readiness socket unavailable");
+    } catch (...) {
+        LOG("[HttpServer] Shortcut readiness socket unavailable");
+    }
     LOG("[HttpServer] Started on 127.0.0.1:%u, blobRoot=%s", g_port, blobRoot.c_str());
     return true;
 }
@@ -665,6 +812,14 @@ void SetMaxUploadMB(int mb) {
 
 void Stop() {
     g_running = false;
+    if (g_readyFd >= 0) {
+        shutdown(g_readyFd, SHUT_RDWR);
+        g_readyThread.join();
+        close(g_readyFd);
+        unlinkat(g_readyDirFd, kReadySocket, 0);
+        close(g_readyDirFd);
+        g_readyFd = g_readyDirFd = -1;
+    }
     if (g_listenFd >= 0) {
         shutdown(g_listenFd, SHUT_RDWR);
         close(g_listenFd);

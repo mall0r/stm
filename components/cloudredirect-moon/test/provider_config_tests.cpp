@@ -1,6 +1,11 @@
 #include "cloud_provider.h"
+#include "cloud_provider_base.h"
+#include <thread>
+#include "app_sync_settings.h"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -37,6 +42,16 @@ public:
 
 int main() {
     const std::string dir = "/tmp/cloudredirect-config/";
+    using namespace std::chrono_literals;
+    {
+        ProviderDeadline rpc(10s);
+        CHECK(ProviderDeadline::Limit(30s) <= 10s, "one budget for synchronous native RPCs");
+        ProviderDeadline expired(0ms);
+        CHECK(ProviderDeadline::Limit(10s) == 0ms, "an expired RPC cannot start more HTTP requests");
+        std::thread worker([] { CHECK(ProviderDeadline::Limit(30s) == 30s, "worker has an independent timeout"); });
+        worker.join();
+    }
+    CHECK(ProviderDeadline::Limit(30s) == 30s, "normal Steam requests retain their original timeout");
 
     CHECK(ResolveProviderTokenPath(
               dir,
@@ -77,6 +92,35 @@ int main() {
     listing.fail = true;
     CHECK(!listing.ListSubfoldersChecked("77/", folders, &complete) && !complete,
           "checked folder listing preserves provider failures");
+
+    char temp[] = "/tmp/cloudredirect-app-sync-XXXXXX";
+    if (mkdtemp(temp)) {
+        setenv("HOME", temp, 1);
+        const std::string xdg = std::string(temp) + "/.config";
+        setenv("XDG_CONFIG_HOME", xdg.c_str(), 1);
+        const auto config = xdg + "/CloudRedirect";
+        std::filesystem::create_directories(config);
+        CHECK(AppSyncSettings::SteamEnabled(440), "Steam defaults to its existing CloudRedirect behavior");
+        CHECK(AppSyncSettings::ShortcutSavePath(77, 0xf0000001).empty(), "shortcuts default off");
+        std::ofstream(config + "/app-sync.json") <<
+            R"({"steam":{"440":false},"shortcuts":{"77":{"4026531841":{"enabled":true,"path":"/games/my saves"}}}})";
+        CHECK(!AppSyncSettings::SteamEnabled(440) && AppSyncSettings::SteamEnabled(441),
+              "disabling a Steam game does not disable other games");
+        CHECK(AppSyncSettings::ShortcutSavePath(77, 0xf0000001) == "/games/my saves",
+              "the shortcut keeps its manually selected path");
+        CHECK(AppSyncSettings::ShortcutSavePath(78, 0xf0000001).empty(), "shortcuts are scoped to the account");
+        std::ofstream(config + "/app-sync.json") <<
+            R"({"shortcuts":{"77":{"4026531841":{"enabled":true,"steam_disabled":true,"path":"/games/my saves"}}}})";
+        CHECK(AppSyncSettings::ShortcutSavePath(77, 0xf0000001).empty() &&
+              AppSyncSettings::ShortcutSavePath(77, 0xf0000001, nullptr, AppSyncSettings::Purpose::Properties) == "/games/my saves",
+              "native opt-out suppresses transfer but not the Properties control");
+        std::ofstream(config + "/disable").close();
+        CHECK(AppSyncSettings::ShortcutSavePath(77, 0xf0000001).empty(), "shortcut sync honors the kill switch");
+        std::filesystem::remove_all(temp);
+        CHECK(AppSyncSettings::SteamEnabled(440), "settings changes take effect without a restart");
+    } else {
+        CHECK(false, "could not create settings fixture");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "%d provider config test(s) failed\n", failures);

@@ -48,6 +48,14 @@ public:
 
     virtual ExistsStatus CheckExists(const std::string& path) = 0;
 
+    // A single directory listing can distinguish a new game from a legacy
+    // backup. Providers without that information retain the per-key probes.
+    enum class StateRead { Downloaded, Empty, Legacy, ProbeLegacy, Error };
+    virtual StateRead ReadAppState(const std::string& path, std::vector<uint8_t>& data) {
+        if (Download(path, data)) return StateRead::Downloaded;
+        return CheckExists(path) == ExistsStatus::Missing ? StateRead::ProbeLegacy : StateRead::Error;
+    }
+
     struct FileInfo {
         std::string path;         // relative path (same format as other calls)
         uint64_t    size = 0;     // file size in bytes
@@ -146,7 +154,8 @@ public:
     }
 };
 
-std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name);
+std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name,
+                                                    const std::string& configJson = {});
 
 std::string ResolveProviderTokenPath(const std::string& configDir,
                                      const std::string& configJson,

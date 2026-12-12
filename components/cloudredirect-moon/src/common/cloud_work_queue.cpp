@@ -1,4 +1,7 @@
 #include "cloud_work_queue.h"
+#ifdef __linux__
+#include "app_state.h"
+#endif
 #include "cloud_storage.h"
 #include "local_storage.h"
 #include "log.h"
@@ -350,6 +353,26 @@ static void WorkerLoop(int threadId) {
         bool faulted = false;
         try {
             switch (item.type) {
+#ifdef __linux__
+            case WorkItem::ShortcutMirrors: {
+                const auto& grant = item.shortcut.grant;
+                ShortcutAccess::Scope scope(grant, item.shortcut.check);
+                if (g_shuttingDown.load() || !ShortcutAccess::Valid(grant)) {
+                    success = true;
+                } else if (CloudStorage::RepairShortcutMirrors(grant.account, grant.app, item.shortcutCN,
+                                                               item.shortcutRootToken)) {
+                    success = true;
+                } else if (!g_shuttingDown.load() && ShortcutAccess::Valid(grant) && item.transferRetries++ < 1) {
+                    // A provider may still be in the cooldown that interrupted the first attempt.
+                    item.notBefore = std::chrono::steady_clock::now() + std::chrono::seconds(65);
+                    requeued = RequeueFromWorker(std::move(item));
+                    droppedAsStale = !requeued;
+                } else {
+                    droppedAsStale = true; // a later native read can schedule a fresh check
+                }
+                break;
+            }
+#endif
             case WorkItem::Upload:
                 if (item.skipIfExists) {
                     auto exists = g_provider->CheckExists(item.cloudPath);
@@ -480,6 +503,12 @@ void EnqueueWork(WorkItem item) {
 
         if (item.type == WorkItem::Delete) {
             ClearRecentUploadForDeleteLocked(item.cloudPath);
+#ifdef __linux__
+        } else if (item.type == WorkItem::ShortcutMirrors) {
+            g_workQueue.remove_if([&](const WorkItem& queued) {
+                return queued.type == WorkItem::ShortcutMirrors && queued.cloudPath == item.cloudPath;
+            });
+#endif
         } else if (item.type == WorkItem::Upload) {
             uint64_t fingerprint = FingerprintUpload(item.data);
             auto now = std::chrono::steady_clock::now();
@@ -524,6 +553,12 @@ void EnqueueWork(WorkItem item) {
 
 static bool RequeueFromWorker(WorkItem item) {
     std::lock_guard<std::mutex> lock(g_queueMutex);
+#ifdef __linux__
+    if (item.type == WorkItem::ShortcutMirrors &&
+        std::any_of(g_workQueue.begin(), g_workQueue.end(), [&](const WorkItem& queued) {
+            return queued.type == WorkItem::ShortcutMirrors && queued.cloudPath == item.cloudPath;
+        })) return false;
+#endif
     if (item.type == WorkItem::Upload) {
         // A present index entry means a newer upload is already queued for this
         // path, so drop the retry instead of walking the list under the lock.
@@ -702,8 +737,13 @@ void SetWorkerThreadCount(int count) {
 }
 
 void Shutdown() {
-    g_shuttingDown.store(true, std::memory_order_seq_cst);
-    g_workerRunning = false;
+    {
+        // Use the same mutex as WorkerLoop's wait predicate. A worker can
+        // otherwise miss the final notification between checking and waiting.
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_shuttingDown.store(true, std::memory_order_seq_cst);
+        g_workerRunning = false;
+    }
     g_queueCV.notify_all();
 
     // 5s bounded wait for workers; detach stragglers blocked on cloud I/O.

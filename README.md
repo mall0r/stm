@@ -187,6 +187,18 @@ Steam Deck users frequently face issues when modding Steam due to immutable syst
 2. **Per-Game Steam Cloud Toggle Compliance**: Leaves `CUserRemoteStorage::IsCloudEnabledForApp` unhooked so Steam's per-game Cloud toggle (`sharedconfig.vdf`) and SLSsteam's `DisableCloud` setting work natively.
 3. **64-bit Achievement Hooks & Cloud Backup**: Intercepts and backs up local achievements alongside cloud saves.
 
+### Per-game CloudRedirect and non-Steam saves
+
+Lumen includes non-Steam shortcuts in Steam's **All Games** and **Installed** library views in Gaming Mode. They keep their original launch settings, artwork, and shortcut properties; the separate **Non-Steam** view is still available.
+
+In **Lumen → Cloud Saves → Your games**, turn **Sync with CloudRedirect** off to bypass CloudRedirect for that game's saves. Steam games keep their previous behavior by default. This switch neither changes Steam's own Cloud setting nor deletes existing backups. Changes don't require a Steam restart; change the switch while the game is closed to avoid interrupting a sync already underway.
+
+**Non-Steam games are off by default.** With the game closed, select the shortcut for your Steam account, enter the absolute Linux path to its dedicated save folder (inside the prefix for Proton), save the path and turn on **Sync with CloudRedirect**. The rule includes subfolders. Do not select an entire Proton prefix or a folder shared with another game. If you change a folder that Steam has already used, fully exit all Steam clients sharing that HOME before restarting.
+
+On the supported Linux SteamRT64 build (`1794536281`), keep Steam Cloud enabled globally and in the shortcut's **Properties**. Launch through Steam as usual: Steam checks/downloads files before starting the game and uploads changes on exit. Desktop and Big Picture use Steam's own status, progress, retry and local/cloud conflict controls. CloudRedirect keeps the save folder's exact relative paths in `blobs/<relative path>/<sha1>`, alongside the standard `state.cloudredirect`, `cn.cloudredirect`, `root_token.cloudredirect` and `file_tokens.cloudredirect` on **your configured provider**, not Valve storage. It uses native Steam paths when possible; any required local link lives in XDG data, not directly in `$HOME`. There is no separate save launcher, ZIP backup or simulated indicator.
+
+This requires matching SLSsteam, CloudRedirect and Lumen builds and a signed-in client. Unrecognized native builds do not enable shortcut sync. Existing backups are not migrated or deleted; an incompatible old manifest blocks sync rather than being overwritten. See [compatibility and validation](components/cloudredirect-moon/test/native_shortcut_cloud.md).
+
 ---
 
 ## Diagnostics (`stm doctor`)

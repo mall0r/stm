@@ -1,11 +1,17 @@
 #include "google_drive_provider.h"
+#include "app_state.h"
+#include "json.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <atomic>
+#include <functional>
+#include <latch>
 #include <limits>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -31,17 +37,25 @@ public:
     bool IsReady() const override { return true; }
 
     HttpResp Request(const char* method, const char*, const std::string& path,
-                     const std::string&, const std::vector<std::string>&) override {
-        CHECK(std::strcmp(method, "GET") == 0, "catalog requests must be read-only");
-        CHECK(path.find("/drive/v3/files?") == 0, "catalog only lists Drive folders");
+                     const std::string& body, const std::vector<std::string>&) override {
+        if (handle) return handle(method, path, body);
+        if (allowUpload && std::strcmp(method, "POST") == 0) {
+            CHECK(path.starts_with("/upload/drive/v3/files?uploadType=multipart"), "only CAS uploads expected");
+            ++uploads;
+        } else {
+            CHECK(std::strcmp(method, "GET") == 0, "catalog requests must be read-only");
+            CHECK(path.starts_with("/drive/v3/files?") || path == "/drive/v3/files/state?alt=media",
+                  "only lists Drive folders or fetches the synthetic state");
+        }
         size_t next = urls.size();
         urls.push_back(path);
         CHECK(next < m_responses.size(), "unexpected network request");
         return next < m_responses.size() ? m_responses[next] : HttpResp{500};
     }
 
-    HttpResp RequestUrl(const char*, const std::string&, const std::string&,
+    HttpResp RequestUrl(const char* method, const std::string& url, const std::string& body,
                         const std::vector<std::string>&) override {
+        if (handleUrl) return handleUrl(method, url, body);
         CHECK(false, "unexpected direct URL request");
         return HttpResp{500};
     }
@@ -52,23 +66,322 @@ public:
         return HttpResp{500};
     }
 
+    std::function<HttpResp(const char*, const std::string&, const std::string&)> handle, handleUrl;
+    bool allowUpload = false;
+    int uploads = 0;
     std::vector<std::string> urls;
 
 private:
     std::vector<HttpResp> m_responses;
 };
 
+class FixtureTokenStore final : public ITokenStore {
+public:
+    explicit FixtureTokenStore(std::string initial) : data(std::move(initial)) {}
+    std::string Read(const std::string&) override { return data; }
+    bool Write(const std::string&, const std::string& json) override {
+        data = json;
+        ++writes;
+        return true;
+    }
+    bool IsEncryptionAvailable() const override { return false; }
+
+    std::string data;
+    unsigned writes = 0;
+};
+
 class DriveTestProvider final : public GoogleDriveProvider {
 public:
-    explicit DriveTestProvider(std::vector<HttpResp> responses, const char* refresh = "test-login") {
+    explicit DriveTestProvider(std::vector<HttpResp> responses, const char* refresh = "test-login",
+                               const std::string& config = {}) : GoogleDriveProvider(config) {
         m_transport = std::make_unique<ScriptedTransport>(std::move(responses));
+        m_initialized = true;
         m_tok.access = "test-access";
         m_tok.refresh = refresh;
         m_tok.expiresAt = (std::numeric_limits<int64_t>::max)();
     }
 
-    const auto& Urls() const { return static_cast<ScriptedTransport&>(*m_transport).urls; }
+    auto& Transport() { return static_cast<ScriptedTransport&>(*m_transport); }
+    const auto& Urls() { return Transport().urls; }
+    bool LoadFixtureToken(const char* json) {
+        m_tokenStore = std::make_unique<FixtureTokenStore>(json);
+        return LoadTokens();
+    }
+    const auto& TokenStore() const { return static_cast<const FixtureTokenStore&>(*m_tokenStore); }
+    using CloudProviderBase::GetAccessToken;
 };
+
+static void TestOAuthClientBinding() {
+    const char* config = R"({"gdrive_client_id":"personal-client","gdrive_client_secret":"test&secret"})";
+    const char* legacy = R"({"access_token":"cached-old-token","refresh_token":"legacy-token","expires_at":4102444800})";
+    {
+        auto drive = CreateCloudProvider("gdrive", R"({"gdrive_client_id":"personal-client"})");
+        CHECK(drive && !drive->Init("unused"), "incomplete OAuth configuration cannot select the shared client");
+    }
+    {
+        DriveTestProvider drive({}, "unused", config);
+        CHECK(!drive.LoadFixtureToken(R"({"oauth_client_id":"another-client","access_token":"foreign","refresh_token":"old","expires_at":4102444800})") &&
+              !drive.IsAuthenticated() && drive.GetAccessToken().empty() && drive.Urls().empty(),
+              "an explicitly foreign token never reaches Google APIs even while valid");
+    }
+    for (bool accepted : {false, true}) {
+        DriveTestProvider drive({}, "unused", config);
+        int refreshes = 0;
+        drive.Transport().handle = [&](const char* method, const std::string& path, const std::string& body) {
+            CHECK(std::strcmp(method, "POST") == 0 && path == "/token", "first use sends only the validation refresh");
+            CHECK(body == "client_id=personal-client&client_secret=test%26secret&refresh_token=legacy-token&grant_type=refresh_token",
+                  "refresh request uses and encodes the configured pair");
+            ++refreshes;
+            return accepted ? HttpResp{200, R"({"access_token":"refreshed","expires_in":3600})"}
+                            : HttpResp{400, R"({"error":"invalid_grant"})"};
+        };
+        CHECK(drive.LoadFixtureToken(legacy), "legacy token is available for validation");
+        CHECK(drive.GetAccessToken() == (accepted ? "refreshed" : ""),
+              "do not reuse the legacy access token without an accepted refresh");
+        CHECK(refreshes == 1, "validate the legacy token once for the configured client");
+        if (accepted) {
+            const auto saved = Json::Parse(drive.TokenStore().data);
+            CHECK(drive.TokenStore().writes == 1 && saved["oauth_client_id"].str() == "personal-client" &&
+                  saved["refresh_token"].str() == "legacy-token" && !saved.has("client_secret"),
+                  "successful refresh records the binding without persisting the client secret");
+            CHECK(drive.GetAccessToken() == "refreshed" && refreshes == 1, "reuse the now-verified token");
+        } else {
+            CHECK(drive.TokenStore().writes == 0 && drive.TokenStore().data == legacy,
+                  "rejected refresh leaves the old token file unchanged");
+        }
+    }
+    {
+        DriveTestProvider drive({}, "unused", config);
+        CHECK(drive.LoadFixtureToken(R"({"oauth_client_id":"personal-client","access_token":"matching","refresh_token":"personal","expires_at":4102444800})") &&
+              drive.GetAccessToken() == "matching" && drive.Urls().empty(),
+              "a valid token for this client does not need to be refreshed again");
+    }
+    {
+        DriveTestProvider drive({});
+        CHECK(drive.LoadFixtureToken(legacy) && drive.GetAccessToken() == "cached-old-token",
+              "shared-client users keep existing unlabelled token behavior");
+    }
+}
+
+static void TestStateReads() {
+    using namespace CloudStorage;
+    constexpr uint32_t shortcut = 0xf0000001u;
+    const HttpResp root{200, R"({"files":[{"id":"root"}]})"};
+    const HttpResp account{200, R"({"files":[{"id":"account"}]})"};
+    const HttpResp app{200, R"({"files":[{"id":"app"}]})"};
+    const HttpResp empty{200, R"({"files":[]})"};
+    const HttpResp quota{403, R"({"error":{"errors":[{"reason":"rateLimitExceeded"}]}})"};
+    const HttpResp state{200, R"({"files":[{"name":"state.cloudredirect","id":"state","mimeType":"application/octet-stream"}]})"};
+    const HttpResp native{200, R"({"v":2,"files":{},"cn":1,"build_id":0,"shortcut_alias":".stm-shortcut-cloud/77/4026531841"})"};
+    {
+        // The next Drive list would hit quota. No second lookup of the same
+        // state or separate lookups of four absent legacy names are needed.
+        DriveTestProvider drive({root, account, app, empty, empty, quota});
+        AppState_Init(&drive);
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::NotFound && drive.Urls().size() == 4,
+              "first sync reads all state names in a single app folder listing");
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::NotFound && drive.Urls().size() == 5,
+              "begin batch rechecks the base exactly once");
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::FetchFailed,
+              "Drive quota failure is not an empty inventory");
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::FetchFailed && drive.Urls().size() == 6,
+              "the quota cooldown prevents extra requests");
+        AppState_Shutdown();
+    }
+    {
+        DriveTestProvider drive({root, account, app, empty});
+        AppState_Init(&drive);
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::NotFound, "establish the last API dispatch");
+        {
+            ProviderDeadline deadline(std::chrono::milliseconds(15));
+            CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::FetchFailed && drive.Urls().size() == 4,
+                  "a request that cannot be paced within the RPC budget does not go on the wire");
+        }
+        AppState_Shutdown();
+    }
+    {
+        DriveTestProvider drive({root, account, empty, app, state, native});
+        AppState_Init(&drive);
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::NotFound, "new shortcut has no folder");
+        auto reread = FetchCloudState(77, shortcut);
+        CHECK(reread.status == StateFetchStatus::Ok && reread.state.cn == 1,
+              "a newly created remote state is visible immediately on base recheck");
+        AppState_Shutdown();
+    }
+    {
+        DriveTestProvider drive({root, account, app, empty, quota});
+        AppState_Init(&drive);
+        CHECK(FetchCloudState(77, 440).status == StateFetchStatus::NotFound && drive.Urls().size() == 4,
+              "a missing Steam state at startup does not burn quota on individual legacy probes");
+        AppState_Shutdown();
+    }
+    for (const auto& response : {HttpResp{200, R"({"files":[],"incompleteSearch":true})"},
+                                 HttpResp{200, R"({"files":[] )"}, HttpResp{404}, HttpResp{503}}) {
+        DriveTestProvider drive({root, account, app, response});
+        AppState_Init(&drive);
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::FetchFailed,
+              "unreliable metadata cannot authorize an upload");
+        AppState_Shutdown();
+    }
+    {
+        DriveTestProvider drive({root, account, app, HttpResp{200, R"({"files":[],"nextPageToken":"more"})"},
+            HttpResp{200, R"({"files":[{"id":"old","name":"manifest.dat","mimeType":"application/octet-stream"}]})"}});
+        AppState_Init(&drive);
+        CHECK(FetchCloudState(77, shortcut).status == StateFetchStatus::ParseFailed && drive.Urls().size() == 5,
+              "a legacy manifest on a later page still blocks native sync");
+        AppState_Shutdown();
+    }
+}
+
+static void TestShortcutBlobs() {
+    const std::string prefix = "77/4026531841/blobs/";
+    const std::string alias = ".stm-shortcut-cloud/77/4026531841/";
+    const std::string sha(40, 'a');
+    const auto folder = [](const std::string& id) {
+        return HttpResp{200, "{\"files\":[{\"id\":\"" + id + "\"}]}"};
+    };
+    const auto entry = [](std::string id, std::string name, std::string parent, bool dir = true) {
+        return "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"parents\":[\"" + parent +
+            "\"],\"mimeType\":\"" + (dir ? "application/vnd.google-apps.folder\"}" : "application/octet-stream\",\"size\":\"3\"}");
+    };
+    const auto page = [](const std::string& items) { return HttpResp{200, "{\"files\":[" + items + "]}"}; };
+    const auto root = entry("alias", ".stm-shortcut-cloud", "blobs");
+    const auto uid = entry("uid", "77", "alias");
+    const auto game = entry("game", "4026531841", "uid");
+    std::string profiles, files, leaves;
+    for (int i = 0; i < 5; ++i) {
+        const auto profile = "profile" + std::to_string(i);
+        if (i) profiles += ',';
+        profiles += entry(profile, profile, "game");
+        for (int j = 0; j < 4; ++j) {
+            const auto file = "file" + std::to_string(i * 4 + j);
+            if (i || j) { files += ','; leaves += ','; }
+            files += entry(file, std::to_string(j), profile);
+            leaves += entry("blob" + file, sha, file, false);
+        }
+    }
+    const auto tree = root + ',' + uid + ',' + game + ',' + profiles + ',' + files + ',' + leaves;
+    DriveTestProvider drive({folder("root"), folder("account"), folder("app"), folder("blobs"),
+        page(root), page(uid), page(game), page(profiles), page(files), page(leaves),
+        folder("blobs"), page(tree), folder("blobs"), page(files + ',' + leaves),
+        folder("blobs"), page(entry("bad", sha, "unrelated", false)),
+        folder("existing"), page(""), HttpResp{201, R"({"id":"new"})"},
+        page(""), HttpResp{403, R"({"error":{"errors":[{"reason":"userRateLimitExceeded"}]}})"}});
+    std::vector<ICloudProvider::FileInfo> result;
+    bool complete = false;
+    const auto verify = [&] {
+        return drive.ListChecked(prefix, result, &complete) && complete && result.size() == 20 &&
+            result[0].path == prefix + alias + "profile0/0/" + sha && result[0].size == 3 &&
+            result.back().path == prefix + alias + "profile4/3/" + sha;
+    };
+    CHECK(verify() && drive.Urls().size() == 10, "cold CAS listing groups sibling folders by level");
+    CHECK(verify() && drive.Urls().size() == 12, "warm CAS listing verifies 20 paths with two requests");
+    CHECK(drive.ListChecked(prefix, result, &complete) && complete && result.empty(),
+          "prefetched blobs whose ancestor disappeared cannot pass verification");
+    CHECK(!drive.ListChecked(prefix, result, &complete) && !complete, "unrelated parent rejects the listing");
+    drive.Transport().allowUpload = true;
+    const auto put = [&](char ch) {
+        return drive.UploadBatch({{prefix + alias + "profile0/0/" + std::string(40, ch), {1, 2, 3}}});
+    };
+    CHECK(put('a') && drive.Transport().uploads == 0, "existing CAS leaf skips upload");
+    CHECK(put('b') && drive.Transport().uploads == 1 && drive.Urls().size() == 19,
+          "one lookup and one multipart request for a missing blob");
+    CHECK(!put('c') && !put('c') && drive.Transport().uploads == 2 && drive.Urls().size() == 21,
+          "a quota response on upload stops other PUTs during cooldown");
+}
+
+static void TestColdShortcutUpload() {
+    const std::string prefix = "77/4026531841/blobs/profiles/";
+    const std::string sha(40, 'a');
+    const HttpResp quota{403, R"({"error":{"errors":[{"reason":"rateLimitExceeded"}]}})"};
+    auto folder = [](const std::string& id) { return HttpResp{200, "{\"files\":[{\"id\":\"" + id + "\"}]}"}; };
+    const HttpResp empty{200, R"({"files":[]})"};
+    for (int workers : {1, 10}) {
+        DriveTestProvider drive({});
+        std::atomic<int> appReads{0}, childReads{0}, creates{0}, puts{0}, successes{0};
+        std::mutex timing;
+        auto previous = std::chrono::steady_clock::time_point::min();
+        int bursts = 0;
+        const auto query = [](const std::string& path, const std::string& q) {
+            return path.find(HttpUtil::UrlEncode(q)) != path.npos;
+        };
+        drive.Transport().handle = [&](const char* method, const std::string& path, const std::string& body) -> HttpResp {
+            {
+                std::lock_guard lock(timing);
+                const auto now = std::chrono::steady_clock::now();
+                if (previous != std::chrono::steady_clock::time_point::min() &&
+                    now - previous < std::chrono::milliseconds(150)) {
+                    ++bursts;
+                    return quota;
+                }
+                previous = now;
+            }
+            if (std::strcmp(method, "GET") == 0 && path.starts_with("/drive/v3/files?q=")) {
+                if (query(path, "name='CloudRedirect'")) return folder("root");
+                if (query(path, "'root' in parents")) return folder("account");
+                if (query(path, "'account' in parents")) {
+                    if (++appReads > 1) return quota;
+                    // Keep the folder absent while other Steam PUTs reach the cold path.
+                    if (workers > 1) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    return empty;
+                }
+                ++childReads;
+                return workers == 1 ? quota : empty;
+            }
+            if (std::strcmp(method, "POST") == 0 && path == "/drive/v3/files?fields=id") {
+                if (body.find("application/vnd.google-apps.folder") == body.npos) return HttpResp{400};
+                return HttpResp{201, "{\"id\":\"created-" + std::to_string(++creates) + "\"}"};
+            }
+            if (std::strcmp(method, "POST") == 0 && path.starts_with("/upload/drive/v3/files?")) {
+                if (body.find(sha) == body.npos) return HttpResp{400};
+                ++puts;
+                return HttpResp{201, R"({"id":"blob"})"};
+            }
+            return HttpResp{500};
+        };
+        std::latch start(workers);
+        std::vector<std::thread> pending;
+        for (int i = 0; i < workers; ++i) {
+            pending.emplace_back([&, i] {
+                start.arrive_and_wait();
+                if (drive.UploadBatch({{prefix + "slot" + std::to_string(i) + "/" + sha, {1, 2, 3}}})) ++successes;
+            });
+        }
+        for (auto& thread : pending) thread.join();
+        CHECK(successes == workers && puts == workers, "first upload can recreate a deleted app folder");
+        CHECK(bursts == 0, "parallel Steam PUTs pace the mixed metadata GETs and upload POSTs below the simulated limit");
+        CHECK(appReads == 1 && creates == 3 + workers,
+              "parallel PUTs share a cold lookup and create only app, blobs and exact save folders");
+        if (workers == 1) CHECK(childReads == 0, "do not spend quota on GETs under a folder just created by this PUT");
+    }
+}
+
+static void TestResumableQuota() {
+    DriveTestProvider drive({});
+    HttpResp session{200};
+    session.location = "https://example.invalid/session";
+    int requests = 0, mediaRequests = 0;
+    drive.Transport().handle = [&](const char* method, const std::string& path, const std::string&) {
+        ++requests;
+        if (std::strcmp(method, "POST") == 0 && path.starts_with("/upload/drive/v3/files?uploadType=resumable"))
+            return session;
+        if (std::strcmp(method, "GET") == 0 && path.find("and%20mimeType%21%3D") != path.npos)
+            return HttpResp{200, R"({"files":[]})"};
+        return HttpResp{200, "{\"files\":[{\"id\":\"folder" + std::to_string(requests) + "\"}]}"};
+    };
+    drive.Transport().handleUrl = [&](const char* method, const std::string& url, const std::string& data) {
+        ++mediaRequests;
+        CHECK(std::strcmp(method, "PUT") == 0 && url == session.location && !data.empty(), "resumable media request");
+        return HttpResp{403, R"({"error":{"errors":[{"reason":"userRateLimitExceeded"}]}})"};
+    };
+    const std::string path = "77/4026531841/blobs/a.sav/" + std::string(40, 'a');
+    std::vector<uint8_t> bytes(5 * 1024 * 1024 + 1);
+    CHECK(!drive.UploadBatch({{path, bytes}}) && mediaRequests == 1,
+          "resumable PUT stops on a quota response instead of retrying immediately");
+    const auto before = requests;
+    CHECK(drive.CheckExists(path) == ICloudProvider::ExistsStatus::Error && requests == before,
+          "a quota response on a resumable PUT also blocks metadata calls");
+}
 
 int main() {
     char temp[] = "/tmp/cloudredirect-app-list-XXXXXX";
@@ -148,6 +461,11 @@ int main() {
         CHECK(drive.ListAppIdsCached(77, cacheRoot, ids, stale) && !stale && ids.empty() && drive.Urls().empty(),
               "a confirmed empty snapshot is distinguishable from a cache miss");
     }
+    TestOAuthClientBinding();
+    TestStateReads();
+    TestShortcutBlobs();
+    TestColdShortcutUpload();
+    TestResumableQuota();
     fs::remove_all(cacheRoot, ec);
     if (failures == 0) std::puts("google_drive_app_list_tests: ALL PASS");
     return failures == 0 ? 0 : 1;

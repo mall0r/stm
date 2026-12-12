@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace CloudIntercept { struct ShortcutFile; struct UploadBatchState; }
+
 namespace CloudStorage {
 
 struct CloudAppState; // defined in app_state.h
@@ -48,8 +50,14 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
                                  const std::vector<std::string>& uploads,
                                  const std::vector<std::string>& deletes);
 
+#ifdef __linux__
+bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::string& name,
+                        std::vector<uint8_t>& bytes);
+bool VerifyShortcutCache(const CloudIntercept::UploadBatchState& batch);
+#endif
+
 // Verify CAS blobs are durable before publishing; heals or drops phantoms.
-// Returns false only when blob listing is unavailable.
+// Linux shortcuts reject missing CAS paths and incomplete listings without modifying state.
 bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
                                      CloudAppState& state);
 
@@ -95,6 +103,7 @@ struct InflightSyncScope {
     InflightSyncScope& operator=(const InflightSyncScope&) = delete;
 };
 std::string CloudMetadataPath(uint32_t accountId, uint32_t appId, const std::string& name);
+std::string ShaToHex(const std::vector<uint8_t>& sha);
 bool DownloadCloudMetadataWithLegacyFallback(uint32_t accountId, uint32_t appId,
     const char* canonicalName, const char* legacyName,
     std::vector<uint8_t>& outData, bool* outUsedLegacy = nullptr);

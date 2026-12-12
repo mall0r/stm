@@ -126,9 +126,11 @@ function stubElement() {
   return {
     children: [],
     style: {},
+    events: {},
     classList: { add() {} },
     appendChild(child) { this.children.push(child); },
-    addEventListener() {},
+    setAttribute() {},
+    addEventListener(name, handler) { this.events[name] = handler; },
     get textContent() { return text + this.children.map((child) => child.textContent).join("\n"); },
     set textContent(value) { text = String(value); this.children = []; },
   };
@@ -195,7 +197,83 @@ async function testRendering() {
   eq(detailed.includes("1 " + S.appsFiles + " \u2022 5.3 KB"), true, "structured cloud stats are rendered");
 }
 
-testRendering().then(() => console.log("test_cloud_remote_ui: ALL PASS")).catch((error) => {
+async function testGameSettings() {
+  const body = stubElement();
+  const requests = [];
+  const shortcut = { appid: 4026531841, account: 7, name: "Example shortcut", shortcut: true,
+    enabled: false };
+  const art = "data:image/png;base64,Y292ZXI=";
+  context.window.Millennium = {
+    async callServerMethod(_plugin, method, args) {
+      if (method === "LumenCloudApps") return JSON.stringify({ success: true, apps: [],
+        accounts: [{ id: 7 }], games: [{ appid: 440, name: "TF2", enabled: true }, shortcut] });
+      if (method === "LumenCloudShortcutArtwork") {
+        eq(JSON.parse(args.json).appid, shortcut.appid, "asks for shortcut art only for the shortcut");
+        return JSON.stringify({ art });
+      }
+      eq(method, "LumenCloudSetGame", "toggle uses per-game RPC, not provider settings");
+      const request = JSON.parse(args.json);
+      requests.push(request);
+      return JSON.stringify({ success: true, game: Object.assign({},
+        request.shortcut ? shortcut : null, request) });
+    },
+  };
+  await context.window.__testCloudRenderAppsSection(body, S, { provider: "local" });
+  const elements = (parent) => parent.children.flatMap((child) => [child, ...elements(child)]);
+  const switches = elements(body).filter((e) => e.type === "checkbox");
+  eq(switches.length, 2, "games without backups still have toggles");
+  eq(switches[0].checked, true, "Steam toggle defaults on");
+  eq(switches[1].checked, false, "shortcut defaults off");
+  switches[0].checked = false;
+  switches[0].events.change();
+  eq(requests[0].appid, 440, "Steam toggle sends the correct app ID");
+  eq(requests[0].enabled, false, "Steam toggle sends the disabled choice");
+  const savePath = elements(body).find((e) => e.placeholder === S.gamePathPlaceholder);
+  savePath.value = "/mnt/game/saves";
+  switches[1].checked = true;
+  switches[1].events.change();
+  eq(requests[1].account, 7, "shortcut set is scoped to its Steam account");
+  eq(requests[1].path, savePath.value, "enabling a shortcut stores the manual path");
+  await new Promise((resolve) => setImmediate(resolve));
+  eq(body.textContent.includes(S.gameNativeCloudHint), true, "enabled shortcuts do not imply native availability");
+  eq(elements(body).some((e) => e.className === "lumen-cap" && e.src === art), true,
+    "non-Steam artwork uses the same Library capsule layout");
+  eq(elements(body).some((e) => e.readOnly), false, "no launch command to copy");
+}
+
+function testSteamAppCategories() {
+  const injector = fs.readFileSync(path.join(menuDir, "..", "injector.lua"), "utf8");
+  const expr = injector.match(/function injector\.cloud_game_types_expr[^]*?\[\[([^]*?)\]\]/)[1];
+  const types = { 440: 1, 701: 4, 702: 2, 703: 32, 704: 8, 705: 0 };
+  const window = { appStore: { GetAppOverviewByAppID: (id) =>
+    id in types ? { app_type: types[id] } : null } };
+  const result = vm.runInNewContext(expr + "[440,701,702,703,704,705,706])", { window });
+  eq(result[440], true, "games pass Steam library classification");
+  eq(result[704], true, "playable demos pass Steam library classification");
+  for (const id of [701, 702, 703]) eq(result[id], false, "tools, software and DLC aren't games");
+  eq(result[705], undefined, "unclassified entries don't masquerade as games");
+  eq(result[706], undefined, "missing metadata remains distinguishable from tools");
+}
+
+async function testSteamShortcutIcon() {
+  const injector = fs.readFileSync(path.join(menuDir, "..", "injector.lua"), "utf8");
+  const expr = injector.match(/function injector\.cloud_shortcut_icon_expr[^]*?\[\[([^]*?)\]\]/)[1];
+  const id = 4026531841;
+  const icon = "data:image/png;base64,aWNvbg==";
+  let requests = 0;
+  const window = { loginStore: { accountName: "Player" }, appStore: {
+    GetAppOverviewByAppID(appid) { eq(appid, id, "looks up the native shortcut"); return { BIsShortcut: () => true }; },
+    GetIconURLForApp() { return ++requests > 1 ? icon : null; },
+  } };
+  const run = () => vm.runInNewContext(expr + "id,'player')", { window, id, setTimeout });
+  eq(await run(), icon, "library icon can become available asynchronously");
+  window.loginStore.accountName = "other";
+  eq(await run(), null, "another Steam user's icon is not returned");
+}
+
+testRendering().then(testGameSettings).then(testSteamAppCategories).then(testSteamShortcutIcon).then(() => {
+  console.log("test_cloud_remote_ui: ALL PASS");
+}).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

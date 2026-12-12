@@ -13,6 +13,10 @@
 #include "log.h"
 #include "common.h"
 #include "json.h"
+#include "shortcut_save_key.h"
+#ifdef __linux__
+#include "batch_tracker.h"
+#endif
 #include <fstream>
 #include <filesystem>
 #include <sstream>
@@ -337,7 +341,7 @@ static void RemoveLocalBlobsNotInCloud(uint32_t accountId, uint32_t appId,
 
 
 // Hex-encode a 20-byte SHA1 as a 40-char lowercase hex string.
-static std::string ShaToHex(const std::vector<uint8_t>& sha) {
+std::string ShaToHex(const std::vector<uint8_t>& sha) {
     std::string hex;
     hex.reserve(sha.size() * 2);
     for (uint8_t b : sha) {
@@ -350,10 +354,10 @@ static std::string ShaToHex(const std::vector<uint8_t>& sha) {
 
 // CAS blob path: "{accountId}/{appId}/blobs/{filename}/{sha1hex}"
 static std::string CloudBlobPathByNameAndSHA(uint32_t accountId, uint32_t appId,
-                                             const std::string& filename,
+                                             std::string_view filename,
                                              const std::string& shaHex) {
     return std::to_string(accountId) + "/" + std::to_string(appId) +
-           "/blobs/" + filename + "/" + shaHex;
+           "/blobs/" + std::string(filename) + "/" + shaHex;
 }
 
 // Legacy CAS path: "{account}/{app}/blobs/{sha1hex}" (migration read-only)
@@ -1311,6 +1315,33 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
     InflightSyncScope guard;
     const bool cloudActive = guard && g_provider;
 
+    if (ShortcutSaveKey::IsShortcut(appId)) {
+        // Native transfers name the advertised SHA. Never promote or delete an
+        // older helper blob, or substitute a newer/local version mid-download.
+        if (!cloudActive || !ShortcutSaveKey::Contains(accountId, appId, filename) ||
+            expectedShaHex.size() != 40 || expectedShaHex.find_first_not_of("0123456789abcdef") != expectedShaHex.npos)
+            return {};
+        std::vector<uint8_t> data;
+        const auto matches = [&] {
+            return ShaToHex(FileUtil::SHA1(data.data(), data.size())) == expectedShaHex;
+        };
+        if (!(TryReadCachedBlob(localPath, filename, data) && matches())) {
+            const auto relative = ShortcutSaveKey::Relative(accountId, appId, filename);
+            const auto path = CloudBlobPathByNameAndSHA(accountId, appId, relative, expectedShaHex);
+            data.clear();
+            if (!g_provider->Download(path, data)) {
+                // Existing native backups used the virtual Steam prefix on
+                // disk. Only try that exact old key when the new key is absent.
+                if (g_provider->CheckExists(path) != ICloudProvider::ExistsStatus::Missing ||
+                    !g_provider->Download(CloudBlobPathByNameAndSHA(accountId, appId, filename, expectedShaHex), data))
+                    return {};
+            }
+            if (!matches()) return {};
+        }
+        if (found) *found = true;
+        return data;
+    }
+
     // Account-scope: filename-addressed.
     if (cloudActive && appId == CloudIntercept::kAccountScopeAppId) {
         std::string cloudPath = CloudBlobPath(accountId, appId, filename);
@@ -1646,6 +1677,7 @@ bool DeleteBlobStaged(uint32_t accountId, uint32_t appId,
     if (localPath.empty()) return false; // path traversal blocked
     std::error_code ec;
     std::filesystem::remove(FileUtil::Utf8ToPath(localPath), ec);
+    if (ec && ShortcutSaveKey::IsShortcut(appId)) return false;
 
     // Empty-parent cleanup routed through LocalStorage to share the
     // WriteFileNoIncrement mutex (avoids TOCTOU on concurrent writes).
@@ -1666,6 +1698,31 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
     if (state.files.empty()) return true;
 
     InflightSyncScope guard;
+#ifdef __linux__
+    if (ShortcutSaveKey::IsShortcut(appId)) {
+        // Shortcut downloads use the exact filename/SHA path. A cached hash,
+        // legacy copy or the same SHA under a different name is not sufficient.
+        if (!guard || !g_provider || !g_provider->IsAuthenticated()) return false;
+        std::vector<ICloudProvider::FileInfo> listing;
+        bool complete = false;
+        const auto prefix = CloudBlobPath(accountId, appId, "");
+        if (!g_provider->ListChecked(prefix, listing, &complete) || !complete) return false;
+        std::unordered_map<std::string, uint64_t> sizes;
+        for (auto& blob : listing) sizes.emplace(std::move(blob.path), blob.size);
+        for (const auto& [name, file] : state.files) {
+            const auto relative = ShortcutSaveKey::Relative(accountId, appId, name);
+            if (relative.empty()) return false;
+            const auto sha = ShaToHex(file.sha);
+            auto it = sizes.find(CloudBlobPathByNameAndSHA(accountId, appId, relative, sha));
+            if (it == sizes.end()) it = sizes.find(CloudBlobPathByNameAndSHA(accountId, appId, name, sha));
+            if (it == sizes.end() || it->second != file.size) {
+                LOG("[CloudStorage] Shortcut app %u: missing or incomplete CAS blob %s", appId, name.c_str());
+                return false;
+            }
+        }
+        return true;
+    }
+#endif
     if (!guard) return true;                 // shutting down: leave state untouched
     if (!g_provider || !g_provider->IsAuthenticated())
         return true;                         // local-only: nothing to verify against
@@ -1823,6 +1880,7 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
 
         // CAS: upload to blobs/{filename}/{sha}; skip if already exists.
         auto sha = FileUtil::SHA1(data.data(), data.size());
+
         std::string shaHex = ShaToHex(sha);
         ICloudProvider::UploadItem item;
         item.path = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
@@ -1832,6 +1890,7 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
     }
 
     if (!batchItems.empty()) {
+
         // CAS dedup moved into UploadBatch's parallel workers (per-file, native-faithful).
         if (!g_provider->UploadBatch(batchItems)) {
             LOG("[CloudStorage] PromoteStagedBatch app %u batch %llu: batch upload failed",
@@ -1856,6 +1915,41 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
     InvalidateBlobListingCache(accountId, appId);
     return true;
 }
+
+#ifdef __linux__
+bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::string& name,
+                        std::vector<uint8_t>& bytes) {
+    const auto& grant = file.grant;
+    InflightSyncScope guard;
+    if (!guard || !file.batchId || !ShortcutSaveKey::Contains(grant.account, grant.app, name) ||
+        CloudIntercept::IsReservedBlobFilename(name) || !g_provider || !g_provider->IsAuthenticated() ||
+        file.expected.sha.size() != 20 || file.expected.size != bytes.size() ||
+        FileUtil::SHA1(bytes.data(), bytes.size()) != file.expected.sha || !ShortcutAccess::Valid(grant)) return false;
+
+    // The Steam PUT worker owns these bytes until the provider confirms the
+    // immutable object. Only CompleteBatch can make it visible in the manifest.
+    std::vector<ICloudProvider::UploadItem> items(1);
+    items[0].path = CloudBlobPathByNameAndSHA(grant.account, grant.app,
+        ShortcutSaveKey::Relative(grant.account, grant.app, name), ShaToHex(file.expected.sha));
+    items[0].data.swap(bytes);
+    const bool ok = g_provider->UploadBatch(items);
+    items[0].data.swap(bytes);
+    InvalidateBlobIndex(grant.account, grant.app);
+    InvalidateBlobListingCache(grant.account, grant.app);
+    return ok && ShortcutAccess::Valid(grant);
+}
+
+bool VerifyShortcutCache(const CloudIntercept::UploadBatchState& batch) {
+    const auto& grant = batch.grant;
+    for (const auto& [name, meta] : batch.uploadMeta) {
+        std::vector<uint8_t> bytes;
+        if (!ShortcutSaveKey::Contains(grant.account, grant.app, name) ||
+            !TryReadCachedBlob(LocalBlobPath(grant.account, grant.app, name), name, bytes) ||
+            bytes.size() != meta.size || FileUtil::SHA1(bytes.data(), bytes.size()) != meta.sha) return false;
+    }
+    return ShortcutAccess::Valid(grant);
+}
+#endif
 
 std::vector<uint64_t> ListStagedBatchIds(uint32_t accountId, uint32_t appId) {
     std::vector<uint64_t> batchIds;
@@ -2015,6 +2109,10 @@ bool HasLocalBlob(uint32_t accountId, uint32_t appId, const std::string& filenam
 // legacy-SHA blobs; deletes everything else. Requires complete listing.
 // Returns count deleted, or -1 on error.
 int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
+#ifdef __linux__
+    // A snapshot cannot rule out a concurrent native batch or an older helper backup.
+    if (ShortcutSaveKey::IsShortcut(appId)) return 0;
+#endif
     if (appId == CloudIntercept::kAccountScopeAppId) {
         LOG("[GC] Skipping GC for account-scope (appId=0) -- filename-addressed");
         return 0;
@@ -2112,8 +2210,11 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     std::vector<PromoteEntry> promotions;
 
     for (const auto& fi : remoteBlobs) {
-        if (fi.path.size() <= blobPrefix.size()) continue;
+        if (fi.path.size() <= blobPrefix.size() || !fi.path.starts_with(blobPrefix)) continue;
         std::string rel = fi.path.substr(blobPrefix.size());
+        // Keep old helper backups and any non-native blobs even when a native
+        // inventory eventually exists alongside them.
+        if (ShortcutSaveKey::IsShortcut(appId) && !ShortcutSaveKey::Contains(accountId, appId, rel)) continue;
 
         // 1. Canonical path: keep if path or content SHA is referenced (identical
         //    files share one blob; without SHA check, shared blob gets deleted).
@@ -3171,7 +3272,8 @@ std::vector<uint32_t> SyncAllFromCloud(uint32_t accountId) {
 } // namespace CloudStorage
 
 // Factory implementation (declared in cloud_provider.h)
-std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
+std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name,
+                                                    const std::string& configJson) {
     // case-insensitive compare
     std::string lower = name;
     for (auto& c : lower) c = (char)tolower((unsigned char)c);
@@ -3196,7 +3298,7 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
         return p;
     };
     if (lower == "gdrive") {
-        return wireAuthCallback(std::make_unique<GoogleDriveProvider>());
+        return wireAuthCallback(std::make_unique<GoogleDriveProvider>(configJson));
     }
     if (lower == "onedrive") {
         return wireAuthCallback(std::make_unique<OneDriveProvider>());

@@ -1,5 +1,8 @@
 #include "batch_tracker.h"
 #include "cloud_metadata_paths.h"
+#ifdef __linux__
+#include "cloud_storage.h"
+#endif
 #include "log.h"
 
 namespace CloudIntercept {
@@ -40,6 +43,82 @@ void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, ui
     state.declaredDeletes = declaredDeletes;
     g_activeUploadBatches[key] = std::move(state);
 }
+
+#ifdef __linux__
+void BatchTracker_BeginShortcut(UploadBatchState batch) {
+    const auto key = MakeAppAccountKey(batch.grant.account, batch.grant.app);
+    std::lock_guard lock(g_uploadBatchMutex);
+    g_activeUploadBatches.insert_or_assign(key, std::move(batch));
+}
+
+ShortcutFile BatchTracker_ShortcutFile(uint32_t accountId, uint32_t appId,
+                                       const std::string& filename, bool deleting) {
+    std::lock_guard lock(g_uploadBatchMutex);
+    const auto it = g_activeUploadBatches.find(MakeAppAccountKey(accountId, appId));
+    if (it == g_activeUploadBatches.end()) return {};
+    const auto& batch = it->second;
+    if (deleting) {
+        if (!batch.expectedDeletes.contains(filename)) return {};
+        return {batch.batchId, batch.grant, {}};
+    }
+    const auto file = batch.expectedUploads.find(filename);
+    if (file == batch.expectedUploads.end() || batch.uploads.contains(filename)) return {};
+    return {batch.batchId, batch.grant, file->second};
+}
+
+// Loopback bytes belong to one declaration, not the per-app disk cache. A
+// replacement batch destroys unconsumed bytes, including zero-length files.
+static UploadBatchState* FindPutLocked(const ShortcutFile& file, const std::string& filename) {
+    auto it = g_activeUploadBatches.find(MakeAppAccountKey(file.grant.account, file.grant.app));
+    if (it == g_activeUploadBatches.end()) return nullptr;
+    auto& batch = it->second;
+    const auto expected = batch.expectedUploads.find(filename);
+    if (batch.batchId != file.batchId || batch.grant != file.grant || batch.uploads.contains(filename) ||
+        expected == batch.expectedUploads.end() || expected->second.sha != file.expected.sha ||
+        expected->second.size != file.expected.size) return nullptr;
+    return &batch;
+}
+
+bool BatchTracker_Put(const ShortcutFile& file, const std::string& filename, std::vector<uint8_t> bytes) {
+    {
+        std::lock_guard lock(g_uploadBatchMutex);
+        if (!FindPutLocked(file, filename)) return false;
+    }
+    // Keep network I/O off the engine and outside the tracker lock. A batch
+    // may have been replaced or sealed while this PUT was in flight.
+    if (!CloudStorage::UploadShortcutBlob(file, filename, bytes)) return false;
+    std::lock_guard lock(g_uploadBatchMutex);
+    auto* batch = FindPutLocked(file, filename);
+    if (!batch) return false;
+    batch->pendingPuts.insert_or_assign(filename, std::move(bytes));
+    return true;
+}
+
+bool BatchTracker_TakePut(const ShortcutFile& file, const std::string& filename, std::vector<uint8_t>& bytes) {
+    std::lock_guard lock(g_uploadBatchMutex);
+    auto* batch = FindPutLocked(file, filename);
+    if (!batch) return false;
+    auto node = batch->pendingPuts.extract(filename);
+    if (node.empty()) return false;
+    bytes = std::move(node.mapped());
+    return true;
+}
+
+bool BatchTracker_ExpectUpload(const ShortcutFile& file, const std::string& filename,
+                               UploadFileMeta meta, uint32_t platforms) {
+    std::lock_guard lock(g_uploadBatchMutex);
+    auto it = g_activeUploadBatches.find(MakeAppAccountKey(file.grant.account, file.grant.app));
+    if (it == g_activeUploadBatches.end() || it->second.batchId != file.batchId) return false;
+    auto& batch = it->second;
+    auto expected = batch.expectedUploads.find(filename);
+    if (expected == batch.expectedUploads.end() || batch.uploads.contains(filename)) return false;
+    const auto& old = expected->second;
+    if (!old.sha.empty() && (old.sha != meta.sha || old.size != meta.size)) return false;
+    expected->second = std::move(meta);
+    batch.filePlatforms[filename] = platforms;
+    return true;
+}
+#endif
 
 void BatchTracker_RecordUpload(uint32_t accountId, uint32_t appId,
                                const std::string& filename,

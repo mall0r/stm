@@ -54,6 +54,11 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
 RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBody);
 RpcResult HandleDeleteFile(uint32_t appId, const std::vector<PB::Field>& reqBody);
 
+#ifdef __linux__
+// Handle shortcut ExitSyncDone inline, while the dispatch grant is still in scope.
+void HandleShortcutExitSync(uint32_t accountId, uint32_t appId, const std::vector<PB::Field>& fields);
+#endif
+
 void ShutdownRpcHandlers();
 
 void RecordConflictResolution(uint32_t appId, bool choseLocal);

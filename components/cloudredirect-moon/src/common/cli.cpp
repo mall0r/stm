@@ -32,6 +32,7 @@
 #include <Windows.h>
 #include <Shlobj.h>
 #else
+#include <cerrno>
 #include <unistd.h>
 #include <pwd.h>
 #include "xdg.h"
@@ -55,9 +56,14 @@ static std::string GetConfigDir() {
 #endif
 }
 
-static std::string GetTokenPath(const std::string& provider) {
+struct CliProviderConfig {
+    std::string json;
+    std::string tokenPath;
+};
+
+static CliProviderConfig ReadProviderConfig(const std::string& provider) {
     std::string configDir = GetConfigDir();
-    if (configDir.empty()) return "";
+    if (configDir.empty()) return {};
 
     std::string configJson;
     std::string configPath = configDir + "config.json";
@@ -74,7 +80,8 @@ static std::string GetTokenPath(const std::string& provider) {
         fclose(f);
     }
 
-    return ResolveProviderTokenPath(configDir, configJson, provider);
+    auto tokenPath = ResolveProviderTokenPath(configDir, configJson, provider);
+    return {std::move(configJson), std::move(tokenPath)};
 }
 
 static std::string NormalizeCloudRoot(std::string cloudRoot) {
@@ -155,12 +162,12 @@ static bool ListProviderSubfolders(ICloudProvider* provider,
 }
 
 std::string CmdAuthStatus(const std::string& provider) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
     
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -182,12 +189,12 @@ std::string CmdAuthStatus(const std::string& provider) {
 }
 
 std::string CmdListRemoteApps(const std::string& provider, const std::string& accountId) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
     
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -257,12 +264,12 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
         if (parsed.ec != std::errc{} || parsed.ptr != end) return JsonError("Invalid account ID");
     }
 
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
     
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -312,12 +319,12 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
 }
 
 std::string CmdListRemoteAppFiles(const std::string& provider, const std::string& accountId, const std::string& appId) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -367,12 +374,12 @@ std::string CmdListRemoteAppFiles(const std::string& provider, const std::string
 }
 
 std::string CmdDeleteRemoteApp(const std::string& provider, const std::string& accountId, const std::string& appId) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
     
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -410,12 +417,12 @@ std::string CmdDeleteRemoteApp(const std::string& provider, const std::string& a
 }
 
 std::string CmdListBlobs(const std::string& provider, const std::string& accountId, const std::string& appId) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
     
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -473,12 +480,12 @@ std::string CmdListBlobs(const std::string& provider, const std::string& account
 
 // Search cloud for all stats.json files; returns JSON array of {account_id, app_id, content}.
 std::string CmdListAllStats(const std::string& provider) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -563,12 +570,12 @@ std::string CmdListAllStats(const std::string& provider) {
 
 std::string CmdDownloadBlob(const std::string& provider, const std::string& accountId,
                             const std::string& appId, const std::string& blobName) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -605,12 +612,12 @@ std::string CmdDownloadBlob(const std::string& provider, const std::string& acco
 
 std::string CmdDeleteBlobs(const std::string& provider, const std::string& accountId, const std::string& appId,
                            const std::vector<std::string>& blobNames) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
     
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -663,7 +670,7 @@ std::string CmdDeleteBlobs(const std::string& provider, const std::string& accou
 
 std::string CmdSyncRemoteApp(const std::string& provider, const std::string& accountId, const std::string& appId,
                              const std::string& cloudRootArg) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
@@ -674,7 +681,7 @@ std::string CmdSyncRemoteApp(const std::string& provider, const std::string& acc
         return JsonError("Invalid account_id or app_id");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -727,7 +734,7 @@ std::string CmdSyncRemoteApp(const std::string& provider, const std::string& acc
 
 std::string CmdSyncAllRemoteApps(const std::string& provider, const std::string& accountId,
                                  const std::string& cloudRootArg) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
@@ -737,7 +744,7 @@ std::string CmdSyncAllRemoteApps(const std::string& provider, const std::string&
         return JsonError("Invalid account_id");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -804,7 +811,7 @@ std::string CmdPruneLocalLegacyMetadata(const std::string& cloudRootArg) {
 
 std::string CmdPublishFullManifest(const std::string& provider, const std::string& accountId, const std::string& appId,
                                    const std::string& cloudRootArg) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
@@ -815,7 +822,7 @@ std::string CmdPublishFullManifest(const std::string& provider, const std::strin
         return JsonError("Invalid account_id or app_id");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -1025,12 +1032,12 @@ static bool ListAllFiles(ICloudProvider* prov,
 }
 
 std::string CmdScanAll(const std::string& provider) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -1087,13 +1094,13 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
     };
 
     // Resolve token paths for both providers.
-    std::string srcTokenPath = GetTokenPath(srcProvider);
+    auto [srcConfigJson, srcTokenPath] = ReadProviderConfig(srcProvider);
     if (srcTokenPath.empty()) {
         emitLine(JsonObject({{"type", JsonString("error")},
                              {"message", JsonString("Cannot determine config directory for source provider")}}));
         return 1;
     }
-    std::string dstTokenPath = GetTokenPath(dstProvider);
+    auto [dstConfigJson, dstTokenPath] = ReadProviderConfig(dstProvider);
     if (dstTokenPath.empty()) {
         emitLine(JsonObject({{"type", JsonString("error")},
                              {"message", JsonString("Cannot determine config directory for dest provider")}}));
@@ -1116,7 +1123,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
     emitStatus("authenticating", "Connecting to " + srcProvider + "...", -1, -1, -1);
 
     // Create and init source provider.
-    auto src = CreateCloudProvider(srcProvider);
+    auto src = CreateCloudProvider(srcProvider, srcConfigJson);
     if (!src) {
         emitLine(JsonObject({{"type", JsonString("error")},
                              {"message", JsonString("Unknown source provider: " + srcProvider)}}));
@@ -1137,7 +1144,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
     emitStatus("authenticating", "Connecting to " + dstProvider + "...", -1, -1, -1);
 
     // Create and init dest provider.
-    auto dst = CreateCloudProvider(dstProvider);
+    auto dst = CreateCloudProvider(dstProvider, dstConfigJson);
     if (!dst) {
         src->Shutdown();
         emitLine(JsonObject({{"type", JsonString("error")},
@@ -1265,7 +1272,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
 
 std::string CmdGcBlobs(const std::string& provider, const std::string& accountId, const std::string& appId,
                        const std::string& cloudRootArg) {
-    std::string tokenPath = GetTokenPath(provider);
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
@@ -1276,7 +1283,7 @@ std::string CmdGcBlobs(const std::string& provider, const std::string& accountId
         return JsonError("Invalid account_id or app_id");
     }
 
-    auto prov = CreateCloudProvider(provider);
+    auto prov = CreateCloudProvider(provider, configJson);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
@@ -1352,6 +1359,18 @@ int RunCli(int argc, char** argv) {
     }
     
     const char* command = argv[2];
+#ifndef _WIN32
+    // Let old Lumen launch options fall back to Steam's original command.
+    if (strcmp(command, "shortcut-ready") == 0) return 1;
+    if (strcmp(command, "shortcut-run") == 0) {
+        // Ignore the legacy account and app IDs; run only the command after --.
+        if (argc < 7 || strcmp(argv[5], "--") != 0) return 2;
+        execvp(argv[6], argv + 6);
+        const int error = errno;
+        fprintf(stderr, "[CloudRedirect shortcut] %s\n", strerror(error));
+        return error == ENOENT ? 127 : 126;
+    }
+#endif
     std::string result;
     
     if (strcmp(command, "auth-status") == 0) {

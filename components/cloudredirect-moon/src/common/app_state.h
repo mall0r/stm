@@ -6,10 +6,13 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace CloudStorage {
+
+inline constexpr char kStateFilename[] = "state.cloudredirect";
 
 // Mirrors CCloud_AppFileInfo proto fields.
 struct FileEntry {
@@ -20,6 +23,7 @@ struct FileEntry {
     uint32_t platformsToSync = 0xFFFFFFFFu; // Platform bitmask -- proto field 6
     uint32_t rootIndex = 0;         // Path prefix index -- proto field 7
     uint32_t machineIndex = 0;      // Machine name index -- proto field 8
+    bool operator==(const FileEntry&) const = default;
 };
 
 struct SessionLock {
@@ -27,6 +31,7 @@ struct SessionLock {
     std::string machineName;
     uint64_t timeLastUpdated = 0;   // Unix timestamp
     std::string operation;          // "active", "uploading", "suspended", or empty
+    bool operator==(const SessionLock&) const = default;
 };
 
 // PICS ufs quota cached for KV injection. Zero = not yet fetched or PICS returned 0.
@@ -35,6 +40,7 @@ struct AppQuotaConfig {
     uint32_t maxNumFiles = 0;       // ufs.maxnumfiles (file count)
     uint64_t fetchedAtUnix = 0;     // Unix timestamp of last successful fetch
     uint64_t lastSeenBuildId = 0;   // appBuildId at time of fetch; mismatch = stale
+    bool operator==(const AppQuotaConfig&) const = default;
 };
 
 // Both > 0 means usable; zero = PICS failure marker, use fallback.
@@ -53,6 +59,7 @@ struct CloudAppState {
     std::unordered_map<std::string, FileEntry> files;
 
     bool hasActiveSession() const;
+    bool operator==(const CloudAppState&) const = default;
 };
 
 // Result of fetching state from cloud provider.
@@ -84,10 +91,12 @@ StateFetchResult FetchCloudState(uint32_t accountId, uint32_t appId);
 uint64_t FetchCloudCN(uint32_t accountId, uint32_t appId);
 
 // Time-bounded live fetch (worker + deadline); timeout warms serve cache for next call.
+// Linux shortcut RPCs instead fetch inline in their grant scope, with provider timeouts.
 StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
                                         int deadlineMs);
 
-// Serve-path cache accessor: returns cached state if fresh + no foreign session, else live fetch.
+// Serve-path cache accessor: returns cached state if fresh + no foreign session, else live.
+// Linux shortcut RPCs always use a live, scoped read.
 // Not for read-modify-write callers.
 StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId);
 
@@ -96,9 +105,18 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId);
 void NoteOwnClientId(uint64_t clientId);
 
 // Publish cloud state. Refuses to regress CN (re-checks provider).
-// lockOnly=true skips blob verify/heal (session-release publish only).
+// lockOnly=true skips blob verify/heal for session-only updates.
+// Native shortcut RPCs supply the exact inventory read before the mutation.
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
-                       const CloudAppState& state, bool lockOnly = false);
+                       const CloudAppState& state, bool lockOnly = false,
+                       const StateFetchResult* shortcutBase = nullptr);
+
+#ifdef __linux__
+// Compatibility files follow committed shortcut state, never the reverse.
+void ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn);
+// Queue worker only, with the scope captured from the native RPC restored.
+bool RepairShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t minCN, std::string_view token);
+#endif
 
 std::string SerializeState(const CloudAppState& state);
 bool DeserializeState(const std::string& json, CloudAppState& outState);

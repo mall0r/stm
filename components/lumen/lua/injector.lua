@@ -703,10 +703,19 @@ function Conn:connect()
   send_cmd(c, self.session, "Page.enable")
   self:_enable_fetch()
   send_cmd(c, self.session, "Runtime.addBinding", { name = BINDING })
-  -- Do NOT inject yet: injecting while the UI is still initializing blanks the
-  -- Steam render (Phase 4 finding). Gate the first injection on readiness —
-  -- probe document.readyState now (covers the already-loaded case) and also
-  -- inject on Page.loadEventFired (covers the still-loading case).
+  local shortcut_cloud_js = self.assets and self.assets.shortcut_cloud_js
+  if self.title == "SharedJSContext" and shortcut_cloud_js then
+    -- Discovery has already passed the shell boot gate. Arm just the factory
+    -- patch for subsequent documents, and try the current one without waiting
+    -- for its DOM. The script guards its own origin/frame and needs no token
+    -- to stage factories; readiness calls wait for the normal token injection.
+    send_cmd(c, self.session, "Page.addScriptToEvaluateOnNewDocument",
+      { source = shortcut_cloud_js })
+    send_cmd(c, self.session, "Runtime.evaluate",
+      { expression = shortcut_cloud_js, returnByValue = true })
+  end
+  -- Keep ordinary assets behind the document gate (Phase 4 boot blank screen).
+  -- The probe covers already-loaded pages; Page.loadEventFired covers loading ones.
   self:_probe_ready()
   log("attached + bound: " .. self.title)
   return true
@@ -727,6 +736,12 @@ function Conn:inject()
   -- read it from, and without it every call they make is dropped.
   send_cmd(c, s, "Runtime.evaluate",
     { expression = polyfill.token_js(self.token), returnByValue = true })
+  if self.title == "SharedJSContext" and a.shortcut_cloud_js then
+    -- Unlike staging a chunk, binding to the live JSX runtime must wait for
+    -- Steam's startup imports and the ordinary document gate.
+    send_cmd(c, s, "Runtime.evaluate",
+      { expression = "window.__lumenInstallLiveShortcutCloud?.()", returnByValue = true })
+  end
   if a.polyfill then
     -- Built here, not in boot: it embeds THIS connection's binding token.
     send_cmd(c, s, "Runtime.evaluate",
@@ -845,11 +860,35 @@ function Conn:_on_binding(payload_str)
     else
       result = '{"ok":false}'
     end
+  elseif (req.fn == "LumenCloudShortcutStatus" or req.fn == "LumenCloudShortcutPreference") and
+      self.title ~= "SharedJSContext" then
+    result = '{"ready":false}'
   else
     result = injector.dispatch_method(self.registry, req.fn, req.args)
+    if (req.fn == "LumenCloudApps" or req.fn == "LumenCloudRemoteApps") and self.manager then
+      local ok, response = pcall(json.decode, result)
+      if ok and type(response) == "table" and response.success == true then
+        result = json.encode(require("cloudgames").filter_listings(response, function(ids)
+          return self.manager:cloud_game_types(ids)
+        end))
+      end
+    elseif req.fn == "LumenCloudShortcutArtwork" then
+      local ok, response = pcall(json.decode, result)
+      if ok and type(response) == "table" then
+        local art = response.art
+        if not art and response.login and self.manager then
+          art = self.manager:cloud_shortcut_icon(response.appid, response.login)
+        end
+        result = json.encode({ art = art })
+      end
+    end
   end
   -- Resolve the page-side promise. id + result passed as JS string literals.
-  local expr = polyfill.resolve_js(json.encode(tostring(id)), json.encode(result))
+  local jsid, jsresult = json.encode(tostring(id)), json.encode(result)
+  local expr = polyfill.resolve_js(jsid, jsresult)
+  if self.title == "SharedJSContext" and req.fn == "LumenCloudShortcutStatus" then
+    expr = "window.__lumenResolveShortcutCloud && window.__lumenResolveShortcutCloud(" .. jsid .. "," .. jsresult .. ")"
+  end
   send_cmd(self.sock, self.session, "Runtime.evaluate", { expression = expr })
 end
 
@@ -1177,6 +1216,59 @@ function State:set_launch_options(appid, options)
     end
   end
   return false
+end
+
+-- Steam app manifests describe installations, not the library category. Ask
+-- SharedJSContext for the same app type that Steam's Library uses, in one batch.
+function injector.cloud_game_types_expr(appids)
+  return [[(function(ids) {
+    var store = window.appStore;
+    if (!store || typeof store.GetAppOverviewByAppID !== 'function') return null;
+    var result = {};
+    ids.forEach(function(id) {
+      var app = store.GetAppOverviewByAppID(id);
+      var type = app && app.app_type;
+      if (typeof type !== 'number' || type === 0) return;
+      result[id] = type === 1 || type === 8; // Steam app types: Game, Demo
+    });
+    return result;
+  })(]] .. json.encode(appids) .. ")"
+end
+
+function State:cloud_game_types(appids)
+  local port = verified_cef_port()
+  if not port then return nil end
+  local shared = self:_shared_ws()
+  if not shared then return nil end
+  local types = cdpreq.evaluate(port, shared, injector.cloud_game_types_expr(appids), 0.75)
+  return type(types) == "table" and types or nil
+end
+
+-- Steam extracts shortcut icons (including Windows .exe icons). Use the
+-- same app store as the native Library; don't try to read arbitrary exe paths.
+function injector.cloud_shortcut_icon_expr(appid, account)
+  return [[(async function(id, account) {
+    var store = window.appStore;
+    if (!store || typeof store.GetIconURLForApp !== 'function') return null;
+    for (var i = 0; i < 5; ++i) {
+      if (!window.loginStore || String(window.loginStore.accountName || '').toLowerCase() !== account) return null;
+      var app = store.GetAppOverviewByAppID(id);
+      if (!app || typeof app.BIsShortcut !== 'function' || !app.BIsShortcut()) return null;
+      var icon = store.GetIconURLForApp(app);
+      if (typeof icon === 'string' && icon.length < 262144 &&
+          /^data:image\/(png|jpeg|gif|bmp|webp|x-icon|vnd\.microsoft\.icon);base64,/i.test(icon)) return icon;
+      await new Promise(function(resolve) { setTimeout(resolve, 45); });
+    }
+    return null;
+  })(]] .. tostring(appid) .. "," .. json.encode(account:lower()) .. ")"
+end
+
+function State:cloud_shortcut_icon(appid, account)
+  local port = verified_cef_port()
+  local shared = port and self:_shared_ws()
+  if not shared then return nil end
+  local icon = cdpreq.evaluate(port, shared, injector.cloud_shortcut_icon_expr(appid, account), 0.45)
+  return type(icon) == "string" and icon or nil
 end
 
 -- A queued automatic fix must not race Steam's post-install action or a Play

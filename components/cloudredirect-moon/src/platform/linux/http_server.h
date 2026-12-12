@@ -8,7 +8,8 @@
 
 namespace HttpServer {
 
-// Start blob HTTP server on 127.0.0.1 (OS-assigned port)
+// Start the same-process blob HTTP server on 127.0.0.1 (OS-assigned port).
+// Also publish the private, read-only shortcut readiness socket when possible.
 bool Start(const std::string& blobRoot, uint32_t accountId = 0);
 
 // Set the account ID for blob path namespacing

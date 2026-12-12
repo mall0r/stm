@@ -5,12 +5,14 @@
 #include "cloud_provider.h"
 #include "http_util.h"
 
+#include <chrono>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
 #include <functional>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cstdint>
 
@@ -21,6 +23,29 @@ extern std::atomic<uint64_t> g_rateLimitHits;
 // Max bytes in flight in UploadBatch (config.json "upload_inflight_mb", default
 // 24 MB). Lower keeps each large blob above the request receive timeout.
 extern std::atomic<uint64_t> g_uploadInFlightCapBytes;
+
+// A synchronous native Cloud RPC has one network budget, shared by metadata
+// requests, redirects and retries. No limit is inherited by blob workers.
+class ProviderDeadline {
+    using Clock = std::chrono::steady_clock;
+    using Millis = std::chrono::milliseconds;
+    inline static thread_local Clock::time_point end_ = Clock::time_point::max();
+    Clock::time_point previous_ = end_;
+public:
+    explicit ProviderDeadline(Millis budget) noexcept {
+        const auto end = Clock::now() + budget;
+        if (end < end_) end_ = end;
+    }
+    ~ProviderDeadline() { end_ = previous_; }
+    ProviderDeadline(const ProviderDeadline&) = delete;
+    ProviderDeadline& operator=(const ProviderDeadline&) = delete;
+
+    static Millis Limit(Millis requested) noexcept {
+        if (end_ == Clock::time_point::max()) return requested;
+        const auto left = std::chrono::duration_cast<Millis>(end_ - Clock::now());
+        return left <= Millis::zero() ? Millis::zero() : left < requested ? left : requested;
+    }
+};
 
 struct TransportOptions {
     bool allowInsecureHttp = false;   // permit plaintext http:// (LAN MinIO/Garage)
@@ -125,6 +150,9 @@ protected:
     virtual const char* AuthFailureName() const = 0;
     virtual const char* ApiHost() const = 0;
     virtual bool IsRateLimited(int status, const std::string& body) const = 0;
+    virtual uint64_t ApiSpacingMs() const noexcept { return 60; }
+    virtual std::string_view OAuthClientId() const noexcept { return {}; }
+    virtual bool VerifyUnboundToken() const noexcept { return false; }
 
     // Shared state
 
@@ -151,7 +179,9 @@ protected:
 
     // Shared methods
 
-    void ThrottleApiCall();
+    bool StartApiCall();
+    uint64_t QuotaWaitMs() const noexcept;
+    bool NoteRateLimit(const char* method, int attempt, const HttpUtil::HttpResp& response);
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;

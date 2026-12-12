@@ -62,9 +62,7 @@
     component.prototype.isReactComponent = true;
 
     var savedHooks;
-    var savedCreate = react.createElement;
-    var savedJsx = jsx && jsx.jsx;
-    var savedJsxs = jsx && jsx.jsxs;
+    var savedCreate, savedJsx, savedJsxs;
     var stubsApplied = false;
     var step = 0;
     var patchJsx = reactVersion.indexOf("19.") === 0;
@@ -72,6 +70,10 @@
     function applyStubs() {
       if (stubsApplied) return;
       stubsApplied = true;
+      // Other renderers can attach between notification renders.
+      savedCreate = react.createElement;
+      savedJsx = jsx && jsx.jsx;
+      savedJsxs = jsx && jsx.jsxs;
       savedHooks = {
         useContext: hooks.useContext,
         useCallback: hooks.useCallback,

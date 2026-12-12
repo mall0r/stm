@@ -78,6 +78,12 @@ function baseContext() {
     "standalone path accepts a notification");
   check(delivered && delivered.event.lumen === true && delivered.event.eType === 31,
     "standalone path tags and submits the Steam notification");
+  const cloud = () => null;
+  context.SP_JSX.jsx = cloud;
+  void ValveRenderer.contextType._currentValue;
+  check(context.SP_JSX.jsx !== cloud, "the renderer probe temporarily replaces the JSX builder");
+  void ValveRenderer.getDerivedStateFromProps;
+  check(context.SP_JSX.jsx === cloud, "a later notification preserves the newly attached Cloud adapter");
   const tree = ValveRenderer.prototype.render.call({ props: {
     group: { notifications: [delivered.event] }, location: 1,
   } });

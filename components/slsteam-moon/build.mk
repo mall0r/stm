@@ -487,6 +487,18 @@ test-audit-symbols:
 		tools/test_audit_symbols.cpp -o /tmp/test_audit_symbols
 	/tmp/test_audit_symbols
 
+.PHONY: test-native-shortcut-metadata
+bin/test-native-shortcut-metadata: tools/test_native_shortcut_metadata.cpp src/native_shortcut_metadata.cpp src/native_shortcut_metadata.hpp
+	@mkdir -p bin
+	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic $< -o $@
+
+bin/test-native-shortcut-metadata-audit.so: tools/test_native_shortcut_metadata_audit.cpp src/native_shortcut_metadata.cpp src/native_shortcut_metadata.hpp
+	@mkdir -p bin
+	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -fPIC -shared $(filter %.cpp,$^) -o $@
+
+test-native-shortcut-metadata: bin/test-native-shortcut-metadata
+	./bin/test-native-shortcut-metadata
+
 test-audit-eh:
 	$(CXX) $(CXXFLAGS) tools/test_audit_eh.cpp -o /tmp/test_audit_eh.so $(LDFLAGS)
 	printf 'int main() { return 0; }\n' | $(CXX) -x c++ - -o /tmp/test_audit_eh_main

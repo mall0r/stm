@@ -347,10 +347,11 @@ if [ "${XDG_SESSION_TYPE:-}" = "wayland" ] || [ -n "${GAMESCOPE_WAYLAND_DISPLAY:
     done
 fi
 
-# 6. Inject CloudRedirect if present
-for cand in "$HOME/.local/share/CloudRedirect/x86_64/cloud_redirect.so" \
-            "$HOME/.local/share/CloudRedirect/i686/cloud_redirect.so" \
-            "$HOME/.local/share/CloudRedirect/cloud_redirect.so"; do
+# 6. Use the active pair deployed by stm install. Old architecture-specific
+# copies may predate the shortcut metadata bridge.
+for cand in "$HOME/.local/share/CloudRedirect/cloud_redirect.so" \
+            "$HOME/.local/share/CloudRedirect/x86_64/cloud_redirect.so" \
+            "$HOME/.local/share/CloudRedirect/i686/cloud_redirect.so"; do
     if [ -f "$cand" ]; then
         export LD_PRELOAD="$cand${LD_PRELOAD:+:$LD_PRELOAD}"
         break
@@ -358,9 +359,9 @@ for cand in "$HOME/.local/share/CloudRedirect/x86_64/cloud_redirect.so" \
 done
 
 # 7. Inject SLSsteam if present
-for cand in "$HOME/.local/share/SLSsteam/x86_64/SLSsteam.so" \
-            "$HOME/.local/share/SLSsteam/i686/SLSsteam.so" \
-            "$HOME/.local/share/SLSsteam/SLSsteam.so"; do
+for cand in "$HOME/.local/share/SLSsteam/SLSsteam.so" \
+            "$HOME/.local/share/SLSsteam/x86_64/SLSsteam.so" \
+            "$HOME/.local/share/SLSsteam/i686/SLSsteam.so"; do
     if [ -f "$cand" ]; then
         export LD_AUDIT="$cand${LD_AUDIT:+:$LD_AUDIT}"
         break

@@ -1,5 +1,9 @@
 #include "cloud_hooks.h"
 #include "cloud_intercept.h"
+#include "app_sync_settings.h"
+#include "native_shortcut_cloud.h"
+#include "native_shortcut_paths.h"
+#include "shortcut_cloud_routing.h"
 #include "stats_hooks.h"
 #include "stats_eligibility.h"
 #include "gamesplayed_hook.h"
@@ -49,6 +53,8 @@ static std::atomic<SyncSend2_t>          g_origSyncSend2{nullptr};
 
 static std::atomic<bool> g_initialized{false};
 static std::atomic<bool> g_shuttingDown{false};
+static std::atomic<bool> g_shortcutTransportInstalled{false};
+static bool g_httpStarted = false;  // published by g_initialized
 static std::atomic<int>  g_hookRefCount{0};
 static std::atomic<bool> g_statsSyncEnabled{true}; // set false by config before any stats init
 
@@ -144,8 +150,9 @@ public:
 using SerializeToArray_t = void*(*)(void* msg, void* buffer);
 using ParseFromArray_t   = int(*)(void* msg, const void* data, int len);
 
-static SerializeToArray_t g_serializeToArray = nullptr;
-static ParseFromArray_t   g_parseFromArray   = nullptr;
+// Transport hooks can run while the init thread is still resolving these.
+static std::atomic<SerializeToArray_t> g_serializeToArray{nullptr};
+static std::atomic<ParseFromArray_t> g_parseFromArray{nullptr};
 
 static sigjmp_buf g_protoJmpBuf;
 static volatile sig_atomic_t g_inProtoCall = 0;
@@ -292,7 +299,8 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
 }
 
 static std::vector<uint8_t> SerializeMessage(void* msg) {
-    if (!msg || !g_serializeToArray) return {};
+    const auto serialize = g_serializeToArray.load(std::memory_order_acquire);
+    if (!msg || !serialize) return {};
 
     void** vtable = *(void***)msg;
     if (!vtable || !vtable[9]) return {};
@@ -315,12 +323,13 @@ static std::vector<uint8_t> SerializeMessage(void* msg) {
     if (size == 0 || size > 64 * 1024 * 1024) return {};
 
     std::vector<uint8_t> buf(size);
-    g_serializeToArray(msg, buf.data());
+    serialize(msg, buf.data());
     return buf;
 }
 
 static bool ParseIntoMessage(void* msg, const uint8_t* data, size_t len) {
-    if (!msg || !g_parseFromArray || !data || len == 0) return false;
+    const auto parse = g_parseFromArray.load(std::memory_order_acquire);
+    if (!msg || !parse || !data || len == 0) return false;
     if (len > (size_t)INT_MAX) return false;
     ProtoCrashGuard guard;
     int sig = sigsetjmp(g_protoJmpBuf, 1);
@@ -328,7 +337,7 @@ static bool ParseIntoMessage(void* msg, const uint8_t* data, size_t len) {
         LOG("[Hook] ParseFromArray helper crashed with signal %d while parsing %zu bytes", sig, len);
         return false;
     }
-    return g_parseFromArray(msg, data, (int)len) != 0;
+    return parse(msg, data, (int)len) != 0;
 }
 
 // Serialize a protobuf body object into a thread-local buffer for the
@@ -430,7 +439,7 @@ static void EnsureInitialized() {
                 MetadataSync::syncPlaytime.load() ? 1 : 0);
 
             if (!providerName.empty() && providerName != "local") {
-                provider = CreateCloudProvider(providerName);
+                provider = CreateCloudProvider(providerName, configStr);
                 if (provider) {
                     // Resolve the credential path the same way the CLI does:
                     // config.json token_paths[provider] -> legacy token_path ->
@@ -470,7 +479,8 @@ static void EnsureInitialized() {
         LocalStorage::Init(storageRoot);
         LocalMetadataStore::Init(storageRoot);
         PendingOpsJournal::Init(storageRoot);
-        HttpServer::Start(storageRoot, CloudIntercept::GetAccountId());
+        g_httpStarted = HttpServer::Start(storageRoot, CloudIntercept::GetAccountId()) &&
+                        HttpServer::GetPort() != 0;
 
         // Stats/achievement/playtime subsystem; skipped entirely when disabled.
         if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
@@ -597,6 +607,17 @@ static void EnsureInitialized() {
             });
         }
 
+        StatsHooks::SetProtobufHelpers(
+            [](void* msg) { return SerializeMessage(msg); },
+            [](void* msg, const uint8_t* data, size_t len) {
+                return ParseIntoMessage(msg, data, len);
+            });
+        } else {
+            LOG("[Stats] Stats sync disabled -- skipping StatsStore/StatsHandlers init");
+        }
+
+        // Native saves need to follow late client loading and login even when
+        // the user has opted out of stats. Keep the existing joined worker.
         // Background stats watcher & cross-device cloud poller (joined at shutdown).
         // - Every 5s: checks appcache/stats/UserGameStats_<acct>_<app>.bin and
         //   UserGameStatsSchema_<app>.bin for namespace apps so achievement unlocks
@@ -633,6 +654,8 @@ static void EnsureInitialized() {
                     });
                 }
                 if (g_shuttingDown.load(std::memory_order_acquire)) break;
+                NativeShortcutCloud::TryActivate();
+                if (!g_statsSyncEnabled.load(std::memory_order_relaxed)) continue;
 
                 // Watch local Steam stats/schema files and newly-eligible apps (e.g.
                 // after login when SLSsteam observes CheckAppOwnership for library apps).
@@ -726,14 +749,6 @@ static void EnsureInitialized() {
             }
             g_pollerExitCv.notify_all();
         });
-        StatsHooks::SetProtobufHelpers(
-            [](void* msg) { return SerializeMessage(msg); },
-            [](void* msg, const uint8_t* data, size_t len) {
-                return ParseIntoMessage(msg, data, len);
-            });
-        } else {
-            LOG("[Stats] Stats sync disabled -- skipping StatsStore/StatsHandlers/poller init");
-        }
 
         // Seed apps discovered after init (a game added mid-session). The
         // startup seed runs once over the initial set, so without this a newly
@@ -767,16 +782,146 @@ static void EnsureInitialized() {
 
 void CloudHooks::EnsureReady() {
     EnsureInitialized();
+    // DoInit calls this only after InstallHooks succeeds. SetOriginals is called
+    // before the vtable is patched, and lazy storage init alone isn't enough.
+    g_shortcutTransportInstalled.store(
+        !g_shuttingDown.load(std::memory_order_acquire) &&
+        g_initialized.load(std::memory_order_acquire) && g_httpStarted &&
+        g_origBYieldingSend.load(std::memory_order_acquire) &&
+        g_origNotificationDirect.load(std::memory_order_acquire) &&
+        g_origSyncSend2.load(std::memory_order_acquire) &&
+        g_serializeToArray.load(std::memory_order_acquire) &&
+        g_parseFromArray.load(std::memory_order_acquire), std::memory_order_release);
+    NativeShortcutCloud::TryActivate();
 }
 
+bool CloudHooks::NativeShortcutTransportReady() noexcept {
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        !g_shortcutTransportInstalled.load(std::memory_order_acquire)) return false;
+    try {
+        CloudStorage::InflightSyncScope guard;
+        return guard.entered && CloudStorage::IsCloudActive() &&
+               !g_shuttingDown.load(std::memory_order_acquire);
+    } catch (...) {
+        return false;
+    }
+}
+
+#if defined(STM_TEST_ISOLATED_CLOUD)
+// Disposable test profile only. Guard the actual fallthrough targets (including
+// Steam's original-first download path), not just successfully decoded RPCs.
+static BYieldingSend_t labYield;
+static NotificationDirect_t labNotify;
+static SyncSend2_t labRaw;
+
+static bool NonCloudMethod(const char* name) noexcept {
+    if (!name || !*name || strcasestr(name, "cloud")) return false;
+    const auto* dot = std::strchr(name, '.');
+    return dot && dot != name && dot[1];
+}
+#endif
+
 void CloudHooks::SetOriginals(void* origSlot5, void* origSlot7, void* origSlot8) {
+#if defined(STM_TEST_ISOLATED_CLOUD)
+    labYield = reinterpret_cast<BYieldingSend_t>(origSlot5);
+    labNotify = reinterpret_cast<NotificationDirect_t>(origSlot7);
+    labRaw = reinterpret_cast<SyncSend2_t>(origSlot8);
+    g_origBYieldingSend.store(+[](void* p, const char* name, void* req, void* res, int* flags) -> int {
+        if (NonCloudMethod(name)) return labYield(p, name, req, res, flags);
+        LOG("[IsolatedCloud] Denied outgoing slot 5: %s", name ? name : "(null)");
+        return 0;
+    });
+    g_origNotificationDirect.store(+[](void* p, const char* name, void* req, int* flags) -> int {
+        if (NonCloudMethod(name)) return labNotify(p, name, req, flags);
+        LOG("[IsolatedCloud] Denied outgoing slot 7: %s", name ? name : "(null)");
+        return 1;
+    });
+    g_origSyncSend2.store(+[](void* p, const char* name, void* req, unsigned n, void* res, int* flags) -> int {
+        if (NonCloudMethod(name)) return labRaw(p, name, req, n, res, flags);
+        LOG("[IsolatedCloud] Denied outgoing slot 8: %s", name ? name : "(null)");
+        return 0;
+    });
+    LOG("[IsolatedCloud] Cloud fallthrough disabled in slots 5/7/8 until process exit");
+#else
     g_origBYieldingSend.store(reinterpret_cast<BYieldingSend_t>(origSlot5), std::memory_order_release);
     g_origNotificationDirect.store(reinterpret_cast<NotificationDirect_t>(origSlot7), std::memory_order_release);
     g_origSyncSend2.store(reinterpret_cast<SyncSend2_t>(origSlot8), std::memory_order_release);
+#endif
 }
 
 static bool IsCloudRpc(const char* methodName) {
     return methodName && strncmp(methodName, "Cloud.", 6) == 0;
+}
+
+using ShortcutCloudRouting::Route;
+using ShortcutCloudRouting::Shortcut;
+using ShortcutCloudRouting::Slot;
+
+static bool IsShortcutCloudTraffic(const char* method) {
+    return method && ShortcutCloudRouting::IsCloudTraffic(method);
+}
+
+static Shortcut IdentifyShortcut(const char* method, Slot slot, const void* body,
+                                 size_t len, const int* flags) noexcept {
+    // Linux slots 5/7/8 put flags[0] into the outgoing header's routing_appid.
+    const auto hint = flags ? static_cast<uint32_t>(flags[0]) : 0;
+    return ShortcutCloudRouting::Identify(method, slot, static_cast<const uint8_t*>(body), len, hint);
+}
+
+// The legacy extractor can truncate an unrelated varint to 32 bits. Never
+// treat such a value as a managed Steam app or as proof of a shortcut.
+static uint32_t LegacySteamAppId(uint32_t appId) noexcept {
+    return ShortcutCloudRouting::IsShortcut(appId) ? 0 : appId;
+}
+
+static ShortcutAccess::Grant AuthorizeShortcut(Shortcut shortcut) noexcept {
+    if (!shortcut.dispatchable || !CloudHooks::NativeShortcutTransportReady() ||
+        g_shuttingDown.load(std::memory_order_acquire)) return {};
+    return NativeShortcutCloud::Authorize(CloudIntercept::GetAccountId(), shortcut.appId);
+}
+
+static int FinishShortcutReply(int* flags, int32_t result) noexcept {
+    // The native changelist caller also tests the return value. A successful
+    // call with an empty error body is otherwise read as a synced empty cloud.
+    const bool ok = result == CloudIntercept::kEResultOK;
+    if (flags) {
+        flags[2] = 1;
+        flags[3] = result;
+    }
+    return ok;
+}
+
+// A classified shortcut never reaches an original transport function, even if
+// this local dispatch fails. The body ABI for raw replies isn't protobuf.
+static int HandleShortcutReply(Shortcut shortcut, const char* method, const uint8_t* body,
+                               size_t len, void* response, int* flags) noexcept {
+    const auto grant = AuthorizeShortcut(shortcut);
+    if (ShortcutCloudRouting::Select(shortcut, grant.token != 0) != Route::Dispatch)
+        return FinishShortcutReply(flags, CloudIntercept::kEResultDisabled);
+    const auto accountId = grant.account;
+    ProviderDeadline deadline(std::chrono::seconds(10));
+
+    try {
+        const auto location = NativeShortcutPaths::Resolve(accountId, shortcut.appId);
+        if (!location) return FinishShortcutReply(flags, CloudIntercept::kEResultFail);
+        ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized, location.WirePath());
+        if (response) {
+            auto fields = PB::Parse(body, len);
+            LocalStorage::InitApp(accountId, shortcut.appId);
+            LocalMetadataStore::InitApp(accountId, shortcut.appId);
+            auto result = DispatchCloudRpc(method, shortcut.appId, fields);
+            if (result && ShortcutAccess::Valid(grant) && (result->body.Size() == 0 ||
+                ParseIntoMessage(response, result->body.Data().data(), result->body.Size()))) {
+                if (result->eresult != CloudIntercept::kEResultOK)
+                    LOG("[ShortcutCloud] RPC result %s app=%u: %d", method, shortcut.appId, result->eresult);
+                return FinishShortcutReply(flags, result->eresult);
+            }
+        }
+        LOG("[ShortcutCloud] %s app=%u: no usable local response", method, shortcut.appId);
+    } catch (...) {
+        LOG("[ShortcutCloud] %s app=%u: local dispatch failed", method, shortcut.appId);
+    }
+    return FinishShortcutReply(flags, CloudIntercept::kEResultFail);
 }
 
 // Hook: BYieldingSendMessageAndGetReply (slot 5)
@@ -787,7 +932,9 @@ static bool IsCloudRpc(const char* methodName) {
 extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* request, void* response, int* flags)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    const bool cloudTraffic = IsShortcutCloudTraffic(methodName);
+    const bool shuttingDown = g_shuttingDown.load(std::memory_order_acquire);
+    if (shuttingDown && !cloudTraffic) {
         auto fn = g_origBYieldingSend.load(std::memory_order_acquire);
         return fn ? fn(pThis, methodName, request, response, flags) : 0;
     }
@@ -802,13 +949,13 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
     if (!origFn) return 0;
 
     // Drain queued stats work on the network thread (no-op when stats disabled).
-    if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
+    if (!shuttingDown && g_statsSyncEnabled.load(std::memory_order_relaxed)) {
         LivePlaytime::DrainOnNetThread();
     }
 
     // Native stats / playtime service methods (Player.*) ride this same path.
     // Skipped entirely when stats sync is disabled -- no init, no interception.
-    if (g_statsSyncEnabled.load(std::memory_order_relaxed) &&
+    if (!shuttingDown && g_statsSyncEnabled.load(std::memory_order_relaxed) &&
         methodName && g_serializeToArray && g_parseFromArray) {
         if (strcmp(methodName, StatsHandlers::RPC_GET_USER_STATS) == 0) {
             EnsureInitialized();
@@ -825,30 +972,36 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
         }
     }
 
-    if (!IsCloudRpc(methodName) || !g_serializeToArray || !g_parseFromArray)
+    if (!cloudTraffic) return origFn(pThis, methodName, request, response, flags);
+
+    auto reqBytes = SerializeMessage(request);
+    const auto shortcut = IdentifyShortcut(methodName, Slot::ProtoReply, reqBytes.data(), reqBytes.size(), flags);
+    if (shortcut.appId) {
+        CR_SetCrashContext("BYieldingSend:shortcut", methodName, shortcut.appId);
+        return HandleShortcutReply(shortcut, methodName, reqBytes.data(), reqBytes.size(), response, flags);
+    }
+
+    if (shuttingDown || !IsCloudRpc(methodName) || !g_serializeToArray || !g_parseFromArray)
         return origFn(pThis, methodName, request, response, flags);
 
     EnsureInitialized();
-
-    // Extract raw protobuf bytes
-    auto reqBytes = SerializeMessage(request);
     if (reqBytes.empty()) {
         return origFn(pThis, methodName, request, response, flags);
     }
 
     auto reqFields = PB::Parse(reqBytes.data(), reqBytes.size());
-    uint32_t appId = CloudRpcUtils::ExtractAppId(methodName, reqFields);
+    uint32_t appId = LegacySteamAppId(CloudRpcUtils::ExtractAppId(methodName, reqFields));
     if (appId == 0) {
         return origFn(pThis, methodName, request, response, flags);
     }
     CR_SetCrashContext("BYieldingSend:app", methodName, appId);
 
-    if (!CloudIntercept::IsNamespaceApp(appId)) {
+    if (!CloudIntercept::IsNamespaceApp(appId) || !AppSyncSettings::SteamEnabled(appId)) {
         return origFn(pThis, methodName, request, response, flags);
     }
     CR_SetCrashContext("BYieldingSend:namespace", methodName, appId);
 
-    // FileDownload: call original first (yields), then patch response with our URL.
+    // Steam games only: call original first (yields), then patch the download URL.
     if (strcmp(methodName, CloudIntercept::RPC_FILE_DOWNLOAD) == 0) {
         LOG("[Hook] FileDownload app=%u: calling original first", appId);
         int origResult = origFn(pThis, methodName, request, response, flags);
@@ -929,36 +1082,51 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
 
 // Hook: NotificationDirect (slot 7)
 //
-// Suppress cloud notifications for namespace apps.
+// Suppress cloud notifications for namespace apps and identified shortcuts.
 
-static uint32_t CheckNotificationNamespaceApp(const char* methodName, void* body) {
-    if (!body || !g_serializeToArray) return 0;
+static void RecordExitSync(uint32_t accountId, uint32_t appId, const std::vector<PB::Field>& fields) {
+    if (!accountId) return;
+    const auto* clientIdField = PB::FindField(fields, 2);
+    const auto* completed = PB::FindField(fields, 3);
+    const auto* required = PB::FindField(fields, 4);
+    const uint64_t clientId = clientIdField ? clientIdField->varintVal : 0;
+    PendingOpsJournal::RecordExitSyncState(accountId, appId,
+        completed && completed->varintVal, required && required->varintVal, clientId);
+    // ExitSyncDone is fire-and-forget. Release the session off Steam's thread.
+    std::thread([accountId, appId, clientId] {
+        CloudStorage::InflightSyncScope guard;
+        if (guard.entered) CloudStorage::ReleaseCloudSession(accountId, appId, clientId);
+    }).detach();
+}
 
-    auto bodyBytes = SerializeMessage(body);
-    if (bodyBytes.empty()) {
-        LOG("[Hook-Notif] %s: body serialization empty", methodName);
-        return 0;
+static void RecordConflict(uint32_t appId, const std::vector<PB::Field>& fields) {
+    const auto* choseLocal = PB::FindField(fields, 2);
+    CloudIntercept::RecordConflictResolution(appId, choseLocal && choseLocal->varintVal);
+}
+
+static void HandleShortcutNotification(Shortcut shortcut, const char* method,
+                                       const std::vector<uint8_t>& body) noexcept {
+    const auto grant = AuthorizeShortcut(shortcut);
+    if (ShortcutCloudRouting::Select(shortcut, grant.token != 0) != Route::Dispatch) return;
+    ProviderDeadline deadline(std::chrono::seconds(10));
+    ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized);
+    try {
+        auto fields = PB::Parse(body.data(), body.size());
+        if (strcmp(method, CloudIntercept::RPC_EXIT_SYNC) == 0)
+            CloudIntercept::HandleShortcutExitSync(grant.account, shortcut.appId, fields);
+        else if (strcmp(method, CloudIntercept::RPC_CONFLICT) == 0)
+            RecordConflict(shortcut.appId, fields);
+    } catch (...) {
+        LOG("[ShortcutCloud] %s app=%u: local notification failed", method, shortcut.appId);
     }
-
-    auto fields = PB::Parse(bodyBytes.data(), bodyBytes.size());
-    // For Cloud notifications, appId is field 1
-    auto* appField = PB::FindField(fields, 1);
-    if (!appField) {
-        LOG("[Hook-Notif] %s: no field 1 (appId) in body", methodName);
-        return 0;
-    }
-
-    uint32_t appId = (uint32_t)appField->varintVal;
-    if (CloudIntercept::IsNamespaceApp(appId)) {
-        return appId;
-    }
-    return 0;
 }
 
 extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void* body, int* flags)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    const bool cloudTraffic = IsShortcutCloudTraffic(methodName);
+    const bool shuttingDown = g_shuttingDown.load(std::memory_order_acquire);
+    if (shuttingDown && !cloudTraffic) {
         auto fn = g_origNotificationDirect.load(std::memory_order_acquire);
         return fn ? fn(pThis, methodName, body, flags) : 0;
     }
@@ -970,42 +1138,31 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
     }
     if (!origFn) return 0;
 
-    // Only intercept Cloud.* notifications
-    if (!IsCloudRpc(methodName)) {
-        return origFn(pThis, methodName, body, flags);
+    if (!cloudTraffic) return origFn(pThis, methodName, body, flags);
+
+    auto bodyBytes = SerializeMessage(body);
+    const auto shortcut = IdentifyShortcut(methodName, Slot::Notification, bodyBytes.data(), bodyBytes.size(), flags);
+    if (shortcut.appId) {
+        CR_SetCrashContext("NotificationDirect:shortcut", methodName, shortcut.appId);
+        HandleShortcutNotification(shortcut, methodName, bodyBytes);
+        return 1;  // consume locally; never call the original notification transport
     }
 
-    uint32_t appId = CheckNotificationNamespaceApp(methodName, body);
+    if (shuttingDown || !IsCloudRpc(methodName)) return origFn(pThis, methodName, body, flags);
+
+    const auto fields = PB::Parse(bodyBytes.data(), bodyBytes.size());
+    const auto* appField = PB::FindField(fields, 1);
+    const uint32_t appId = appField ? LegacySteamAppId(static_cast<uint32_t>(appField->varintVal)) : 0;
     CR_SetCrashContext("NotificationDirect:checked", methodName, appId);
-    if (appId == 0) {
-        // Not a namespace app - pass through to Steam servers
-        LOG("[Hook-Notif] %s: not namespace, passing through", methodName);
+    if (appId == 0 || !CloudIntercept::IsNamespaceApp(appId) || !AppSyncSettings::SteamEnabled(appId)) {
+        LOG("[Hook-Notif] %s: not a managed Steam game, passing through", methodName);
         return origFn(pThis, methodName, body, flags);
     }
 
     // ExitSyncDone: let Steam process it (updates remotecache.vdf CN).
     if (strcmp(methodName, CloudIntercept::RPC_EXIT_SYNC) == 0) {
         CR_SetCrashContext("NotificationDirect:exit-sync", methodName, appId);
-        auto bodyBytes = SerializeMessage(body);
-        auto fields = PB::Parse(bodyBytes.data(), bodyBytes.size());
-        uint64_t clientId = 0;
-        bool uploadsCompleted = false;
-        bool uploadsRequired = false;
-        if (auto* f = PB::FindField(fields, 2)) clientId = f->varintVal;
-        if (auto* f = PB::FindField(fields, 3)) uploadsCompleted = f->varintVal != 0;
-        if (auto* f = PB::FindField(fields, 4)) uploadsRequired = f->varintVal != 0;
-        uint32_t accountId = CloudIntercept::GetAccountId();
-        if (accountId != 0) {
-            PendingOpsJournal::RecordExitSyncState(accountId, appId,
-                uploadsCompleted, uploadsRequired, clientId);
-            // Native-faithful: ExitSyncDone is fire-and-forget (notification, no
-            // response). Dispatch session release off Steam's thread.
-            std::thread([accountId, appId, clientId] {
-                CloudStorage::InflightSyncScope guard;
-                if (!guard.entered) return;  // shutting down, skip session release
-                CloudStorage::ReleaseCloudSession(accountId, appId, clientId);
-            }).detach();
-        }
+        RecordExitSync(CloudIntercept::GetAccountId(), appId, fields);
         LOG("[Hook-Notif] %s app=%u: letting Steam process internally", methodName, appId);
         return origFn(pThis, methodName, body, flags);
     }
@@ -1013,11 +1170,7 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
     // ConflictResolution: parse chose_local_files so HandleLaunchIntent
     // knows whether to skip pre-restore (user chose "keep local files").
     if (strcmp(methodName, CloudIntercept::RPC_CONFLICT) == 0) {
-        auto bodyBytes = SerializeMessage(body);
-        auto fields = PB::Parse(bodyBytes.data(), bodyBytes.size());
-        bool choseLocal = false;
-        if (auto* f = PB::FindField(fields, 2)) choseLocal = f->varintVal != 0;
-        CloudIntercept::RecordConflictResolution(appId, choseLocal);
+        RecordConflict(appId, fields);
     }
 
     // Suppress other Cloud notifications for namespace apps
@@ -1033,7 +1186,9 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
 extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, unsigned int bufLen, void* response, int* flags)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    const bool cloudTraffic = IsShortcutCloudTraffic(methodName);
+    const bool shuttingDown = g_shuttingDown.load(std::memory_order_acquire);
+    if (shuttingDown && !cloudTraffic) {
         auto fn = g_origSyncSend2.load(std::memory_order_acquire);
         return fn ? fn(pThis, methodName, buf, bufLen, response, flags) : 0;
     }
@@ -1045,23 +1200,30 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
     }
     if (!origFn) return 0;
     
-    if (!IsCloudRpc(methodName))
-        return origFn(pThis, methodName, buf, bufLen, response, flags);
+    if (cloudTraffic) {
+        const auto shortcut = IdentifyShortcut(methodName, Slot::RawReply, buf, bufLen, flags);
+        if (shortcut.appId) {
+            CR_SetCrashContext("SyncSend2:shortcut", methodName, shortcut.appId);
+            // The raw/Web API reply slot does not take a protobuf message object.
+            // Don't parse into its response or let it contact Steam for a shortcut.
+            return FinishShortcutReply(flags, CloudIntercept::kEResultDisabled);
+        }
+    }
 
-    if (!buf || bufLen == 0)
+    if (shuttingDown || !IsCloudRpc(methodName) || !buf || bufLen == 0)
         return origFn(pThis, methodName, buf, bufLen, response, flags);
 
     EnsureInitialized();
 
     auto reqFields = PB::Parse(static_cast<const uint8_t*>(buf), bufLen);
-    uint32_t appId = CloudRpcUtils::ExtractAppId(methodName, reqFields);
+    uint32_t appId = LegacySteamAppId(CloudRpcUtils::ExtractAppId(methodName, reqFields));
 
     if (appId == 0) {
         return origFn(pThis, methodName, buf, bufLen, response, flags);
     }
     CR_SetCrashContext("SyncSend2:app", methodName, appId);
 
-    if (!CloudIntercept::IsNamespaceApp(appId)) {
+    if (!CloudIntercept::IsNamespaceApp(appId) || !AppSyncSettings::SteamEnabled(appId)) {
         return origFn(pThis, methodName, buf, bufLen, response, flags);
     }
     CR_SetCrashContext("SyncSend2:namespace", methodName, appId);
@@ -1104,6 +1266,8 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
 
 void CloudHooks::BeginShutdown() {
     g_shuttingDown.store(true, std::memory_order_release);
+    g_shortcutTransportInstalled.store(false, std::memory_order_release);
+    NativeShortcutCloud::Stop();
     g_shutdownCv.notify_all();
     CloudIntercept::SetNamespaceAppCallback({});
     g_lateDiscoveryQueue.Stop();

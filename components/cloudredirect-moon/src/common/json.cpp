@@ -1,4 +1,5 @@
 #include "json.h"
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 
@@ -37,13 +38,15 @@ struct Parser {
     size_t pos;
     size_t len;
     int depth = 0;
+    bool strict = false;
+    bool valid = true;
     static constexpr int MAX_DEPTH = 64;
 
     void skipWs() {
         while (pos < len) {
             if (s[pos]==' '||s[pos]=='\t'||s[pos]=='\n'||s[pos]=='\r') {
                 ++pos;
-            } else if (pos + 1 < len && s[pos] == '/' && s[pos+1] == '/') {
+            } else if (!strict && pos + 1 < len && s[pos] == '/' && s[pos+1] == '/') {
                 pos += 2;
                 while (pos < len && s[pos] != '\n') ++pos;
             } else {
@@ -64,7 +67,12 @@ struct Parser {
         if (c == 't' || c == 'f') return parseBool();
         if (c == 'n') return parseNull();
         if (c == '-' || (c >= '0' && c <= '9')) return parseNumber();
+        valid = false;
         return Value();
+    }
+
+    bool hexDigits(const char* text) const {
+        return std::strspn(text, "0123456789abcdefABCDEF") == 4;
     }
 
     Value parseString() {
@@ -81,9 +89,12 @@ struct Parser {
                     case 'n': v.strVal += '\n'; break;
                     case 'r': v.strVal += '\r'; break;
                     case 't': v.strVal += '\t'; break;
+                    case 'b': v.strVal += strict ? '\b' : 'b'; break;
+                    case 'f': v.strVal += strict ? '\f' : 'f'; break;
                     case 'u': {
                         if (pos + 4 < len) {
                             char hex[5] = {s[pos+1],s[pos+2],s[pos+3],s[pos+4],0};
+                            if (strict && !hexDigits(hex)) valid = false;
                             unsigned cp = strtoul(hex, nullptr, 16);
                             pos += 4;
                             // handle UTF-16 surrogate pairs (\uD800-\uDBFF \uDC00-\uDFFF)
@@ -91,6 +102,7 @@ struct Parser {
                                 && s[pos+1] == '\\' && s[pos+2] == 'u' && pos + 6 < len) {
                                 char hex2[5] = {s[pos+3],s[pos+4],s[pos+5],s[pos+6],0};
                                 unsigned lo = strtoul(hex2, nullptr, 16);
+                                if (strict && !hexDigits(hex2)) valid = false;
                                 if (lo >= 0xDC00 && lo <= 0xDFFF) {
                                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                                     pos += 6; // skip \uXXXX
@@ -116,17 +128,24 @@ struct Parser {
                                 v.strVal += (char)(0x80 | ((cp >> 6) & 0x3F));
                                 v.strVal += (char)(0x80 | (cp & 0x3F));
                             }
+                        } else if (strict) {
+                            valid = false;
                         }
                         break;
                     }
-                    default: v.strVal += s[pos]; break;
+                    default:
+                        if (strict) valid = false;
+                        v.strVal += s[pos];
+                        break;
                 }
             } else {
+                if (strict && static_cast<unsigned char>(s[pos]) < 32) valid = false;
                 v.strVal += s[pos];
             }
             ++pos;
         }
         if (pos < len) ++pos; // closing "
+        else valid = false;
         return v;
     }
 
@@ -135,40 +154,48 @@ struct Parser {
         v.type = Type::Number;
         size_t start = pos;
         if (s[pos] == '-') ++pos;
-        while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+        const auto digits = [this]() {
+            const auto first = pos;
+            while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            if (pos == first) valid = false;
+        };
+        const auto intStart = pos;
+        digits();
+        if (pos - intStart > 1 && s[intStart] == '0') valid = false;
         if (pos < len && s[pos] == '.') {
             ++pos;
-            while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            digits();
         }
         if (pos < len && (s[pos] == 'e' || s[pos] == 'E')) {
             ++pos;
             if (pos < len && (s[pos] == '+' || s[pos] == '-')) ++pos;
-            while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            digits();
         }
         v.numVal = strtod(std::string(s + start, pos - start).c_str(), nullptr);
+        if (strict && !std::isfinite(v.numVal)) valid = false;
         return v;
     }
 
     Value parseBool() {
         Value v;
         v.type = Type::Bool;
-        if (s[pos] == 't') {
-            v.boolVal = true;
-            pos += (pos + 4 <= len) ? 4 : (len - pos);
-        } else {
-            v.boolVal = false;
-            pos += (pos + 5 <= len) ? 5 : (len - pos);
-        }
+        v.boolVal = s[pos] == 't';
+        literal(v.boolVal ? "true" : "false", v.boolVal ? 4 : 5);
         return v;
     }
 
+    void literal(const char* text, size_t size) {
+        if (size > len - pos || std::memcmp(s + pos, text, size) != 0) valid = false;
+        pos += size <= len - pos ? size : len - pos;
+    }
+
     Value parseNull() {
-        pos += (pos + 4 <= len) ? 4 : (len - pos);
+        literal("null", 4);
         return Value();
     }
 
     Value parseArray() {
-        if (depth >= MAX_DEPTH) return Value();
+        if (depth >= MAX_DEPTH) { valid = false; return Value(); }
         ++depth;
         next(); // skip [
         Value v;
@@ -180,6 +207,7 @@ struct Parser {
             skipWs();
             if (peek() == ',') { next(); continue; }
             if (peek() == ']') { next(); break; }
+            valid = false;
             break;
         }
         --depth;
@@ -187,7 +215,7 @@ struct Parser {
     }
 
     Value parseObject() {
-        if (depth >= MAX_DEPTH) return Value();
+        if (depth >= MAX_DEPTH) { valid = false; return Value(); }
         ++depth;
         next(); // skip {
         Value v;
@@ -196,15 +224,17 @@ struct Parser {
         if (peek() == '}') { next(); --depth; return v; }
         while (true) {
             skipWs();
-            if (peek() != '"') break; // key must start with quote
+            if (peek() != '"') { valid = false; break; }
             auto key = parseString();
             skipWs();
-            next(); // skip :
+            if (next() != ':') valid = false;
             auto val = parseValue();
-            v.objVal[key.strVal] = std::move(val);
+            if (strict && v.objVal.contains(key.strVal)) valid = false;
+            v.objVal[std::move(key.strVal)] = std::move(val);
             skipWs();
             if (peek() == ',') { next(); continue; }
             if (peek() == '}') { next(); break; }
+            valid = false;
             break;
         }
         --depth;
@@ -215,6 +245,16 @@ struct Parser {
 Value Parse(const std::string& json) {
     Parser p{json.c_str(), 0, json.size()};
     return p.parseValue();
+}
+
+bool ParseStrict(const std::string& json, Value& out) {
+    Parser p{json.data(), 0, json.size()};
+    p.strict = true;
+    auto parsed = p.parseValue();
+    p.skipWs();
+    if (!p.valid || p.pos != p.len) return false;
+    out = std::move(parsed);
+    return true;
 }
 
 static void EscapeStr(const std::string& s, std::string& out) {

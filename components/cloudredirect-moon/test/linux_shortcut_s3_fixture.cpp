@@ -1,0 +1,75 @@
+#include "app_state.h"
+#include "batch_tracker.h"
+#include "cloud_provider_base.h"
+#include "cloud_storage.h"
+#include "cloud_work_queue.h"
+#include "file_util.h"
+#include "s3_provider.h"
+#include "shortcut_access.h"
+#include "shortcut_save_key.h"
+
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+
+using namespace std::chrono_literals;
+using namespace CloudStorage;
+
+static void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+static void roundtrip() {
+    constexpr uint32_t account = 77, app = 0xf0000001u;
+    const ShortcutAccess::Grant grant{1, account, app};
+    ShortcutAccess::Scope scope(grant, [](const ShortcutAccess::Grant&) noexcept { return true; });
+    const auto base = FetchCloudStateForServe(account, app);
+    check(base.status == StateFetchStatus::NotFound, "expected an empty bucket");
+
+    const auto name = ShortcutSaveKey::Alias(account, app) + "/slot 1.sav";
+    std::vector<uint8_t> bytes{0, 'S', '3', 0xff};
+    const auto sha = FileUtil::SHA1(bytes.data(), bytes.size());
+    const CloudIntercept::ShortcutFile file{1, grant, {sha, bytes.size(), 123}};
+    check(UploadShortcutBlob(file, name, bytes), "upload shortcut blob");
+    CloudAppState state;
+    state.cn = 1;
+    state.files[name] = {sha, file.expected.timestamp, bytes.size()};
+    check(PublishCloudState(account, app, state, false, &base), "verify blob and publish state");
+    CloudWorkQueue::DrainQueue();
+
+    // The server stalls the first GET after compatibility mirrors are ready. The same budget
+    // must cover curl, S3 retry backoff (at least 1 s) and the fallback HEAD.
+    {
+        const auto start = std::chrono::steady_clock::now();
+        ProviderDeadline deadline(250ms);
+        const auto slow = FetchCloudStateForServe(account, app);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::printf("metadata GET: %lld ms (250 ms budget)\n",
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+        check(slow.status == StateFetchStatus::FetchFailed, "delayed read must fail, not report missing state");
+        check(elapsed >= 200ms && elapsed < 900ms, "metadata read did not respect the shared deadline");
+    }
+    check(ProviderDeadline::Limit(30s) == 30s, "deadline leaked out of scope");
+    const auto restored = FetchCloudStateForServe(account, app);
+    check(restored.status == StateFetchStatus::Ok && restored.state == state, "read state after timeout");
+    bool found = false;
+    const auto digest = ShaToHex(restored.state.files.at(name).sha);
+    check(RetrieveBlob(account, app, name, &found, digest) == bytes && found, "download exact SHA-1 blob");
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    try {
+        auto provider = std::make_unique<S3Provider>();
+        check(provider->Init(std::string(argv[1]) + "/s3.json"), "initialize S3 provider");
+        CloudStorage::Init(argv[1], std::move(provider));
+        roundtrip();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        CloudStorage::Shutdown();
+        return 1;
+    }
+    CloudStorage::Shutdown();
+    return 0;
+}

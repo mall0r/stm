@@ -207,8 +207,11 @@ OneDriveProvider::ListAppFiles(uint32_t accountId, uint32_t appId, bool* ok, boo
 std::optional<std::vector<uint8_t>>
 OneDriveProvider::DownloadFileById(const std::string& itemId) {
     for (int attempt = 0; attempt <= 3; ++attempt) {
-        if (attempt > 0)
-            std::this_thread::sleep_for(std::chrono::seconds(attempt));
+        if (attempt > 0) {
+            const auto delay = std::chrono::seconds(attempt);
+            if (ProviderDeadline::Limit(delay) < delay) return std::nullopt;
+            std::this_thread::sleep_for(delay);
+        }
 
         std::string path = "/v1.0/me/drive/items/" + itemId + "/content";
         auto r = AuthenticatedGetWithRedirect(path);

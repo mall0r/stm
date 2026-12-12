@@ -30,6 +30,8 @@ struct Value {
 };
 
 Value Parse(const std::string& json);
+// Reject incomplete documents, invalid syntax and duplicate object keys.
+bool ParseStrict(const std::string& json, Value& out);
 std::string Stringify(const Value& val);
 
 // Structural equality, independent of object key order. Stringify can't be used

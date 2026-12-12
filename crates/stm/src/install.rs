@@ -427,6 +427,7 @@ fn install_local_cloud_redirect(
                     "-B",
                     &build_dir.to_string_lossy(),
                     "-DCMAKE_BUILD_TYPE=Release",
+                    "-DSTM_TEST_ISOLATED_CLOUD=OFF",
                 ])
                 .status()
                 .map(|s| s.success())

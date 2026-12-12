@@ -9,15 +9,25 @@ local cs = require("cloudsettings")
 local json = require("json")
 local sha256 = require("sha256")
 local b64 = require("b64")
+local lfs = require("lfs")
 
 local function ok(c, m) if not c then error("FAIL: " .. (m or "")) end end
 local function eq(g, w, m)
   if g ~= w then error("FAIL: " .. (m or "") .. " (got=" .. tostring(g) ..
     " want=" .. tostring(w) .. ")") end
 end
+local function write_fixture(path, contents)
+  local f = assert(io.open(path, "wb")); f:write(contents); f:close()
+end
+local function read_fixture(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local raw = f:read("*a"); f:close()
+  return raw
+end
 local function tmpfile(contents)
   local p = os.tmpname()
-  local f = assert(io.open(p, "wb")); f:write(contents or ""); f:close()
+  write_fixture(p, contents or "")
   return p
 end
 
@@ -104,7 +114,8 @@ do
   local tf = io.open(dir .. "/tokens_gdrive.json", "wb")
   tf:write('{"refresh_token":"RT","access_token":"AT","expires_at":9999999999}'); tf:close()
   local st = json.decode(cs.status(cfgp))
-  eq(st.authenticated, true, "authenticated with refresh token")
+  eq(st.authenticated, true, "shared Google client accepts a legacy refresh token")
+  eq(st.providers.gdrive.authenticated, true, "legacy token still connects the shared client")
   os.execute("rm -rf '" .. dir .. "'")
 end
 
@@ -136,6 +147,7 @@ do
   local res = json.decode(cs.set_provider(cfgp, "gdrive"))
   eq(res.success, true, "creates config when missing")
   eq(cs.read_config(cfgp).provider, "gdrive", "provider persisted to new file")
+  eq(lfs.attributes(cfgp, "permissions"), "rw-------", "new config.json is 0600")
   os.execute("rm -rf '" .. dir .. "'")
 end
 
@@ -170,9 +182,11 @@ end
 -- ── authorize/auth_poll state machine with fake socket + http ───────────────
 -- Fake a listener whose accept() first times out (waiting), then returns a
 -- client delivering the OAuth redirect. Fake http returns a token JSON.
-do
+for _, overrides in ipairs({ {}, { gdrive_client_id = "FAKE-ID", gdrive_client_secret = "FAKE-SECRET" } }) do
   local dir = os.tmpname(); os.remove(dir); assert(os.execute("mkdir -p '" .. dir .. "'"))
   local cfgp = dir .. "/config.json"
+  write_fixture(cfgp, json.encode(overrides))
+  local selected_id = cs.provider_credentials("gdrive", overrides).client_id
 
   local sent_response = false
   local captured_state
@@ -206,8 +220,12 @@ do
     post = function(url, body, opts)
       ok(url:find("oauth2.googleapis.com/token", 1, true), "posts to token endpoint")
       ok(body:find("code=THECODE", 1, true), "posts the received code")
-      return { status = 200,
-        body = '{"access_token":"AT","refresh_token":"RT","expires_in":3600}' }
+      ok(body:find("client_id=" .. selected_id .. "&", 1, true), "exchange uses the authorization client")
+      if overrides.gdrive_client_secret then
+        ok(body:find("client_secret=FAKE-SECRET&", 1, true), "exchange uses the configured secret")
+      end
+      return { status = 200, body = json.encode({ access_token = "AT", refresh_token = "RT",
+        expires_in = 3600, oauth_client_id = "UNTRUSTED-ID", client_secret = "UNTRUSTED-SECRET" }) }
     end,
   }
 
@@ -223,6 +241,8 @@ do
   local a = json.decode(cs.authorize(cfgp, "gdrive", deps))
   eq(a.status, "waiting", "authorize returns waiting")
   ok(a.auth_url and a.auth_url:find("accounts.google.com", 1, true), "authorize returns the auth url")
+  ok(a.auth_url:find("client_id=" .. selected_id .. "&", 1, true), "URL uses the selected client")
+  ok(not a.auth_url:find("client_secret", 1, true), "authorization URL never carries the secret")
   -- authorize no longer opens the browser itself (the frontend drives a
   -- focus-carrying open via Steam); the URL is returned for it to use.
   eq(opened, nil, "authorize does not open the browser itself")
@@ -244,6 +264,12 @@ do
     "OAuth does not replace the live token before apply")
   eq(cs.read_config(cfgp).provider, "local", "provider stays local before apply")
   eq(p2.pending, true, "completed OAuth reports a pending credential")
+  local staged_path = dir .. "/tokens_gdrive.json.lumen-pending"
+  local staged_raw = assert(read_fixture(staged_path))
+  eq(json.decode(staged_raw).oauth_client_id, selected_id, "staged token records the selected client")
+  ok(not staged_raw:find("secret", 1, true) and not staged_raw:find("FAKE-SECRET", 1, true),
+    "staged token does not persist any client secret")
+  eq(json.decode(cs.status(cfgp)).providers.gdrive.pending, true, "valid staged token is available")
 
   local restarted = false
   local applied = json.decode(cs.apply_and_restart(cfgp, {
@@ -259,6 +285,7 @@ do
   }))
   eq(applied.success, true, "apply and restart succeeds")
   eq(restarted, true, "restart is requested once")
+  eq(lfs.attributes(cfgp, "permissions"), "rw-------", "replaced config.json is 0600")
 
   local tf = io.open(dir .. "/tokens_gdrive.json", "rb")
   ok(tf ~= nil, "staged token is promoted on apply")
@@ -266,6 +293,10 @@ do
   eq(tok.refresh_token, "RT", "refresh token stored")
   eq(tok.access_token, "AT", "access token stored")
   eq(tok.expires_at, 1000 + 3600, "expires_at = now + expires_in")
+  eq(tok.oauth_client_id, selected_id, "promoted token keeps its binding")
+  eq(tok.client_secret, nil, "promoted token does not contain the secret")
+  eq(read_fixture(staged_path), nil, "successful apply clears the staged file")
+  eq(json.decode(cs.status(cfgp)).authenticated, true, "matching Google token shows as connected")
   local applied_cfg = cs.read_config(cfgp)
   eq(applied_cfg.provider, "gdrive", "provider set on apply")
   eq(applied_cfg.sync_achievements, true, "unified activity enables achievements")
@@ -275,12 +306,15 @@ do
     "apply registers the exact provider token path")
 
   -- A failed restart rolls every committed file back, including sign-out.
+  local config_snapshot = assert(read_fixture(cfgp))
   local rolled = json.decode(cs.apply_and_restart(cfgp, {
     provider = "local",
     sync_activity = false,
     sign_out_provider = "gdrive",
   }, { restart = function() return false, "restart failed" end }))
   eq(rolled.success, false, "restart failure is reported")
+  eq(lfs.attributes(cfgp, "permissions"), "rw-------", "restored config.json is 0600")
+  ok(read_fixture(cfgp) == config_snapshot, "rollback restores the original config bytes")
   eq(cs.read_config(cfgp).provider, "gdrive", "provider rolls back after restart failure")
   eq(cs.read_config(cfgp).sync_achievements, true, "activity rolls back after restart failure")
   ok(io.open(dir .. "/tokens_gdrive.json", "rb") ~= nil,
@@ -289,6 +323,165 @@ do
   os.execute("rm -rf '" .. dir .. "'")
 end
 
+
+-- ── stored Google tokens: distinguish legacy from invalid or foreign bindings ──
+do
+  local dir = os.tmpname(); os.remove(dir); assert(os.execute("mkdir -p '" .. dir .. "'"))
+  local cfgp, token_path = dir .. "/config.json", dir .. "/tokens_gdrive.json"
+  local custom = '{"provider":"gdrive","gdrive_client_id":"FAKE-ID","gdrive_client_secret":"FAKE-SECRET"}'
+  local shared_id = cs.provider_credentials("gdrive", {}).client_id
+  local function check(expected, connected)
+    if connected == nil then connected = expected end
+    local cfg_before, token_before = read_fixture(cfgp), read_fixture(token_path)
+    local status = json.decode(cs.status(cfgp))
+    eq(status.authenticated, connected, "live Google token connection status")
+    eq(status.providers.gdrive.authenticated, connected, "provider status agrees with active status")
+    local restarted = false
+    local applied = json.decode(cs.apply_and_restart(cfgp, { provider = "gdrive" }, {
+      restart = function() restarted = true; return true end,
+    }))
+    eq(applied.success, expected, "apply checks the stored token against the selected client")
+    eq(restarted, expected, "only an available token permits restart")
+    eq(read_fixture(token_path), token_before, "apply never rewrites a non-staged token")
+    if not expected then eq(read_fixture(cfgp), cfg_before, "rejection does not write config") end
+
+    local listed = json.decode(cs.remote_appids(cfgp, 1, {
+      cli_path = cfgp, -- The stub won't execute it; the CLI adapter needs an existing file.
+      exec = function()
+        ok(expected, "unavailable token must not be sent to the CLI")
+        return '{"success":true,"stale":false,"app_ids":[]}', true
+      end,
+    }))
+    eq(listed.success, expected, "only available Google tokens reach the presence listing")
+    local detailed = json.decode(cs.remote_apps(cfgp, 1, {}, {
+      http = { post = function() error("the Lua listing must not refresh with the shared client") end },
+    }))
+    eq(detailed.success, false, "the legacy detailed listing cannot refresh with a custom client")
+  end
+
+  write_fixture(cfgp, custom)
+  write_fixture(token_path, '{"refresh_token":"RT","note":"\\\"oauth_client_id\\\":null",' ..
+    '"nested":{"oauth_client_id":null}}')
+  check(true, false) -- Available for the hook to refresh, but not shown as connected.
+  write_fixture(token_path, '{"refresh_token":"RT","oauth_client_id":"FAKE-ID"}')
+  check(true) -- Simulate the hook recording the binding after it verifies the token.
+  for _, binding in ipairs({ json.encode(shared_id), '""', '"bad id"', '"id\\u0000suffix"',
+                             'false', '42', '[]', '{}', 'null' }) do
+    write_fixture(token_path, '{"refresh_token":"RT","oauth_client_id":' .. binding .. '}')
+    check(false)
+  end
+
+  write_fixture(token_path, '{"refresh_token":"RT","oauth_client_id":"FAKE-ID"}')
+  write_fixture(dir .. "/tokens_onedrive.json", '{"refresh_token":"OTHER-RT","oauth_client_id":false}')
+  for _, fields in ipairs({ '"gdrive_client_id":null,"gdrive_client_secret":null',
+                           '"gdrive_client_id":"FAKE-ID"',
+                           '"gdrive_client_id":"FAKE-ID","gdrive_client_secret":"bad\\fsecret"' }) do
+    write_fixture(cfgp, '{"provider":"gdrive",' .. fields .. '}')
+    check(false)
+    eq(json.decode(cs.status(cfgp)).providers.onedrive.authenticated, true,
+      "Google's binding rules do not affect OneDrive status")
+  end
+  eq(json.decode(cs.apply_and_restart(cfgp, { provider = "onedrive" }, {
+    restart = function() return true end,
+  })).success, true, "malformed Google config does not block applying OneDrive")
+  os.execute("rm -rf '" .. dir .. "'")
+end
+
+-- ── Google client configuration can change while authorization is in flight ──
+do
+  local dir = os.tmpname(); os.remove(dir); assert(os.execute("mkdir -p '" .. dir .. "'"))
+  local cfgp, token_path = dir .. "/config.json", dir .. "/tokens_gdrive.json"
+  local staged_path = token_path .. ".lumen-pending"
+  local live = '{"refresh_token":"OLD-RT","oauth_client_id":null}\n'
+  write_fixture(token_path, live)
+  local function set_client(id, secret)
+    write_fixture(cfgp, json.encode({ provider = "gdrive", gdrive_client_id = id, gdrive_client_secret = secret }))
+  end
+  local sockets, posts, browser_reply, on_post = 0, 0, nil, nil
+  local listener = {
+    bind = function() return 1 end, listen = function() end, settimeout = function() end,
+    getsockname = function() return "127.0.0.1", 45999 end, close = function() end,
+    accept = function()
+      return {
+        receive = function() return "GET /callback?code=CODE&state=S32 HTTP/1.1" end,
+        send = function(_, reply) browser_reply = reply end,
+        settimeout = function() end, close = function() end,
+      }
+    end,
+  }
+  local deps = {
+    socket = { tcp = function() sockets = sockets + 1; return listener end },
+    http = { post = function()
+      posts = posts + 1
+      if on_post then on_post() end
+      return { status = 200, body = '{"refresh_token":"NEW-RT"}' }
+    end },
+    gen_random = function(n) return "S" .. n end,
+    now = function() return 1000 end,
+  }
+  local function assert_rejected_apply()
+    local cfg_before = read_fixture(cfgp)
+    local restarted = false
+    local applied = json.decode(cs.apply_and_restart(cfgp, { provider = "gdrive" }, {
+      restart = function() restarted = true; return true end,
+    }))
+    eq(applied.success, false, "stale or tampered staged token cannot be promoted")
+    eq(restarted, false, "a rejected Apply does not request a restart")
+    eq(read_fixture(cfgp), cfg_before, "failed Apply leaves config intact")
+    eq(read_fixture(token_path), live, "failed Apply leaves the live token intact")
+    eq(json.decode(cs.status(cfgp)).providers.gdrive.pending, false, "invalid staged token is not available")
+  end
+
+  set_client("FAKE-ID", nil)
+  eq(json.decode(cs.authorize(cfgp, "gdrive", deps)).status, "error", "incomplete pair fails authorization")
+  eq(sockets, 0, "invalid Google config does not start a listener")
+
+  for _, change in ipairs({ { "callback", "OTHER-ID", "OTHER-SECRET" },
+                            { "callback", "FAKE-ID", "ROTATED-SECRET" },
+                            { "exchange", "OTHER-ID", "OTHER-SECRET" },
+                            { "apply", "OTHER-ID", "OTHER-SECRET" },
+                            { "apply", "FAKE-ID", "ROTATED-SECRET" } }) do
+    local phase, id, secret = table.unpack(change)
+    posts, browser_reply, on_post = 0, nil, nil
+    set_client("FAKE-ID", "FAKE-SECRET")
+    eq(json.decode(cs.authorize(cfgp, "gdrive", deps)).status, "waiting", "starts fake Google authorization")
+    if phase == "callback" then set_client(id, secret) end
+    if phase == "exchange" then on_post = function() set_client(id, secret) end end
+    local result = json.decode(cs.auth_poll(deps))
+    eq(posts, phase == "callback" and 0 or 1, "only an unchanged client can start a token exchange")
+    if phase == "apply" then
+      eq(result.status, "done", "unchanged client can stage a token")
+      set_client(id, secret)
+      assert_rejected_apply()
+    else
+      eq(result.status, "error", "client change prevents callback success")
+      ok(not result.authenticated, "callback error does not report a signed-in account")
+      ok(browser_reply and not browser_reply:find("Signed in", 1, true), "browser does not falsely confirm sign-in")
+      eq(read_fixture(staged_path), nil, "failed callback never stages the response")
+      eq(json.decode(cs.auth_poll(deps)).status, "idle", "rejected callback closes the flow")
+    end
+    cs.discard_pending()
+  end
+
+  set_client("FAKE-ID", "FAKE-SECRET")
+  eq(json.decode(cs.authorize(cfgp, "gdrive", deps)).status, "waiting", "can authorize again")
+  eq(json.decode(cs.auth_poll(deps)).status, "done", "can stage with the current client")
+  local staged = assert(read_fixture(staged_path))
+  for _, raw in ipairs({ '{"refresh_token":"NEW-RT"}',
+                         '{"refresh_token":"NEW-RT","oauth_client_id":"OTHER-ID"}' }) do
+    write_fixture(staged_path, raw)
+    assert_rejected_apply()
+  end
+  write_fixture(staged_path, staged)
+  local failed_restart = json.decode(cs.apply_and_restart(cfgp, { provider = "gdrive" }, {
+    restart = function() return false, "fixture restart failure" end,
+  }))
+  eq(failed_restart.success, false, "failed restart rolls back a valid staged promotion")
+  eq(read_fixture(token_path), live, "rollback preserves the previous token including its explicit null binding")
+  eq(json.decode(cs.status(cfgp)).authenticated, false, "rollback does not turn an invalid binding into a legacy token")
+  cs.discard_pending()
+  os.execute("rm -rf '" .. dir .. "'")
+end
 
 -- The upstream master gate participates in the unified activity setting.
 do

@@ -6,6 +6,7 @@ mod cjson;
 mod http;
 mod lfs;
 mod privfs;
+mod shortcut_cloud;
 mod socket;
 
 use mlua::prelude::*;
@@ -345,6 +346,11 @@ fn main() -> ExitCode {
         preload_module(&lua, "lfs", lfs::register(&lua)?)?;
         preload_module(&lua, "lumen_http", http::register(&lua)?)?;
         preload_module(&lua, "lumen_privfs", privfs::register(&lua)?)?;
+        preload_module(
+            &lua,
+            "lumen_shortcut_cloud",
+            shortcut_cloud::register(&lua)?,
+        )?;
 
         let luadir = env::var("LUMEN_LUA_DIR").unwrap_or_else(|_| "lua".to_string());
         let package: LuaTable = lua.globals().get("package")?;

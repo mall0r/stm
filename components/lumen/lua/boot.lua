@@ -226,7 +226,11 @@ require("steamrestart").register(registry)
 -- don't use cloud saves. Single file-stat, decided once here at boot.
 local have_cloudredirect = slsconfig.has_cloudredirect()
 if have_cloudredirect then
-  require("cloudsettings").register(registry)
+  require("cloudsettings").register(registry, nil, {
+    query = function(...)
+      return require("lumen_shortcut_cloud").ready(...)
+    end,
+  })
 end
 
 local lua_dir = os.getenv("LUMEN_LUA_DIR") or "lua"
@@ -238,6 +242,12 @@ local auto_fix_launch_guard_js = utils.read_file(
   lua_dir .. "/auto-fix-launch-guard.js")
 if not auto_fix_launch_guard_js then
   io.stderr:write("[lumen] WARN: auto-fix launch guard not found\n")
+end
+local library_shortcuts_js = utils.read_file(lua_dir .. "/library-shortcuts.js")
+local shortcut_cloud_status_js = have_cloudredirect and
+  utils.read_file(lua_dir .. "/shortcut-cloud-status.js") or nil
+if have_cloudredirect and not shortcut_cloud_status_js then
+  io.stderr:write("[lumen] WARN: shortcut Cloud patch not found\n")
 end
 
 -- The Lumen settings menu used to be one ~1.2k-line lumen_menu.js. It's now
@@ -342,10 +352,11 @@ loop.run({
     -- Control link to the only context with SteamClient. The tiny toast bridge
     -- also renders queued service alerts inside Gamepad UI.
     { titles = { ["SharedJSContext"] = true }, control = true,
-      assets = { polyfill = nil, css = {},
+      assets = { polyfill = nil, css = {}, shortcut_cloud_js = shortcut_cloud_status_js,
         js = {
           gamepad_toast_js,
           auto_fix_launch_guard_js,
+          library_shortcuts_js,
         } } },
   },
   on_tick = function(inj, now)

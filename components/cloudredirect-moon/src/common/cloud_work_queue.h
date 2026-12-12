@@ -1,5 +1,8 @@
 #pragma once
 #include "cloud_provider.h"
+#ifdef __linux__
+#include "shortcut_access.h"
+#endif
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -9,7 +12,11 @@
 namespace CloudWorkQueue {
 
 struct WorkItem {
-    enum Type { Upload, Delete };
+    enum Type { Upload, Delete,
+#ifdef __linux__
+        ShortcutMirrors,
+#endif
+    };
     Type        type;
     std::string cloudPath;
     std::vector<uint8_t> data;
@@ -19,6 +26,11 @@ struct WorkItem {
     int         transferRetries = 0;
     int         drainRequeues = 0;
     std::chrono::steady_clock::time_point notBefore = std::chrono::steady_clock::time_point{};
+#ifdef __linux__
+    ShortcutAccess::Context shortcut;
+    uint64_t shortcutCN = 0;
+    std::string shortcutRootToken;
+#endif
 };
 
 // User-visible error reporter (MessageBox in production).

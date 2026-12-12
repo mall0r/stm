@@ -4609,7 +4609,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         std::string tokenPath = cfg["token_path"].str();
 
         if (!providerName.empty() && providerName != "local") {
-            provider = CreateCloudProvider(providerName);
+            provider = CreateCloudProvider(providerName, configStr);
             if (provider) {
                 std::string initPath = tokenPath;
                 std::string syncPath = cfg["sync_path"].str();

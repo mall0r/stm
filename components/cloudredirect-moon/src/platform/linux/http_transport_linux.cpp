@@ -28,7 +28,7 @@ typedef int CURLoption;
 #define CURLOPT_POSTFIELDSIZE  60
 #define CURLOPT_CUSTOMREQUEST  10036
 #define CURLOPT_NOBODY         44
-#define CURLOPT_TIMEOUT        13
+#define CURLOPT_TIMEOUT_MS     155
 #define CURLOPT_CONNECTTIMEOUT 78
 #define CURLOPT_USERAGENT      10018
 #define CURLOPT_FOLLOWLOCATION 52
@@ -209,6 +209,8 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
         else safeUrl += c;
     }
 
+    const auto timeoutMs = ProviderDeadline::Limit(std::chrono::seconds(timeout)).count();
+    if (timeoutMs <= 0) return resp; // libcurl interprets zero as unlimited.
     CURL* curl;
     {
         std::lock_guard<std::mutex> lock(g_curlHandleMutex);
@@ -222,7 +224,7 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
     g_curl.easy_setopt(curl, CURLOPT_URL, safeUrl.c_str());
     g_curl.easy_setopt(curl, CURLOPT_WRITEFUNCTION, (void*)WriteCallback);
     g_curl.easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
-    g_curl.easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
+    g_curl.easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
     g_curl.easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     g_curl.easy_setopt(curl, CURLOPT_USERAGENT, "CloudRedirect/1.0");
     // Follow redirects only on token-stripped requests (mirrors WinHTTP defaults).

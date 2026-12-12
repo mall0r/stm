@@ -1,6 +1,7 @@
 #include "local_disk_provider.h"
 #include "file_util.h"
 #include "log.h"
+#include "shortcut_save_key.h"
 #include <filesystem>
 #include <fstream>
 
@@ -55,10 +56,13 @@ bool LocalDiskProvider::Upload(const std::string& path,
     if (full.empty()) return false;
     auto fullPath = FileUtil::LongPath(FileUtil::Utf8ToPath(full));
     auto parent = fullPath.parent_path();
+    // Shortcut saves have no flat-to-CAS migration. A pre-existing file
+    // blocking the new layout may be a backup; never unlink it to make room.
+    const bool migrate = !ShortcutSaveKey::IsShortcutPath(path);
     // CAS migration: if a legacy flat blob file blocks a directory needed for
     // the new filename/sha layout, remove it before creating directories.
     // Walk each component of parent; if any is a regular file, remove it.
-    {
+    if (migrate) {
         std::error_code rootEc;
         auto root = std::filesystem::canonical(FileUtil::LongPath(FileUtil::Utf8ToPath(m_root)), rootEc);
         if (!rootEc) {
@@ -84,6 +88,7 @@ bool LocalDiskProvider::Upload(const std::string& path,
     std::error_code ec;
     std::filesystem::create_directories(parent, ec);
     if (ec) {
+        if (!migrate) return false;
         // Retry once: the pre-check above may race with concurrent uploads.
         // Walk the exact failing path and remove any file blocking a directory.
         auto cur = parent;

@@ -117,6 +117,11 @@ else()
         src/platform/linux/init.cpp
         src/platform/linux/vtable_hook.cpp
         src/platform/linux/cloud_hooks.cpp
+        src/platform/linux/native_shortcut_account.cpp
+        src/platform/linux/native_shortcut_cloud.cpp
+        src/platform/linux/native_shortcut_launch.cpp
+        src/platform/linux/native_shortcut_paths.cpp
+        src/platform/linux/native_shortcut_ufs.cpp
         src/platform/linux/cloud_intercept.cpp
         src/platform/linux/stats_hooks.cpp
         src/platform/linux/stats_eligibility.cpp
@@ -174,6 +179,10 @@ if(WIN32)
         src/platform/win/cloud760_tool.cpp
     )
 else()
+    option(STM_TEST_ISOLATED_CLOUD "Test build only: deny all original Steam Cloud transport" OFF)
+    if(STM_TEST_ISOLATED_CLOUD)
+        target_compile_definitions(cloud_redirect PRIVATE STM_TEST_ISOLATED_CLOUD=1)
+    endif()
     target_include_directories(cloud_redirect PRIVATE src/platform/linux)
     target_link_libraries(cloud_redirect PRIVATE dl pthread)
     # Steam on Linux is 32-bit; use LINUX_32BIT=ON when cross-compiling on 64-bit host
@@ -237,11 +246,17 @@ enable_testing()
 
 if(NOT WIN32)
     add_test(NAME cli_packaging_test
-        COMMAND bash ${CMAKE_SOURCE_DIR}/test/cli_packaging_test.sh)
+        COMMAND bash ${CMAKE_SOURCE_DIR}/test/cli_packaging_test.sh
+                     $<TARGET_FILE:cloud_redirect_cli> $<TARGET_FILE:cloud_redirect>)
     add_test(NAME cli_folder_provider_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/test/cli_folder_provider_test.sh
                      $<TARGET_FILE:cloud_redirect_cli>)
-    foreach(target provider_config_tests google_drive_app_list_tests)
+    add_test(NAME cli_shortcut_sync_test
+        COMMAND bash ${CMAKE_SOURCE_DIR}/test/cli_shortcut_sync_test.sh
+                     $<TARGET_FILE:cloud_redirect_cli>)
+    foreach(target provider_config_tests google_drive_app_list_tests linux_native_shortcut_paths_tests
+                   linux_native_shortcut_cloud_tests linux_native_shortcut_ufs_tests
+                   linux_native_shortcut_roundtrip_tests)
         add_executable(${target} test/${target}.cpp)
         target_include_directories(${target} PRIVATE src/common src/providers src/platform/linux)
         target_link_libraries(${target} PRIVATE cloud_redirect)
@@ -252,9 +267,45 @@ if(NOT WIN32)
         endif()
         add_test(NAME ${target} COMMAND ${target})
     endforeach()
+    target_link_libraries(linux_native_shortcut_ufs_tests PRIVATE dl)
+    if(NOT LINUX_32BIT)
+        find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME linux_shortcut_s3_test
+                COMMAND "${Python3_EXECUTABLE}" -I -B -S "${CMAKE_SOURCE_DIR}/test/linux_shortcut_s3_test.py"
+                        $<TARGET_FILE:cloud_redirect> "${CMAKE_CXX_COMPILER}")
+            set_tests_properties(linux_shortcut_s3_test PROPERTIES TIMEOUT 45)
+        endif()
+    endif()
+    if(STM_TEST_ISOLATED_CLOUD)
+        add_executable(linux_isolated_cloud_guard_tests test/linux_isolated_cloud_guard_tests.cpp)
+        target_include_directories(linux_isolated_cloud_guard_tests PRIVATE src/platform/linux src/common)
+        target_compile_definitions(linux_isolated_cloud_guard_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+        target_link_libraries(linux_isolated_cloud_guard_tests PRIVATE cloud_redirect)
+        if(LINUX_32BIT)
+            target_compile_options(linux_isolated_cloud_guard_tests PRIVATE -m32)
+            target_link_options(linux_isolated_cloud_guard_tests PRIVATE -m32)
+        endif()
+        add_test(NAME linux_isolated_cloud_guard_tests COMMAND linux_isolated_cloud_guard_tests)
+    endif()
 endif()
 
 if(NOT WIN32)
+    add_executable(linux_shortcut_cloud_routing_tests test/linux_shortcut_cloud_routing_tests.cpp
+        src/common/protobuf.cpp)
+    target_include_directories(linux_shortcut_cloud_routing_tests PRIVATE src/common src/platform/linux)
+    add_test(NAME linux_shortcut_cloud_routing_tests COMMAND linux_shortcut_cloud_routing_tests)
+
+    foreach(target linux_native_shortcut_launch_tests linux_native_shortcut_account_tests)
+        add_executable(${target} test/${target}.cpp)
+        target_link_libraries(${target} PRIVATE pthread)
+        if(LINUX_32BIT)
+            target_compile_options(${target} PRIVATE -m32)
+            target_link_options(${target} PRIVATE -m32)
+        endif()
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
+
     foreach(target linux_stats_scope_tests linux_stats_no_bridge_tests)
         add_executable(${target} test/linux_stats_scope_tests.cpp
             src/platform/linux/stats_hooks.cpp src/platform/linux/stats_eligibility.cpp
