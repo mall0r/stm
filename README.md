@@ -98,7 +98,7 @@ stm install
 | `stm install` | Auto-detect architecture and deploy/update all components (`SLSsteam`, `Lumen`, `LuaTools`, `CloudRedirect`). |
 | `stm install --edge` | Install the latest components from the **bleeding-edge** channel. |
 | `stm install i686` | Force installation for 32-bit Steam client runtime. |
-| `stm update` | Check for and upgrade the `stm` binary and managed components. |
+| `stm update` | Check for and upgrade the `stm` binary. Use `stm install` to deploy components. |
 | `stm channel [stable\|edge]` | View or switch active release channel. |
 | `stm doctor` | Run full diagnostic suite (inspect CEF debug port, ELF hooks, SteamOS integration). |
 | `stm fix` | Auto-repair package locks, permission bugs, update blockers, and hook alignment. |
@@ -198,6 +198,14 @@ In **Lumen → Cloud Saves → Your games**, turn **Sync with CloudRedirect** of
 On the supported Linux SteamRT64 build (`1794536281`), keep Steam Cloud enabled globally and in the shortcut's **Properties**. Launch through Steam as usual: Steam checks/downloads files before starting the game and uploads changes on exit. Desktop and Big Picture use Steam's own status, progress, retry and local/cloud conflict controls. CloudRedirect keeps the save folder's exact relative paths in `blobs/<relative path>/<sha1>`, alongside the standard `state.cloudredirect`, `cn.cloudredirect`, `root_token.cloudredirect` and `file_tokens.cloudredirect` on **your configured provider**, not Valve storage. It uses native Steam paths when possible; any required local link lives in XDG data, not directly in `$HOME`. There is no separate save launcher, ZIP backup or simulated indicator.
 
 This requires matching SLSsteam, CloudRedirect and Lumen builds and a signed-in client. Unrecognized native builds do not enable shortcut sync. Existing backups are not migrated or deleted; an incompatible old manifest blocks sync rather than being overwritten. See [compatibility and validation](components/cloudredirect-moon/test/native_shortcut_cloud.md).
+
+### Google Drive OAuth for STM releases
+
+`stm install` (including `make install`) fetches the STM project's `gdrive-desktop-oauth.json` asset from the official GitHub release and installs it beside the CloudRedirect binaries. Lumen, the hook and the CLI use the same client. When upgrading a source installation, run `make install` from the updated checkout; `stm update` alone only updates the CLI. End users do not need to create a Google Cloud project or edit `config.json`: each user signs in to their own Google account in Lumen, and their tokens stay on that PC. Existing complete `gdrive_client_id` and `gdrive_client_secret` overrides take priority. If the download fails, STM keeps the last installed profile; without a managed profile or personal override, Google Drive is unavailable rather than falling back to another project's credentials. Other storage providers are unaffected.
+
+Tokens already bound to the selected client continue to work. A token issued to a different client requires sign-in again; `drive.file` can make the old client's backup folders invisible to the new one, even on the same Google account. No OAuth change migrates or deletes old backups. Keep the old folder until you've verified or copied its contents.
+
+**Maintainers:** enable the Google Drive API, configure the consent screen with `drive.file`, and create a Google OAuth client of type **Desktop app**. For a public release, set the external audience to **In production** and complete any Google verification the Console requires. Put the downloaded Desktop export (the `installed` JSON) in the repository's Actions secret `STM_PUBLIC_GDRIVE_DESKTOP_OAUTH_JSON` and publish a version tag. The release workflow extracts only the client ID and the Desktop `client_secret` parameter. **Both are public in the resulting asset**; Google treats Desktop OAuth clients as public and STM uses PKCE. Never supply a Web client secret, service account, API key or personal OAuth tokens. Keep using the same Desktop client across releases to preserve existing grants and folder visibility. The project quota is shared by all installations using that client. Refresh keeps sessions signed in until access is revoked, expires, or Google requires consent again.
 
 ---
 

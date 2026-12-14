@@ -47,6 +47,9 @@ test-lumen: build-lumen
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_peerauth.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_privatefs.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudgames.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudsettings.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_token_store.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudremote.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_inject.lua
 	@if command -v node >/dev/null 2>&1; then \
 		node $(LUMEN_DIR)/tools/test_cloud_remote_ui.js && \

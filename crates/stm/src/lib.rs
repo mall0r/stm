@@ -4,6 +4,7 @@ pub mod completion;
 pub mod config;
 pub mod credits;
 pub mod doctor;
+mod drive_oauth;
 pub mod install;
 pub mod launchhook;
 pub mod proton;

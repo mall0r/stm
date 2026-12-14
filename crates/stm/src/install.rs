@@ -1,4 +1,4 @@
-use crate::{assets, config, sandbox, steam, ui, updater, wrapper};
+use crate::{assets, config, drive_oauth, sandbox, steam, ui, updater, wrapper};
 use chrono::Local;
 use config::{Component, Manifest};
 use regex::Regex;
@@ -935,6 +935,12 @@ pub fn install(target_arch_arg: &str, current_version: Option<&str>) -> Result<(
     );
 
     ui::step(5, 5, "Deploying universal launcher (~/.local/bin/steam)...");
+    match drive_oauth::install(&cr_dir) {
+        Ok(()) => ui::pass("Installed the managed Google Drive OAuth profile."),
+        Err(err) => ui::warn(&format!(
+            "Google Drive OAuth profile not updated: {err}. Any existing profile was kept. Run 'stm install' when the asset is available."
+        )),
+    }
     let _ = ensure_cloud_redirect_config();
     wrapper::deploy_user_launcher()?;
     if sandbox::is_isolated_env() {

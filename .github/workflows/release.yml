@@ -17,6 +17,13 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Prepare Public Google Drive Desktop OAuth Asset
+        env:
+          STM_PUBLIC_GDRIVE_DESKTOP_OAUTH_JSON: ${{ secrets.STM_PUBLIC_GDRIVE_DESKTOP_OAUTH_JSON }}
+        run: |
+          mkdir -p dist
+          python3 .github/prepare-gdrive-desktop-oauth.py
+
       - name: Install System Dependencies
         run: |
           sudo apt-get update
@@ -30,7 +37,7 @@ jobs:
       - name: Run Workspace Tests
         run: cargo test --workspace
 
-      - name: Build Release Binaries & Checksums
+      - name: Build Release Binaries
         run: |
           mkdir -p dist
           # 1. 64-bit x86 (Steam Deck & standard PCs)
@@ -41,9 +48,9 @@ jobs:
           cargo build --release -p stm --target i686-unknown-linux-gnu
           install -m 0755 target/i686-unknown-linux-gnu/release/stm dist/stm-linux-i686
 
-          cd dist
-          sha256sum stm-linux-* > SHA256SUMS
-          cd ..
+      - name: Generate Release Checksums
+        working-directory: dist
+        run: sha256sum stm-linux-amd64 stm-linux-i686 gdrive-desktop-oauth.json > SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -51,5 +58,7 @@ jobs:
           files: |
             dist/stm-linux-amd64
             dist/stm-linux-i686
+            dist/gdrive-desktop-oauth.json
             dist/SHA256SUMS
+          fail_on_unmatched_files: true
           generate_release_notes: true

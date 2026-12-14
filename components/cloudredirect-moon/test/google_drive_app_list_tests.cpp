@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <atomic>
 #include <functional>
 #include <latch>
@@ -111,12 +112,30 @@ public:
     using CloudProviderBase::GetAccessToken;
 };
 
-static void TestOAuthClientBinding() {
+static void TestOAuthClientBinding(const fs::path& installedProfile) {
     const char* config = R"({"gdrive_client_id":"personal-client","gdrive_client_secret":"test&secret"})";
     const char* legacy = R"({"access_token":"cached-old-token","refresh_token":"legacy-token","expires_at":4102444800})";
+    constexpr auto official = R"({"client_id":"stm-fixture.apps.googleusercontent.com","client_secret":"desktop-fixture"})";
+    {
+        auto drive = CreateCloudProvider("gdrive", "{}");
+        CHECK(drive && !drive->Init("unused"), "a missing profile cannot select another OAuth project");
+    }
+    for (const auto& invalid : std::vector<std::string>{
+             R"({"client_id":"stm-fixture.apps.googleusercontent.com"})",
+             R"({"client_id":"stm-fixture.apps.googleusercontent.com","client_secret":"ok","access_token":"bad"})",
+             R"({"client_id":"stm-fixture.apps.googleusercontent.com","client_secret":"o\u006b"})",
+             R"({"client_id":"stm-fixture.apps.googleusercontent.com","client_secret":"ok","client_secret":"duplicate"})",
+             R"({"client_id":"unrecognized","client_secret":"ok"})",
+             std::string(official) + std::string(4096, ' '),
+         }) {
+        std::ofstream(installedProfile, std::ios::binary) << invalid;
+        auto drive = CreateCloudProvider("gdrive", "{}");
+        CHECK(drive && !drive->Init("unused"), "a malformed installed profile cannot authenticate");
+    }
+    std::ofstream(installedProfile, std::ios::binary) << official;
     {
         auto drive = CreateCloudProvider("gdrive", R"({"gdrive_client_id":"personal-client"})");
-        CHECK(drive && !drive->Init("unused"), "incomplete OAuth configuration cannot select the shared client");
+        CHECK(drive && !drive->Init("unused"), "incomplete private pair cannot silently select the official client");
     }
     {
         DriveTestProvider drive({}, "unused", config);
@@ -157,9 +176,23 @@ static void TestOAuthClientBinding() {
               "a valid token for this client does not need to be refreshed again");
     }
     {
-        DriveTestProvider drive({});
-        CHECK(drive.LoadFixtureToken(legacy) && drive.GetAccessToken() == "cached-old-token",
-              "shared-client users keep existing unlabelled token behavior");
+        DriveTestProvider drive({}, "unused", R"({"provider":"gdrive","gdrive_client_id":"","gdrive_client_secret":""})");
+        int refreshes = 0;
+        drive.Transport().handle = [&](const char* method, const std::string& path, const std::string& body) {
+            CHECK(std::strcmp(method, "POST") == 0 && path == "/token", "official client refreshes at Google's token endpoint");
+            CHECK(body == "client_id=stm-fixture.apps.googleusercontent.com&client_secret=desktop-fixture&refresh_token=legacy-token&grant_type=refresh_token",
+                  "refresh uses the installed STM pair without a per-user override");
+            ++refreshes;
+            return HttpResp{200, R"({"access_token":"refreshed","expires_in":3600})"};
+        };
+        CHECK(drive.LoadFixtureToken(legacy) && drive.GetAccessToken() == "refreshed" && refreshes == 1,
+              "an unbound token always needs verification, even with the STM default");
+        const auto saved = Json::Parse(drive.TokenStore().data);
+        CHECK(saved["oauth_client_id"].str() == "stm-fixture.apps.googleusercontent.com",
+              "verified tokens retain the installed client's ID for the next launch");
+        CHECK(drive.LoadFixtureToken(R"({"oauth_client_id":"stm-fixture.apps.googleusercontent.com","access_token":"already-matching","refresh_token":"r","expires_at":4102444800})") &&
+              drive.GetAccessToken() == "already-matching" && refreshes == 1,
+              "an already linked user keeps their token after switching to the installed default");
     }
 }
 
@@ -457,6 +490,11 @@ int main() {
         return 1;
     }
     const std::string cacheRoot = temp;
+    const auto home = fs::path(cacheRoot) / "home";
+    const auto profile = home / ".local/share/CloudRedirect/gdrive-desktop-oauth.json";
+    if (setenv("HOME", home.c_str(), 1) != 0) return 1;
+    fs::create_directories(profile.parent_path());
+    TestOAuthClientBinding(profile);
     const auto cacheFile = fs::path(cacheRoot) / "77.json";
     const HttpResp root{200, R"({"files":[{"id":"root-a"},{"id":"root-b"}]})"};
     const HttpResp account{200, R"({"files":[{"id":"account-a"}]})"};
@@ -528,7 +566,6 @@ int main() {
         CHECK(drive.ListAppIdsCached(77, cacheRoot, ids, stale) && !stale && ids.empty() && drive.Urls().empty(),
               "a confirmed empty snapshot is distinguishable from a cache miss");
     }
-    TestOAuthClientBinding();
     TestStateReads();
     TestShortcutBlobs();
     TestShortcutCandidateListing();

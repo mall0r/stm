@@ -8,6 +8,7 @@
 -- where the token landed.
 package.path = "lua/?.lua;" .. package.path
 local lfs = require("lfs")
+local json = require("json")
 local cloudsettings = require("cloudsettings")
 
 local checks = 0
@@ -147,34 +148,93 @@ do
     { refresh_token = "x" }) == false, "an unwritable path reports failure")
 end
 
--- ── provider credentials can be overridden ──────────────────────────────────
--- The shipped client_id/client_secret are the public rclone/clasp ones, shared
--- with every other tool that copied them: they are rate-limited and revocable by
--- third-party abuse. They are a public client's credentials by design, so the fix
--- is not to hide them but to let an install use its own.
+-- ── managed Google OAuth file and personal overrides ────────────────────────
 do
-  local cfg = { gdrive_client_id = "OWN-ID", gdrive_client_secret = "OWN-SECRET" }
+  local getenv = os.getenv
+  os.getenv = function(key)
+    if key == "HOME" then return base end
+    if key == "XDG_DATA_HOME" then return base .. "/other-data" end
+    return getenv(key)
+  end
+  local dir = base .. "/.local/share/CloudRedirect"
+  assert(lfs.mkdir(base .. "/.local"))
+  assert(lfs.mkdir(base .. "/.local/share"))
+  assert(lfs.mkdir(dir))
+  local path = dir .. "/gdrive-desktop-oauth.json"
+  ok(cloudsettings.default_oauth_path() == path, "the managed file is next to the installed CLI")
+  ok(cloudsettings.default_cli_path() == dir .. "/cloud_redirect_cli", "the CLI path is unchanged")
+  local function write_managed(raw)
+    local f = assert(io.open(path, "wb")); f:write(raw); f:close()
+  end
+  local function rejects_managed()
+    local selected, err = cloudsettings.provider_credentials("gdrive", {})
+    ok(selected == nil and type(err) == "string" and err:find("stm install", 1, true),
+      "an unavailable or invalid managed pair has no fallback and suggests repair")
+  end
+
+  rejects_managed() -- Absent, even though the installation directory exists.
+  local cfg = { gdrive_client_id = "OWN-ID", gdrive_client_secret = "OWN&SECRET" }
   local p = cloudsettings.provider_credentials("gdrive", cfg)
-  ok(p.client_id == "OWN-ID", "a configured client id is used")
-  ok(p.client_secret == "OWN-SECRET", "a configured client secret is used")
-  local d = cloudsettings.provider_credentials("gdrive", {})
-  ok(type(d.client_id) == "string" and d.client_id ~= "",
-    "the shipped default remains when nothing is configured")
-  ok(d.client_id ~= "OWN-ID", "the default is not the override")
-  for _, empty in ipairs({ { gdrive_client_id = "" }, { gdrive_client_secret = "" },
+  ok(p and p.client_id == cfg.gdrive_client_id and p.client_secret == cfg.gdrive_client_secret,
+    "a complete personal pair works without a managed file")
+  assert(lfs.mkdir(path))
+  rejects_managed() -- A directory is not an OAuth file.
+  assert(lfs.rmdir(path))
+
+  local id, secret = "Fixture-Desktop_ID1.apps.googleusercontent.com", "Fixture_Secret-2"
+  local pair_format = '{"client_id":"%s","client_secret":"%s"}'
+  local managed = pair_format:format(id, secret)
+  local max_size = managed .. string.rep(" ", 4096 - #managed)
+  write_managed(max_size)
+  for _, empty in ipairs({ {}, { gdrive_client_id = "" }, { gdrive_client_secret = "" },
                            { gdrive_client_id = "", gdrive_client_secret = "" } }) do
     local selected = cloudsettings.provider_credentials("gdrive", empty)
-    ok(selected and selected.client_id == d.client_id and selected.client_secret == d.client_secret,
-      "two absent or empty values keep the default pair")
+    ok(selected and selected.client_id == id and selected.client_secret == secret,
+      "absent or empty values select the managed pair, including at the 4096-byte limit")
   end
+  p = cloudsettings.provider_credentials("gdrive", cfg)
+  ok(p and p.client_id == cfg.gdrive_client_id and p.client_secret == cfg.gdrive_client_secret,
+    "the managed file's stricter value syntax does not apply to personal pairs")
+
+  write_managed(('\r\n{\n\t"client_secret" : "%s",\n "client_id" : "%s"\n}\n'):format(secret, id))
+  local reversed = cloudsettings.provider_credentials("gdrive", {})
+  ok(reversed and reversed.client_id == id and reversed.client_secret == secret,
+    "the managed pair accepts either field order and JSON whitespace")
+
+  local partial = managed:sub(1, -2)
+  for _, raw in ipairs({
+    "", "{}", "[]", "null", max_size .. " ", "x" .. managed, managed .. "{}", managed .. "\v", partial,
+    json.encode({ client_id = id }), json.encode({ client_secret = secret }),
+    partial .. ',"extra":null}', partial .. ',"client_id":"' .. id .. '"}', partial .. ",}",
+    json.encode({ client_id = true, client_secret = secret }),
+    managed:gsub("client_id", [[client\u005fid]], 1),
+    pair_format:format([[Fixture\u002dID.apps.googleusercontent.com]], secret),
+    pair_format:format(id, [[Fixture\u005fSecret]]),
+    pair_format:format("Fixture-ID", secret),
+    pair_format:format(".apps.googleusercontent.com", secret),
+    pair_format:format("Fixture-ID-apps-googleusercontent-com", secret),
+    pair_format:format(id .. ".invalid", secret),
+    pair_format:format("Fixture+ID.apps.googleusercontent.com", secret),
+    pair_format:format(id, "secret+1"), pair_format:format(id, "secret.1"),
+    pair_format:format(id, "sécret"), pair_format:format(id, "bad\1secret"),
+  }) do
+    write_managed(raw)
+    rejects_managed()
+  end
+  for _, bad in ipairs({ "", false, 42, {}, "id suffix", "id\tsuffix", "id\nsuffix",
+                         "id\rsuffix", "id\vsuffix", "id\fsuffix", "id\0suffix" }) do
+    write_managed(json.encode({ client_id = bad, client_secret = secret }))
+    rejects_managed()
+    write_managed(json.encode({ client_id = id, client_secret = bad }))
+    rejects_managed()
+  end
+  write_managed(managed)
   ok(cloudsettings.provider_credentials("nope", {}) == nil,
     "an unknown provider has no credentials")
-end
-
-do
   local function rejects(cfg)
     local selected, err = cloudsettings.provider_credentials("gdrive", cfg)
-    ok(selected == nil and type(err) == "string", "reject malformed Google OAuth pair")
+    ok(selected == nil and type(err) == "string" and err:find("gdrive_client_id", 1, true),
+      "reject a malformed personal pair without falling back to the managed file")
   end
   rejects({ gdrive_client_id = "OWN-ID" })
   rejects({ gdrive_client_secret = "OWN-SECRET" })
@@ -197,6 +257,7 @@ do
   })
   ok(overridden.client_id == "OTHER-ID" and overridden.client_secret == onedrive.client_secret,
     "OneDrive retains independent overrides")
+  os.getenv = getenv
 end
 
 os.execute("rm -rf " .. base)

@@ -46,7 +46,7 @@ protected:
     const char* AuthFailureName() const override { return "Google Drive"; }
     std::string BuildRefreshBody(const std::string& refreshToken) const override;
     std::string_view OAuthClientId() const noexcept override { return m_clientId; }
-    bool VerifyUnboundToken() const noexcept override { return m_customOAuthClient; }
+    bool VerifyUnboundToken() const noexcept override { return true; }
     bool IsRateLimited(int status, const std::string& body) const override;
     uint64_t ApiSpacingMs() const noexcept override {
         // More conservative for the rest of a session if Drive has already
@@ -57,8 +57,8 @@ protected:
 private:
     std::string m_clientId;
     std::string m_clientSecret;
-    bool m_validOAuthConfig = true;
-    bool m_customOAuthClient = false;
+    enum class OAuthSource { InvalidConfig, MissingInstalled, Installed, Personal };
+    OAuthSource m_oauthSource = OAuthSource::InvalidConfig;
 
     // Google Drive folder/file ID cache
     std::unordered_map<std::string, std::string> m_folders;

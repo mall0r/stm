@@ -31,6 +31,13 @@ local function tmpfile(contents)
   return p
 end
 
+local managed_id_suffix = ".apps.googleusercontent.com"
+local official = { client_id = "FIXTURE-DESKTOP-ID" .. managed_id_suffix, client_secret = "FIXTURE-DESKTOP-SECRET" }
+local official_raw = json.encode(official)
+local oauth_path = tmpfile(official_raw)
+local default_oauth_path = cs.default_oauth_path
+cs.default_oauth_path = function() return oauth_path end
+
 -- ── PKCE S256 challenge = base64url(sha256(verifier)), no padding ───────────
 do
   local verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -46,7 +53,7 @@ do
   local u = cs.build_auth_url("gdrive", "http://localhost:1234/callback", "STATE1", "CHAL1")
   ok(u:find("https://accounts.google.com/o/oauth2/v2/auth", 1, true), "gdrive auth endpoint")
   ok(u:find("response_type=code", 1, true), "response_type")
-  ok(u:find("client_id=1072944905499", 1, true), "gdrive client id")
+  ok(u:find("client_id=" .. official.client_id .. "&", 1, true), "managed Google client id")
   ok(u:find("code_challenge=CHAL1", 1, true), "challenge")
   ok(u:find("code_challenge_method=S256", 1, true), "S256")
   ok(u:find("state=STATE1", 1, true), "state")
@@ -68,7 +75,7 @@ do
   ok(body:find("grant_type=authorization_code", 1, true), "grant type")
   ok(body:find("code=AUTHCODE", 1, true), "code")
   ok(body:find("code_verifier=VER", 1, true), "verifier")
-  ok(body:find("client_secret=", 1, true), "client secret present")
+  ok(body:find("client_secret=" .. official.client_secret .. "&", 1, true), "uses the managed secret")
   ok(not body:find("scope=", 1, true), "gdrive body omits scope")
 
   local ob = cs.token_request_body("onedrive", "C", "http://localhost:53682/", "V")
@@ -106,16 +113,37 @@ do
   os.remove(p)
 end
 
--- ── status: token file with refresh_token => authenticated ─────────────────
+-- ── a broken installation fails sign-in without touching live tokens ────────
 do
   local dir = os.tmpname(); os.remove(dir); assert(os.execute("mkdir -p '" .. dir .. "'"))
-  local cfgp = dir .. "/config.json"
-  local f = io.open(cfgp, "wb"); f:write('{"provider":"gdrive"}'); f:close()
-  local tf = io.open(dir .. "/tokens_gdrive.json", "wb")
-  tf:write('{"refresh_token":"RT","access_token":"AT","expires_at":9999999999}'); tf:close()
-  local st = json.decode(cs.status(cfgp))
-  eq(st.authenticated, true, "shared Google client accepts a legacy refresh token")
-  eq(st.providers.gdrive.authenticated, true, "legacy token still connects the shared client")
+  local cfgp, token_path = dir .. "/config.json", dir .. "/tokens_gdrive.json"
+  local config = '{"provider":"gdrive"}'
+  local live = json.encode({ refresh_token = "RT", oauth_client_id = official.client_id })
+  write_fixture(cfgp, config)
+  write_fixture(token_path, live)
+  local function test_failed_login()
+    local res = json.decode(cs.authorize(cfgp, "gdrive", {
+      socket = { tcp = function() error("must not open a socket for invalid credentials") end },
+      http = { post = function() error("must not exchange invalid credentials") end },
+    }))
+    eq(res.status, "error", "unavailable managed credentials fail login")
+    eq(res.auth_url, nil, "no fallback OAuth URL")
+    ok(res.error:find("stm install", 1, true), "login suggests updating or repairing the install")
+    eq(json.decode(cs.status(cfgp)).authenticated, false, "a stored token cannot bypass invalid credentials")
+    local applied = json.decode(cs.apply_and_restart(cfgp, { provider = "gdrive" }, {
+      restart = function() error("must not restart for invalid credentials") end,
+    }))
+    eq(applied.success, false, "invalid managed credentials also prevent Apply")
+    eq(applied.error, res.error, "Apply reports the same repair action")
+    eq(read_fixture(cfgp), config, "invalid managed credentials leave config alone")
+    eq(read_fixture(token_path), live, "invalid managed credentials do not remove or rewrite tokens")
+  end
+  os.remove(oauth_path)
+  test_failed_login()
+  write_fixture(oauth_path, json.encode({ client_id = official.client_id }))
+  test_failed_login()
+  write_fixture(oauth_path, official_raw)
+  eq(json.decode(cs.status(cfgp)).authenticated, true, "repair restores the existing matching connection")
   os.execute("rm -rf '" .. dir .. "'")
 end
 
@@ -186,7 +214,8 @@ for _, overrides in ipairs({ {}, { gdrive_client_id = "FAKE-ID", gdrive_client_s
   local dir = os.tmpname(); os.remove(dir); assert(os.execute("mkdir -p '" .. dir .. "'"))
   local cfgp = dir .. "/config.json"
   write_fixture(cfgp, json.encode(overrides))
-  local selected_id = cs.provider_credentials("gdrive", overrides).client_id
+  local selected_id = overrides.gdrive_client_id or official.client_id
+  local selected_secret = overrides.gdrive_client_secret or official.client_secret
 
   local sent_response = false
   local captured_state
@@ -221,9 +250,7 @@ for _, overrides in ipairs({ {}, { gdrive_client_id = "FAKE-ID", gdrive_client_s
       ok(url:find("oauth2.googleapis.com/token", 1, true), "posts to token endpoint")
       ok(body:find("code=THECODE", 1, true), "posts the received code")
       ok(body:find("client_id=" .. selected_id .. "&", 1, true), "exchange uses the authorization client")
-      if overrides.gdrive_client_secret then
-        ok(body:find("client_secret=FAKE-SECRET&", 1, true), "exchange uses the configured secret")
-      end
+      ok(body:find("client_secret=" .. selected_secret .. "&", 1, true), "exchange uses the selected secret")
       return { status = 200, body = json.encode({ access_token = "AT", refresh_token = "RT",
         expires_in = 3600, oauth_client_id = "UNTRUSTED-ID", client_secret = "UNTRUSTED-SECRET" }) }
     end,
@@ -267,7 +294,7 @@ for _, overrides in ipairs({ {}, { gdrive_client_id = "FAKE-ID", gdrive_client_s
   local staged_path = dir .. "/tokens_gdrive.json.lumen-pending"
   local staged_raw = assert(read_fixture(staged_path))
   eq(json.decode(staged_raw).oauth_client_id, selected_id, "staged token records the selected client")
-  ok(not staged_raw:find("secret", 1, true) and not staged_raw:find("FAKE-SECRET", 1, true),
+  ok(not staged_raw:find("secret", 1, true) and not staged_raw:find(selected_secret, 1, true),
     "staged token does not persist any client secret")
   eq(json.decode(cs.status(cfgp)).providers.gdrive.pending, true, "valid staged token is available")
 
@@ -299,6 +326,8 @@ for _, overrides in ipairs({ {}, { gdrive_client_id = "FAKE-ID", gdrive_client_s
   eq(json.decode(cs.status(cfgp)).authenticated, true, "matching Google token shows as connected")
   local applied_cfg = cs.read_config(cfgp)
   eq(applied_cfg.provider, "gdrive", "provider set on apply")
+  eq(applied_cfg.gdrive_client_id, overrides.gdrive_client_id, "apply does not copy the managed ID into config")
+  eq(applied_cfg.gdrive_client_secret, overrides.gdrive_client_secret, "apply does not copy the managed secret into config")
   eq(applied_cfg.sync_achievements, true, "unified activity enables achievements")
   eq(applied_cfg.sync_playtime, true, "unified activity enables playtime")
   eq(applied_cfg.stats_sync_enabled, true, "unified activity enables the upstream master gate")
@@ -329,7 +358,6 @@ do
   local dir = os.tmpname(); os.remove(dir); assert(os.execute("mkdir -p '" .. dir .. "'"))
   local cfgp, token_path = dir .. "/config.json", dir .. "/tokens_gdrive.json"
   local custom = '{"provider":"gdrive","gdrive_client_id":"FAKE-ID","gdrive_client_secret":"FAKE-SECRET"}'
-  local shared_id = cs.provider_credentials("gdrive", {}).client_id
   local function check(expected, connected)
     if connected == nil then connected = expected end
     local cfg_before, token_before = read_fixture(cfgp), read_fixture(token_path)
@@ -354,18 +382,34 @@ do
     }))
     eq(listed.success, expected, "only available Google tokens reach the presence listing")
     local detailed = json.decode(cs.remote_apps(cfgp, 1, {}, {
-      http = { post = function() error("the Lua listing must not refresh with the shared client") end },
+      http = { post = function() error("the Lua listing must not refresh a Google token") end },
     }))
-    eq(detailed.success, false, "the legacy detailed listing cannot refresh with a custom client")
+    eq(detailed.success, false, "the legacy detailed listing cannot refresh any Google token")
   end
 
-  write_fixture(cfgp, custom)
-  write_fixture(token_path, '{"refresh_token":"RT","note":"\\\"oauth_client_id\\\":null",' ..
-    '"nested":{"oauth_client_id":null}}')
+  local legacy = '{"refresh_token":"RT","access_token":"AT","expires_at":9999999999,' ..
+    '"note":"\\\"oauth_client_id\\\":null","nested":{"oauth_client_id":null}}'
+  local function bind(id)
+    write_fixture(token_path, json.encode({ refresh_token = "RT", oauth_client_id = id }))
+  end
+
+  write_fixture(cfgp, '{"provider":"gdrive"}')
+  write_fixture(token_path, legacy)
   check(true, false) -- Available for the hook to refresh, but not shown as connected.
-  write_fixture(token_path, '{"refresh_token":"RT","oauth_client_id":"FAKE-ID"}')
-  check(true) -- Simulate the hook recording the binding after it verifies the token.
-  for _, binding in ipairs({ json.encode(shared_id), '""', '"bad id"', '"id\\u0000suffix"',
+  bind(official.client_id) -- Simulate the hook recording the binding after verification.
+  check(true)
+  write_fixture(cfgp, json.encode({ provider = "gdrive", gdrive_client_id = official.client_id,
+                                    gdrive_client_secret = "SAME-ID-OTHER-SECRET" }))
+  check(true) -- Switching the source or secret does not invalidate an already bound token.
+  write_fixture(cfgp, '{"provider":"gdrive"}')
+  check(true)
+
+  write_fixture(cfgp, custom)
+  write_fixture(token_path, legacy)
+  check(true, false)
+  bind("FAKE-ID")
+  check(true)
+  for _, binding in ipairs({ json.encode(official.client_id), '""', '"bad id"', '"id\\u0000suffix"',
                              'false', '42', '[]', '{}', 'null' }) do
     write_fixture(token_path, '{"refresh_token":"RT","oauth_client_id":' .. binding .. '}')
     check(false)
@@ -397,6 +441,10 @@ do
   local function set_client(id, secret)
     write_fixture(cfgp, json.encode({ provider = "gdrive", gdrive_client_id = id, gdrive_client_secret = secret }))
   end
+  local function set_managed(id, secret)
+    set_client()
+    write_fixture(oauth_path, json.encode({ client_id = id .. managed_id_suffix, client_secret = secret }))
+  end
   local sockets, posts, browser_reply, on_post = 0, 0, nil, nil
   local listener = {
     bind = function() return 1 end, listen = function() end, settimeout = function() end,
@@ -419,16 +467,20 @@ do
     gen_random = function(n) return "S" .. n end,
     now = function() return 1000 end,
   }
-  local function assert_rejected_apply()
-    local cfg_before = read_fixture(cfgp)
+  local function assert_rejected_apply(error_fragment)
+    local cfg_before, staged_before = read_fixture(cfgp), read_fixture(staged_path)
     local restarted = false
     local applied = json.decode(cs.apply_and_restart(cfgp, { provider = "gdrive" }, {
       restart = function() restarted = true; return true end,
     }))
     eq(applied.success, false, "stale or tampered staged token cannot be promoted")
+    if error_fragment then
+      ok(applied.error:find(error_fragment, 1, true), "Apply explains why a staged token was not promoted")
+    end
     eq(restarted, false, "a rejected Apply does not request a restart")
     eq(read_fixture(cfgp), cfg_before, "failed Apply leaves config intact")
     eq(read_fixture(token_path), live, "failed Apply leaves the live token intact")
+    eq(read_fixture(staged_path), staged_before, "failed Apply leaves the staged token intact")
     eq(json.decode(cs.status(cfgp)).providers.gdrive.pending, false, "invalid staged token is not available")
   end
 
@@ -436,32 +488,44 @@ do
   eq(json.decode(cs.authorize(cfgp, "gdrive", deps)).status, "error", "incomplete pair fails authorization")
   eq(sockets, 0, "invalid Google config does not start a listener")
 
-  for _, change in ipairs({ { "callback", "OTHER-ID", "OTHER-SECRET" },
-                            { "callback", "FAKE-ID", "ROTATED-SECRET" },
-                            { "exchange", "OTHER-ID", "OTHER-SECRET" },
-                            { "apply", "OTHER-ID", "OTHER-SECRET" },
-                            { "apply", "FAKE-ID", "ROTATED-SECRET" } }) do
-    local phase, id, secret = table.unpack(change)
+  local function check_change(phase, change, error_fragment)
     posts, browser_reply, on_post = 0, nil, nil
-    set_client("FAKE-ID", "FAKE-SECRET")
     eq(json.decode(cs.authorize(cfgp, "gdrive", deps)).status, "waiting", "starts fake Google authorization")
-    if phase == "callback" then set_client(id, secret) end
-    if phase == "exchange" then on_post = function() set_client(id, secret) end end
+    if phase == "callback" then change() end
+    if phase == "exchange" then on_post = change end
     local result = json.decode(cs.auth_poll(deps))
     eq(posts, phase == "callback" and 0 or 1, "only an unchanged client can start a token exchange")
     if phase == "apply" then
       eq(result.status, "done", "unchanged client can stage a token")
-      set_client(id, secret)
-      assert_rejected_apply()
+      change()
+      assert_rejected_apply(error_fragment)
     else
       eq(result.status, "error", "client change prevents callback success")
+      ok(result.error:find(error_fragment, 1, true), "callback explains why authorization failed")
       ok(not result.authenticated, "callback error does not report a signed-in account")
       ok(browser_reply and not browser_reply:find("Signed in", 1, true), "browser does not falsely confirm sign-in")
       eq(read_fixture(staged_path), nil, "failed callback never stages the response")
+      eq(read_fixture(token_path), live, "failed callback leaves the live token intact")
       eq(json.decode(cs.auth_poll(deps)).status, "idle", "rejected callback closes the flow")
     end
     cs.discard_pending()
   end
+
+  for _, set_pair in ipairs({ set_client, set_managed }) do
+    for _, phase in ipairs({ "callback", "exchange", "apply" }) do
+      set_pair("FAKE-ID", "FAKE-SECRET")
+      check_change(phase, function() set_pair("OTHER-ID", "OTHER-SECRET") end, "client changed")
+      set_pair("FAKE-ID", "FAKE-SECRET")
+      check_change(phase, function() set_pair("FAKE-ID", "ROTATED-SECRET") end, "client changed")
+    end
+  end
+  set_managed("FAKE-ID", "FAKE-SECRET")
+  check_change("callback", function() os.remove(oauth_path) end, "stm install")
+  set_managed("FAKE-ID", "FAKE-SECRET")
+  check_change("exchange", function() write_fixture(oauth_path, "{}") end, "stm install")
+  set_managed("FAKE-ID", "FAKE-SECRET")
+  check_change("apply", function() os.remove(oauth_path) end, "stm install")
+  write_fixture(oauth_path, official_raw)
 
   set_client("FAKE-ID", "FAKE-SECRET")
   eq(json.decode(cs.authorize(cfgp, "gdrive", deps)).status, "waiting", "can authorize again")
@@ -691,7 +755,7 @@ do
   os.execute("rm -rf '" .. dir .. "'")
 end
 
--- ── remote apps: provider/auth gating + structured cloud statistics ─────────
+-- ── remote apps: provider/auth gating + Drive CLI cache ──────────────────────
 do
   ok(type(cs.remote_apps) == "function", "structured remote apps API is available")
 
@@ -711,56 +775,19 @@ do
   eq(na.success, false, "gdrive without token fails")
   eq(na.reason, "not_authenticated", "reason is not_authenticated")
 
-  -- gdrive with a token => local apps skip metadata and remote-only apps return
-  -- logical statistics from canonical state.
-  local tf = io.open(dir .. "/tokens_gdrive.json", "wb")
-  tf:write('{"refresh_token":"RT","access_token":"AT","expires_at":9999999999}'); tf:close()
-  local calls = {}
-  local fake = {
-    post = function() return { status = 200, body = '{"access_token":"ATOK","expires_in":3599}' } end,
-    get = function(url)
-      calls[#calls + 1] = url
-      if url:find("STATEID", 1, true) and url:find("alt=media", 1, true) then
-        return { status = 200, body = json.encode({ files = {
-          ["remote.sav"] = { size = 5423 },
-        } }) }
-      elseif url:find("REMOTEID", 1, true) then
-        return { status = 200, body = json.encode({ files = {
-          { id = "STATEID", name = "state.cloudredirect", mimeType = "application/json" },
-        } }) }
-      elseif url:find("CloudRedirect", 1, true) and url:find("root", 1, true) then
-        return { status = 200, body = json.encode({ files = { { id = "ROOTID", name = "CloudRedirect",
-          mimeType = "application/vnd.google-apps.folder" } } }) }
-      elseif url:find("1052518393", 1, true) then
-        return { status = 200, body = json.encode({ files = { { id = "ACCTID", name = "1052518393",
-          mimeType = "application/vnd.google-apps.folder" } } }) }
-      elseif url:find("ACCTID", 1, true) then
-        return { status = 200, body = json.encode({ files = {
-          { id = "LOCALID", name = "250900", mimeType = "application/vnd.google-apps.folder" },
-          { id = "REMOTEID", name = "311690", mimeType = "application/vnd.google-apps.folder" },
-        } }) }
-      end
-      return { status = 404, body = "{}" }
-    end,
-  }
-  local rr = json.decode(cs.remote_apps(cfgp, 1052518393, { 250900 }, { http = fake }))
-  eq(rr.success, true, "gdrive with token succeeds")
-  eq(rr.apps[1].appid, 250900, "structured local app returned")
-  eq(rr.apps[2].appid, 311690, "structured remote-only app returned")
-  eq(rr.apps[2].files, 1, "remote logical file count returned")
-  eq(rr.apps[2].size, 5423, "remote logical byte size returned")
-  eq(rr.appids[1], 250900, "compatibility local appid returned")
-  eq(rr.appids[2], 311690, "compatibility remote appid returned")
-
-  for _, url in ipairs(calls) do
-    ok(not url:find("LOCALID", 1, true), "detailed listing skips metadata for local apps")
-  end
-
-  -- The UI-facing presence RPC uses the installed CLI rather than Lua HTTP.
+  write_fixture(dir .. "/tokens_gdrive.json", json.encode({
+    refresh_token = "RT", oauth_client_id = official.client_id,
+  }))
+  -- A bound managed Drive token must not reach the OneDrive Lua backend.
   local cr = require("cloudremote")
   local old_list_apps, old_list_appids = cr.list_apps, cr.list_appids
-  local function unexpected_http() error("Drive presence RPC must not use Lua HTTP") end
-  cr.list_apps, cr.list_appids = unexpected_http, unexpected_http
+  local function unexpected_listing() error("Drive listing must not use the OneDrive Lua backend") end
+  cr.list_apps, cr.list_appids = unexpected_listing, unexpected_listing
+  local detailed = json.decode(cs.remote_apps(cfgp, 1052518393, { 250900 }))
+  eq(detailed.success, false, "Drive cannot use the detailed Lua listing")
+  ok(detailed.error:find("CloudRedirect CLI", 1, true), "Drive listing requires the CLI")
+
+  -- The UI-facing presence RPC uses the installed CLI rather than Lua HTTP.
   local cli = dir .. "/cloud_redirect_cli"
   assert(io.open(cli, "wb")):close()
   local utils = require("utils")
@@ -876,4 +903,6 @@ do
   os.execute("rm -rf '" .. dir .. "'")
 end
 
+cs.default_oauth_path = default_oauth_path
+os.remove(oauth_path)
 print("test_cloudsettings: ALL PASS")

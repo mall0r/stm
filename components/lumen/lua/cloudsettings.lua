@@ -20,13 +20,9 @@ local cloudgames = require("cloudgames")
 
 local cloudsettings = {}
 
--- Provider constants — reused verbatim from OAuthService.cs / the hook. The
--- gdrive/onedrive client credentials are the same public clasp/rclone IDs the
--- hook and flatpak already ship; nothing account-specific.
+-- OAuth endpoints and flow parameters, with rclone's registered client for OneDrive.
 local PROVIDERS = {
   gdrive = {
-    client_id = "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com",
-    client_secret = "v6V3fKV_zWU7iw1DrpO1rknX",
     scope = "https://www.googleapis.com/auth/drive.file",
     auth_url = "https://accounts.google.com/o/oauth2/v2/auth",
     token_url = "https://oauth2.googleapis.com/token",
@@ -143,6 +139,17 @@ function cloudsettings.default_config_path()
   local home = os.getenv("HOME") or ""
   if home == "" then return nil end
   return home .. "/.config/CloudRedirect/config.json"
+end
+
+local function default_install_dir()
+  local home = os.getenv("HOME") or ""
+  if home:sub(1, 1) ~= "/" then return nil end
+  return home .. "/.local/share/CloudRedirect"
+end
+
+function cloudsettings.default_oauth_path()
+  local dir = default_install_dir()
+  return dir and dir .. "/gdrive-desktop-oauth.json"
 end
 
 local function dirname(path)
@@ -289,18 +296,42 @@ end
 
 local INVALID_GDRIVE_CLIENT =
   "Google Drive OAuth requires both gdrive_client_id and gdrive_client_secret without ASCII whitespace or NUL"
+local INVALID_MANAGED_GDRIVE_CLIENT =
+  "Google Drive OAuth file gdrive-desktop-oauth.json is missing or invalid; update or repair with stm install"
 local GDRIVE_CLIENT_CHANGED = "Google Drive OAuth client changed; authorize again"
+local MAX_MANAGED_OAUTH_BYTES = 4096
 
 local function valid_oauth_field(value)
   return type(value) == "string" and value ~= "" and not value:find("[%z \t\n\v\f\r]")
 end
 
--- provider_credentials(provider, cfg) -> a copy of the provider table with the
--- client credentials overridden from config when the install supplies its own.
---
--- The shipped ids are the public rclone/clasp ones, shared with every other tool
--- that copied them: an installed desktop app's "secret" is public by definition,
--- but sharing them means sharing their rate limits and their revocation risk.
+-- The installer writes two unescaped ASCII fields. Permit either member order
+-- and JSON whitespace without accepting escapes, duplicate keys or trailing data.
+local function decode_managed_oauth(raw)
+  local ws = "[ \t\r\n]*"
+  local colon, comma = ws .. ":" .. ws, ws .. "," .. ws
+  local first, last = "^" .. ws .. "{" .. ws, ws .. "}" .. ws .. "$"
+  local id_field = '"client_id"' .. colon .. '"([A-Za-z0-9_%-]+%.apps%.googleusercontent%.com)"'
+  local secret_field = '"client_secret"' .. colon .. '"([A-Za-z0-9_%-]+)"'
+  local id, secret = raw:match(first .. id_field .. comma .. secret_field .. last)
+  if not id then
+    secret, id = raw:match(first .. secret_field .. comma .. id_field .. last)
+  end
+  if id then return { client_id = id, client_secret = secret } end
+end
+
+local function read_managed_oauth()
+  local path = cloudsettings.default_oauth_path()
+  if not path or lfs.attributes(path, "mode") ~= "file" then return nil end
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local raw = f:read(MAX_MANAGED_OAUTH_BYTES + 1)
+  f:close()
+  if raw and #raw <= MAX_MANAGED_OAUTH_BYTES then return decode_managed_oauth(raw) end
+end
+
+-- The personal Drive pair overrides the installed pair only when both fields
+-- are present and valid. Read the installed pair afresh for callback and Apply.
 function cloudsettings.provider_credentials(provider, cfg)
   local base = PROVIDERS[provider]
   if not base then return nil end
@@ -310,8 +341,11 @@ function cloudsettings.provider_credentials(provider, cfg)
   local id = cfg[tostring(provider) .. "_client_id"]
   local secret = cfg[tostring(provider) .. "_client_secret"]
   if provider == "gdrive" then
-    if (id == nil or id == "") and (secret == nil or secret == "") then return out end
-    if not valid_oauth_field(id) or not valid_oauth_field(secret) then
+    if (id == nil or id == "") and (secret == nil or secret == "") then
+      local managed = read_managed_oauth()
+      if not managed then return nil, INVALID_MANAGED_GDRIVE_CLIENT end
+      id, secret = managed.client_id, managed.client_secret
+    elseif not valid_oauth_field(id) or not valid_oauth_field(secret) then
       return nil, INVALID_GDRIVE_CLIENT
     end
     out.client_id, out.client_secret = id, secret
@@ -336,10 +370,11 @@ local function has_refresh_token(token)
 end
 
 local function oauth_token_error(provider, token, client, require_binding)
-  if provider == "gdrive" and not client then return INVALID_GDRIVE_CLIENT end
-  if not has_refresh_token(token) then return "provider not authenticated" end
-  -- Only an already stored legacy token may lack the binding. The hook will
-  -- verify it on refresh before using it with a custom Google client.
+  if not has_refresh_token(token) or (provider == "gdrive" and not client) then
+    return "provider not authenticated"
+  end
+  -- An unbound live token can still reach the hook/CLI for verification on
+  -- refresh. It never counts as connected, and staged tokens must be bound.
   if provider == "gdrive" and (require_binding or token.oauth_client_id ~= nil) and
       token.oauth_client_id ~= client.client_id then
     return "Google Drive token does not match the configured OAuth client; authorize again"
@@ -393,16 +428,15 @@ local function provider_status(config_path, provider, cfg)
   if provider == "gdrive" or provider == "onedrive" then
     local staged = staged_tokens[provider]
     local has_pending = staged ~= nil
-    local client, require_binding
+    local client
     if provider == "gdrive" then
       client = cloudsettings.provider_credentials(provider, cfg)
       if not client then return { authenticated = false, pending = false } end
-      require_binding = not same_oauth_client(client, PROVIDERS.gdrive)
       has_pending = staged ~= nil and same_oauth_client(staged.google_client, client) and
         not oauth_token_error(provider, read_oauth_token(staged.path, provider), client, true)
     end
     return {
-      authenticated = not oauth_token_error(provider, read_oauth_token(path, provider), client, require_binding),
+      authenticated = not oauth_token_error(provider, read_oauth_token(path, provider), client, true),
       pending = has_pending,
     }
   end
@@ -416,8 +450,8 @@ end
 -- ── RPC-facing operations (return JSON strings) ─────────────────────────────
 
 -- status(config_path) -> {success, provider, authenticated, sync_achievements,
--- sync_playtime}. A legacy Google refresh token stays on disk, but the UI only
--- treats it as connected under a custom client once the hook records a matching ID.
+-- sync_playtime}. A legacy Google refresh token stays on disk, but only a
+-- binding to the selected client ID counts as connected.
 function cloudsettings.status(config_path)
   local cfg = cloudsettings.read_config(config_path)
   local provider = cfg.provider or "local"
@@ -649,9 +683,8 @@ local function shell_quote(value)
 end
 
 function cloudsettings.default_cli_path()
-  local home = os.getenv("HOME") or ""
-  if home == "" then return nil end
-  return home .. "/.local/share/CloudRedirect/cloud_redirect_cli"
+  local dir = default_install_dir()
+  return dir and dir .. "/cloud_redirect_cli"
 end
 
 local function last_json_object(output)
@@ -1150,9 +1183,8 @@ local function read_refresh_token(config_path, provider, cfg, client)
 end
 
 -- remote_apps(config_path, account, local_appids[, deps]) -> JSON. Enumerates
--- the app-id folders present in the user's cloud and returns logical statistics
--- for remote-only games. Apps that already exist locally skip the metadata
--- download because their displayed statistics come from list_apps().
+-- OneDrive app-id folders and returns logical statistics for remote-only games.
+-- Drive's presence listing is delegated to the CLI in remote_appids().
 function cloudsettings.remote_apps(config_path, account, local_appids, deps)
   local cfg = cloudsettings.read_config(config_path)
   local provider = cfg.provider or "local"
@@ -1165,12 +1197,9 @@ function cloudsettings.remote_apps(config_path, account, local_appids, deps)
   if not rt then
     return json.encode({ success = false, reason = "not_authenticated", provider = provider })
   end
-  -- The legacy detailed Lua listing only refreshes with the shipped client.
-  -- Never send a custom client's token down that path (including legacy tokens
-  -- of unknown origin). The UI's presence listing below delegates to the CLI.
-  if provider == "gdrive" and not same_oauth_client(client, PROVIDERS.gdrive) then
+  if provider == "gdrive" then
     return json.encode({ success = false, provider = provider,
-                         error = "custom Google Drive OAuth requires the CloudRedirect CLI" })
+                         error = "Google Drive remote listing requires the CloudRedirect CLI" })
   end
   local acct = math.tointeger(tonumber(account))
   if not acct then return json.encode({ success = false, error = "bad account" }) end

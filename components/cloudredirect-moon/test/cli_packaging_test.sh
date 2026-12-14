@@ -42,4 +42,23 @@ json="$(run_cli auth-status gdrive | awk '/^\{.*\}$/ { value=$0 } END { print va
 test "$status" -eq 1
 printf '%s\n' "$json" | grep -q '"authenticated":false'
 
+# Fresh installations use the exact same managed client without a local override.
+mkdir -p "$work/home/.local/share/CloudRedirect"
+printf '%s\n' '{"client_id":"stm-fixture.apps.googleusercontent.com","client_secret":"desktop-fixture"}' \
+    > "$work/home/.local/share/CloudRedirect/gdrive-desktop-oauth.json"
+printf '%s\n' '{"provider":"gdrive","token_paths":{"gdrive":"oauth/test.json"}}' \
+    > "$work/config/CloudRedirect/config.json"
+printf '%s\n' '{"refresh_token":"synthetic","oauth_client_id":"stm-fixture.apps.googleusercontent.com"}' \
+    > "$work/config/CloudRedirect/oauth/test.json"
+json="$(run_cli auth-status gdrive | awk '/^\{.*\}$/ { value=$0 } END { print value }')"
+printf '%s\n' "$json" | grep -q '"authenticated":true'
+
+rm "$work/home/.local/share/CloudRedirect/gdrive-desktop-oauth.json"
+status=0
+json="$(run_cli auth-status gdrive | awk '/^\{.*\}$/ { value=$0 } END { print value }')" || status=$?
+test "$status" -eq 1
+printf '%s\n' "$json" | grep -q '"authenticated":false'
+printf '%s\n' '{"refresh_token":"synthetic","oauth_client_id":"stm-fixture.apps.googleusercontent.com"}' \
+    | cmp - "$work/config/CloudRedirect/oauth/test.json"
+
 echo "cli packaging test passed"

@@ -9,6 +9,7 @@
 #include "sha256_hmac.h"
 
 #include <charconv>
+#include <cstdlib>
 #include <thread>
 #include <chrono>
 #include <random>
@@ -34,45 +35,84 @@ using HttpUtil::Iso8601ToUnix;
 using HttpUtil::UnixToIso8601;
 using HttpUtil::HttpResp;
 
-// clasp (Google's Apps Script CLI) OAuth credentials
-static constexpr const char* CLIENT_ID =
-    "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
-static constexpr const char* CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
+namespace {
 
-GoogleDriveProvider::GoogleDriveProvider(const std::string& configJson)
-    : m_clientId(CLIENT_ID), m_clientSecret(CLIENT_SECRET) {
-    if (configJson.empty()) return;
-    Json::Value config;
-    if (!Json::ParseStrict(configJson, config) || config.type != Json::Type::Object) {
-        m_validOAuthConfig = false;
-        return;
-    }
-    const auto& settings = config;
+Json::Value ReadInstalledOAuthProfile() {
+#ifdef __linux__
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] != '/') return {};
+    // Installed by STM beside its CloudRedirect library and CLI. Not the
+    // per-account token store or the user's optional provider configuration.
+    const auto path = std::string(home) + "/.local/share/CloudRedirect/gdrive-desktop-oauth.json";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return {};
+    std::ifstream in(path, std::ios::binary);
+    constexpr size_t maxBytes = 4096;
+    std::string bytes(maxBytes + 1, '\0');
+    in.read(bytes.data(), bytes.size());
+    if (in.bad() || in.gcount() <= 0 || static_cast<size_t>(in.gcount()) > maxBytes) return {};
+    bytes.resize(static_cast<size_t>(in.gcount()));
+
+    Json::Value profile;
+    // STM publishes the two fields as literal ASCII so Lumen and the native
+    // provider interpret the same bytes, with no ambiguous escaped members.
+    if (bytes.find('\\') != bytes.npos || !Json::ParseStrict(bytes, profile) ||
+        profile.type != Json::Type::Object || profile.objVal.size() != 2) return {};
+    return profile;
+#else
+    return {};
+#endif
+}
+
+bool IsDesktopOAuthComponent(std::string_view value) {
+    return !value.empty() && value.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == value.npos;
+}
+
+bool IsPersonalOAuthComponent(std::string_view value) {
+    return !value.empty() && value.find_first_of(" \t\r\n\v\f") == value.npos && value.find('\0') == value.npos;
+}
+
+} // namespace
+
+GoogleDriveProvider::GoogleDriveProvider(const std::string& configJson) {
+    Json::Value config = Json::Object();
+    if (!configJson.empty() && (!Json::ParseStrict(configJson, config) || config.type != Json::Type::Object)) return;
     const auto absent = [&](const char* key) {
-        return !settings.has(key) || (settings[key].type == Json::Type::String && settings[key].str().empty());
+        return !config.has(key) || (config[key].type == Json::Type::String && config[key].str().empty());
     };
-    if (absent("gdrive_client_id") && absent("gdrive_client_secret")) return;
-
-    auto id = settings["gdrive_client_id"].str();
-    auto secret = settings["gdrive_client_secret"].str();
-    const auto valid = [](const std::string& value) {
-        return !value.empty() && value.find_first_of(" \t\r\n\v\f") == value.npos && value.find('\0') == value.npos;
-    };
-    if (!valid(id) || !valid(secret)) {
-        m_validOAuthConfig = false;
+    if (!absent("gdrive_client_id") || !absent("gdrive_client_secret")) {
+        const auto& id = config["gdrive_client_id"].str();
+        const auto& secret = config["gdrive_client_secret"].str();
+        if (!IsPersonalOAuthComponent(id) || !IsPersonalOAuthComponent(secret)) return;
+        m_clientId = id;
+        m_clientSecret = secret;
+        m_oauthSource = OAuthSource::Personal;
         return;
     }
-    m_customOAuthClient = id != CLIENT_ID;
-    m_clientId = std::move(id);
-    m_clientSecret = std::move(secret);
+
+    m_oauthSource = OAuthSource::MissingInstalled;
+    const auto profile = ReadInstalledOAuthProfile();
+    const std::string_view id = profile["client_id"].str();
+    const auto& secret = profile["client_secret"].str();
+    constexpr std::string_view suffix = ".apps.googleusercontent.com";
+    if (!id.ends_with(suffix) || !IsDesktopOAuthComponent(id.substr(0, id.size() - suffix.size())) ||
+        !IsDesktopOAuthComponent(secret)) return;
+    m_clientId = id;
+    m_clientSecret = secret;
+    m_oauthSource = OAuthSource::Installed;
 }
 
 bool GoogleDriveProvider::Init(const std::string& tokenPath) {
-    if (!m_validOAuthConfig) {
+    if (m_oauthSource == OAuthSource::InvalidConfig) {
         LOG("[GDrive] Invalid OAuth configuration: provide both gdrive_client_id and gdrive_client_secret or neither");
         return false;
     }
-    LOG("[GDrive] OAuth client: %s", m_customOAuthClient ? "configured" : "shared default");
+    if (m_oauthSource == OAuthSource::MissingInstalled) {
+        LOG("[GDrive] Missing or invalid gdrive-desktop-oauth.json -- install the STM OAuth profile or configure a personal client");
+        return false;
+    }
+    LOG("[GDrive] OAuth client: %s", m_oauthSource == OAuthSource::Installed ? "STM release default" : "configured");
     return CloudProviderBase::Init(tokenPath);
 }
 
