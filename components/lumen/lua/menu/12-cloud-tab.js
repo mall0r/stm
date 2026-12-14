@@ -9,10 +9,14 @@
   // Poll handle for an in-flight sign-in, so switching tabs / re-rendering
   // cancels it instead of leaking a timer.
   var _cloudAuthTimer = null;
+  var _cloudImportTimer = null;
   var _cloudApplied = null;
   var _cloudDraft = null;
   function cloudStopAuthPoll() {
     if (_cloudAuthTimer) { clearTimeout(_cloudAuthTimer); _cloudAuthTimer = null; }
+  }
+  function cloudStopImportPoll() {
+    if (_cloudImportTimer) { clearTimeout(_cloudImportTimer); _cloudImportTimer = null; }
   }
 
   function cloudToggleRow(labelText, descText, checked, onChange) {
@@ -265,6 +269,7 @@
   // Draw the tab from the applied status plus the in-memory draft.
   function cloudRender(body, S, status) {
     cloudStopAuthPoll();
+    cloudStopImportPoll();
     body.textContent = "";
     _cloudApplied = status;
     if (!_cloudDraft) _cloudDraft = cloudMakeDraft(status);
@@ -370,7 +375,472 @@
 
     cloudRenderActions(body, S);
     if (cloudDraftDirty()) { cloudPendingApps(body, S); return Promise.resolve(); }
+    cloudRenderBackupSection(body, S, status);
     return cloudRenderAppsSection(body, S, status);
+  }
+
+  function cloudBytesToBase64(bytes) {
+    var binary = "";
+    for (var offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+    }
+    return btoa(binary);
+  }
+
+  function cloudParseRpcJson(raw) {
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) {}
+    if (!parsed || parsed.success !== true) {
+      var err = new Error((parsed && parsed.error) || "request failed");
+      if (parsed && parsed.code) err.code = parsed.code;
+      throw err;
+    }
+    return parsed;
+  }
+
+  function cloudConflictReasonText(S, reason) {
+    if (reason === "equal_timestamp") return S.importConflictEqualTs;
+    if (reason === "missing_timestamp") return S.importConflictMissingTs;
+    if (reason === "missing_existing_sha") return S.importConflictMissingSha;
+    if (reason === "local_cloud_diverged") return S.importConflictDiverged;
+    return S.importConflictUnknown;
+  }
+
+  function cloudFormatImportProgress(S, progress) {
+    progress = progress || {};
+    var phase = progress.phase || "scanning";
+    var done = Number(progress.done) || 0;
+    var total = Number(progress.total) || 0;
+    var pct = total > 0 ? Math.min(99, Math.max(0, Math.floor((done * 100) / total))) : null;
+    var label;
+    if (phase === "connecting") label = S.importConnecting;
+    else if (phase === "validating") {
+      label = S.importValidating.replace("{done}", String(done)).replace("{total}", String(total));
+    } else if (phase === "importing") {
+      label = S.importImporting.replace("{done}", String(done)).replace("{total}", String(total));
+    } else if (phase === "publishing") {
+      label = S.importPublishing.replace("{appid}", String(progress.app_id || ""));
+    } else {
+      label = S.importScanning;
+    }
+    var parts = [];
+    if ((Number(progress.files_imported) || 0) > 0) {
+      parts.push(S.importStatImported + ": " + progress.files_imported);
+    }
+    if ((Number(progress.files_skipped_identical) || 0) > 0) {
+      parts.push(S.importStatSkipped + ": " + progress.files_skipped_identical);
+    }
+    if ((Number(progress.files_preserved_newer) || 0) > 0) {
+      parts.push(S.importStatPreserved + ": " + progress.files_preserved_newer);
+    }
+    if ((Number(progress.files_conflict) || 0) > 0) {
+      parts.push(S.importStatConflicts + ": " + progress.files_conflict);
+    }
+    if ((Number(progress.files_invalid) || 0) > 0) {
+      parts.push(S.importStatErrors + ": " + progress.files_invalid);
+    }
+    if (progress.file) {
+      parts.push(progress.file);
+    }
+    return { label: label, meta: parts.join(" \u2022 "), percent: pct };
+  }
+
+  function cloudShowImportProgress(S, onCancel) {
+    if (typeof injectStyles === "function") injectStyles();
+    var back = document.createElement("div");
+    back.className = "lumen-modal-back";
+    var card = document.createElement("div");
+    card.className = "lumen-modal";
+    var title = document.createElement("div");
+    title.className = "mt";
+    title.textContent = S.importProgressTitle;
+    var msg = document.createElement("div");
+    msg.className = "mb";
+    msg.style.marginBottom = "8px";
+    msg.textContent = S.importPreparing;
+    var bar = document.createElement("div");
+    bar.className = "lumen-cloud-progress-bar";
+    var fill = document.createElement("div");
+    fill.className = "lumen-cloud-progress-fill indeterminate";
+    bar.appendChild(fill);
+    var meta = document.createElement("div");
+    meta.className = "lumen-cloud-progress-meta";
+    var row = document.createElement("div");
+    row.className = "mrow";
+    var cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "lumen-mbtn focusable";
+    cancelBtn.textContent = S.importCancel;
+    cancelBtn.addEventListener("click", function () {
+      cancelBtn.disabled = true;
+      if (typeof onCancel === "function") onCancel();
+    });
+    row.appendChild(cancelBtn);
+    card.appendChild(title);
+    card.appendChild(msg);
+    card.appendChild(bar);
+    card.appendChild(meta);
+    card.appendChild(row);
+    back.appendChild(card);
+    (document.body || document.documentElement).appendChild(back);
+    var releaseFocus = typeof trapModalFocus === "function"
+      ? trapModalFocus(back, function () { if (!cancelBtn.disabled) cancelBtn.click(); }) : null;
+    return {
+      update: function (text, percent, metaText) {
+        msg.textContent = text || "";
+        meta.textContent = metaText || "";
+        if (typeof percent === "number" && isFinite(percent)) {
+          fill.classList.remove("indeterminate");
+          fill.style.width = Math.max(0, Math.min(100, percent)) + "%";
+        } else {
+          fill.classList.add("indeterminate");
+          fill.style.width = "";
+        }
+      },
+      close: function () {
+        if (releaseFocus) { releaseFocus(); releaseFocus = null; }
+        if (back.parentNode) back.remove();
+      },
+    };
+  }
+
+  function cloudShowImportResult(S, result, onClose) {
+    result = result || {};
+    if (typeof injectStyles === "function") injectStyles();
+    var conflicts = Array.isArray(result.conflicts) ? result.conflicts : [];
+    var errors = Array.isArray(result.errors) ? result.errors : [];
+    var imported = Number(result.files_imported) || 0;
+    var skipped = Number(result.files_skipped_identical) || 0;
+    var preserved = Number(result.files_preserved_newer) || 0;
+    var conflictCount = Number(result.files_conflict) || conflicts.length;
+    var errorCount = (Number(result.files_invalid) || 0) + (Number(result.files_failed) || 0);
+    var hasErrors = result.success === false || errorCount > 0 || errors.length > 0;
+
+    var back = document.createElement("div");
+    back.className = "lumen-modal-back";
+    var card = document.createElement("div");
+    card.className = "lumen-modal lumen-cloud-import-modal";
+
+    var title = document.createElement("div");
+    title.className = "mt";
+    if (hasErrors && imported === 0 && skipped === 0 && preserved === 0 && conflictCount === 0) {
+      title.textContent = S.importResultFailedTitle;
+    } else if (hasErrors) {
+      title.textContent = S.importResultErrorsTitle;
+    } else if (conflictCount > 0) {
+      title.textContent = S.importResultConflictsTitle;
+    } else {
+      title.textContent = S.importResultTitle;
+    }
+    card.appendChild(title);
+
+    var scroll = document.createElement("div");
+    scroll.className = "lumen-cloud-import-scroll";
+
+    var stats = document.createElement("div");
+    stats.className = "lumen-cloud-import-stats";
+    var statItems = [
+      [S.importStatImported, String(imported)],
+      [S.importStatSkipped, String(skipped)],
+      [S.importStatPreserved, String(preserved)],
+      [S.importStatConflicts, String(conflictCount)],
+    ];
+    if (hasErrors || errorCount > 0) {
+      statItems.push([S.importStatErrors, String(errorCount || errors.length)]);
+    }
+    statItems.forEach(function (pair) {
+      var box = document.createElement("div");
+      box.className = "lumen-import-stat";
+      var lbl = document.createElement("span");
+      lbl.textContent = pair[0];
+      var val = document.createElement("strong");
+      val.textContent = pair[1];
+      box.appendChild(lbl);
+      box.appendChild(val);
+      stats.appendChild(box);
+    });
+    scroll.appendChild(stats);
+
+    var meta = document.createElement("div");
+    meta.className = "lumen-cloud-import-meta";
+    meta.textContent = S.importSummaryMeta
+      .replace("{apps}", String(Number(result.apps_total) || 0))
+      .replace("{bytes}", cloudFormatSize(result.bytes_imported));
+    scroll.appendChild(meta);
+
+    if (conflicts.length > 0) {
+      var cSec = document.createElement("div");
+      cSec.className = "lumen-cloud-import-section";
+      if (typeof addLine === "function") {
+        addLine(cSec, S.importConflictsNotice, "advanced", "!");
+      } else {
+        var cNote = document.createElement("div");
+        cNote.className = "lumen-line advanced";
+        cNote.textContent = S.importConflictsNotice;
+        cSec.appendChild(cNote);
+      }
+      var cList = document.createElement("div");
+      cList.className = "lumen-cloud-import-list";
+      conflicts.forEach(function (c) {
+        var item = document.createElement("div");
+        item.className = "lumen-cloud-import-row conflict";
+        var head = document.createElement("div");
+        head.className = "lumen-cloud-import-row-head";
+        var appLabel = c.app_id ? ("App " + c.app_id) : "";
+        head.textContent = (appLabel ? appLabel + " \u2022 " : "") + (c.file || "");
+        var detail = document.createElement("div");
+        detail.className = "lumen-cloud-import-row-detail";
+        var parts = [cloudConflictReasonText(S, c.reason)];
+        if (c.existing_sha) parts.push("local/cloud: " + String(c.existing_sha).slice(0, 8));
+        if (c.backup_sha) parts.push("ZIP: " + String(c.backup_sha).slice(0, 8));
+        detail.textContent = parts.join(" \u2022 ");
+        item.appendChild(head);
+        item.appendChild(detail);
+        cList.appendChild(item);
+        var numApp = Number(c.app_id);
+        if (numApp > 0 && numApp < 0x80000000 && typeof fetchAppName === "function") {
+          fetchAppName(numApp).then(function (name) {
+            if (name) head.textContent = name + " (" + numApp + ") \u2022 " + (c.file || "");
+          }).catch(function () {});
+        }
+      });
+      cSec.appendChild(cList);
+      scroll.appendChild(cSec);
+    }
+
+    if (errors.length > 0) {
+      var eSec = document.createElement("div");
+      eSec.className = "lumen-cloud-import-section";
+      if (typeof addLine === "function") {
+        addLine(eSec, S.importErrorsNotice, "danger", "!");
+      } else {
+        var eNote = document.createElement("div");
+        eNote.className = "lumen-line danger";
+        eNote.textContent = S.importErrorsNotice;
+        eSec.appendChild(eNote);
+      }
+      var eList = document.createElement("div");
+      eList.className = "lumen-cloud-import-list";
+      errors.forEach(function (e) {
+        var item = document.createElement("div");
+        item.className = "lumen-cloud-import-row error";
+        var head = document.createElement("div");
+        head.className = "lumen-cloud-import-row-head";
+        var prefix = e.app_id ? ("App " + e.app_id + (e.file ? " \u2022 " + e.file : "")) : (e.file || e.code || "");
+        head.textContent = prefix || S.importResultFailedTitle;
+        var detail = document.createElement("div");
+        detail.className = "lumen-cloud-import-row-detail";
+        detail.textContent = e.message || e.code || "";
+        item.appendChild(head);
+        item.appendChild(detail);
+        eList.appendChild(item);
+      });
+      eSec.appendChild(eList);
+      scroll.appendChild(eSec);
+    }
+
+    card.appendChild(scroll);
+
+    var row = document.createElement("div");
+    row.className = "mrow";
+    var releaseFocus = null;
+    var close = function () {
+      if (releaseFocus) { releaseFocus(); releaseFocus = null; }
+      if (back.parentNode) back.remove();
+      if (typeof onClose === "function") onClose();
+    };
+    var okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "lumen-mbtn primary focusable";
+    okBtn.textContent = S.importClose;
+    okBtn.addEventListener("click", close);
+    back.addEventListener("click", function (e) { if (e.target === back) close(); });
+    row.appendChild(okBtn);
+    card.appendChild(row);
+    back.appendChild(card);
+    (document.body || document.documentElement).appendChild(back);
+    if (typeof trapModalFocus === "function") releaseFocus = trapModalFocus(back, close);
+  }
+
+  function cloudUploadBackupFile(session, file, chunkSize, isCancelled, onProgress) {
+    chunkSize = Number(chunkSize) || (192 * 1024);
+    var offset = 0;
+    var chunk = 0;
+    var next = function () {
+      if (isCancelled()) return Promise.reject(new Error("cancelled"));
+      if (offset >= file.size) return Promise.resolve();
+      var end = Math.min(offset + chunkSize, file.size);
+      return file.slice(offset, end).arrayBuffer().then(function (buffer) {
+        if (isCancelled()) throw new Error("cancelled");
+        return call("LumenCloudImportChunk", { json: JSON.stringify({
+          session: session,
+          chunk: chunk,
+          data: cloudBytesToBase64(new Uint8Array(buffer)),
+          final: end === file.size,
+        }) });
+      }).then(cloudParseRpcJson).then(function () {
+        offset = end;
+        chunk += 1;
+        if (onProgress) onProgress(offset, file.size);
+        return next();
+      });
+    };
+    return next();
+  }
+
+  function cloudStartBackupImport(body, S, file) {
+    if (!file || !/\.zip$/i.test(file.name || "") || !(file.size > 0)) {
+      cloudShowImportResult(S, {
+        success: false,
+        errors: [{ code: "invalid_file", message: S.importInvalidFile }],
+      });
+      return Promise.resolve();
+    }
+
+    cloudStopImportPoll();
+    var session = null;
+    var cancelled = false;
+    var finished = false;
+    var prog = cloudShowImportProgress(S, function () {
+      cancelled = true;
+      cloudStopImportPoll();
+      prog.close();
+      if (session) {
+        call("LumenCloudImportCancel", { json: JSON.stringify({ session: session }) }).catch(function () {});
+      }
+    });
+
+    function handleFatal(err) {
+      if (finished) return;
+      finished = true;
+      cloudStopImportPoll();
+      prog.close();
+      if (cancelled) return;
+      if (session) {
+        call("LumenCloudImportCancel", { json: JSON.stringify({ session: session }) }).catch(function () {});
+      }
+      var message = (err && err.message) ? err.message : String(err || "");
+      cloudShowImportResult(S, {
+        success: false,
+        errors: [{ code: (err && err.code) || "import_error", message: S.importFail + message }],
+      });
+    }
+
+    function pollNext() {
+      if (cancelled || finished) return Promise.resolve();
+      return new Promise(function (resolve) {
+        _cloudImportTimer = setTimeout(function () {
+          _cloudImportTimer = null;
+          if (cancelled || finished) { resolve(); return; }
+          call("LumenCloudImportPoll", { json: JSON.stringify({ session: session }) })
+            .then(cloudParseRpcJson)
+            .then(function (resp) {
+              if (cancelled || finished) { resolve(); return; }
+              if (resp.status === "running") {
+                var view = cloudFormatImportProgress(S, resp.progress);
+                prog.update(view.label, view.percent, view.meta);
+                return pollNext().then(resolve);
+              }
+              finished = true;
+              cloudStopImportPoll();
+              prog.close();
+              var result = resp.result || { success: resp.status === "done" };
+              var shouldReload = (Number(result.files_imported) || 0) > 0;
+              cloudShowImportResult(S, result, function () {
+                if (shouldReload && body) cloudReload(body);
+              });
+              resolve();
+            })
+            .catch(function (err) { handleFatal(err); resolve(); });
+        }, 250);
+      });
+    }
+
+    prog.update(S.importPreparing, null, file.name);
+    return call("LumenCloudImportBegin", {
+      json: JSON.stringify({ name: file.name, size: file.size }),
+    })
+      .then(cloudParseRpcJson)
+      .then(function (start) {
+        session = start.session;
+        prog.update(S.importUploading.replace("{file}", file.name).replace("{percent}", "0"), 0, "");
+        return cloudUploadBackupFile(session, file, start.chunk_size, function () { return cancelled; },
+          function (received, total) {
+            var pct = total > 0 ? Math.min(100, Math.floor((received * 100) / total)) : 100;
+            prog.update(
+              S.importUploading.replace("{file}", file.name).replace("{percent}", String(pct)),
+              pct,
+              cloudFormatSize(received) + " / " + cloudFormatSize(total)
+            );
+          });
+      })
+      .then(function () {
+        if (cancelled) return;
+        prog.update(S.importScanning, null, "");
+        return call("LumenCloudImportStart", { json: JSON.stringify({ session: session }) })
+          .then(cloudParseRpcJson);
+      })
+      .then(function () {
+        if (cancelled) return;
+        return pollNext();
+      })
+      .catch(function (err) {
+        if (!cancelled) handleFatal(err);
+      });
+  }
+
+  function cloudRenderBackupSection(body, S, status) {
+    var title = document.createElement("div");
+    title.className = "lumen-sub-title";
+    title.style.marginTop = "24px";
+    title.textContent = S.importBackupTitle;
+    body.appendChild(title);
+
+    var provider = (status && status.provider) || "local";
+    var ready = provider === "local" || (status && status.authenticated === true);
+
+    var row = document.createElement("div");
+    row.className = "lumen-row";
+    var wrap = document.createElement("div");
+    wrap.className = "lumen-lblwrap";
+    var lbl = document.createElement("div");
+    lbl.className = "lbl";
+    lbl.textContent = S.importBackupBtn;
+    var desc = document.createElement("div");
+    desc.className = "lumen-desc";
+    desc.textContent = ready ? S.importBackupDesc : S.importBackupNeedAuth;
+    wrap.appendChild(lbl);
+    wrap.appendChild(desc);
+    row.appendChild(wrap);
+
+    var ctrl = document.createElement("span");
+    ctrl.className = "lumen-ctrl";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "lumen-cloud-btn secondary";
+    btn.textContent = S.importBackupBtn;
+    btn.disabled = !ready;
+
+    var fileIn = document.createElement("input");
+    fileIn.type = "file";
+    fileIn.accept = ".zip,application/zip";
+    fileIn.style.display = "none";
+
+    btn.addEventListener("click", function () {
+      if (btn.disabled) return;
+      fileIn.value = "";
+      fileIn.click();
+    });
+    fileIn.addEventListener("change", function () {
+      var picked = fileIn.files && fileIn.files[0];
+      if (!picked) return;
+      cloudStartBackupImport(body, S, picked);
+    });
+
+    ctrl.appendChild(btn);
+    ctrl.appendChild(fileIn);
+    row.appendChild(ctrl);
+    body.appendChild(row);
   }
 
   function cloudFormatSize(bytes) {
@@ -882,6 +1352,7 @@
   function cloudReload(body) {
     var S = cloudStrings();
     cloudStopAuthPoll();
+    cloudStopImportPoll();
     return call("LumenCloudStatus", {})
       .then(function (res) {
         var status; try { status = JSON.parse(res); } catch (e) {}

@@ -50,6 +50,17 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
                                  const std::vector<std::string>& uploads,
                                  const std::vector<std::string>& deletes);
 
+struct CasBlobUpload {
+    std::string filename;
+    std::vector<uint8_t> sha;
+    std::vector<uint8_t> data;
+};
+
+// Upload validated CAS blobs directly through the active cloud provider's
+// UploadBatch (preserving per-file CAS dedup) and record durable SHAs.
+bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
+                    std::vector<CasBlobUpload> items);
+
 #ifdef __linux__
 bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::string& name,
                         std::vector<uint8_t>& bytes);

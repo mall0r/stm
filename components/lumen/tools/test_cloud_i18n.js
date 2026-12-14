@@ -28,7 +28,10 @@ const okmsg = (m) => console.log("ok   " + m);
   if (!/function\s+renderCloud/.test(src)) fail("12-cloud-tab.js missing renderCloud()");
   for (const rpc of ["LumenCloudStatus", "LumenCloudApplyAndRestart",
                      "LumenCloudDiscardPending", "LumenCloudAuthorize",
-                     "LumenCloudAuthPoll", "LumenCloudApps", "LumenCloudRemoteApps"]) {
+                     "LumenCloudAuthPoll", "LumenCloudApps", "LumenCloudRemoteApps",
+                     "LumenCloudImportBegin", "LumenCloudImportChunk",
+                     "LumenCloudImportStart", "LumenCloudImportPoll",
+                     "LumenCloudImportCancel"]) {
     if (!src.includes(rpc)) fail("12-cloud-tab.js does not call " + rpc);
   }
   if (fails === 0) okmsg("12-cloud-tab.js defines renderCloud and calls all LumenCloud* RPCs");
@@ -126,6 +129,14 @@ if (!ptCloud) {
   for (const key of ["r2Endpoint", "s3SignPayload", "s3AllowInsecureHttp",
                      "s3AllowInsecureTls", "s3CaCertPath"]) {
     if (!ptCloud[key]) fail("pt-BR cloud missing S3/R2 setting copy: " + key);
+  }
+  if (ptCloud.importBackupBtn !== "Importar backup ZIP")
+    fail("pt-BR cloud.importBackupBtn is not 'Importar backup ZIP'");
+  for (const key of ["importBackupTitle", "importBackupDesc", "importProgressTitle",
+                     "importResultTitle", "importResultConflictsTitle",
+                     "importStatImported", "importStatSkipped", "importStatPreserved",
+                     "importStatConflicts", "importConflictEqualTs", "importConflictMissingTs"]) {
+    if (!ptCloud[key]) fail("pt-BR cloud missing backup import copy: " + key);
   }
 }
 

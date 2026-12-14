@@ -2,6 +2,7 @@
 // Enables the DLL/so to be invoked directly for provider management
 
 #include "cli.h"
+#include "backup_import.h"
 #include "legacy_metadata_cleanup.h"
 #include "cloud_storage.h"
 #include "app_state.h"
@@ -61,8 +62,8 @@ struct CliProviderConfig {
     std::string tokenPath;
 };
 
-static CliProviderConfig ReadProviderConfig(const std::string& provider) {
-    std::string configDir = GetConfigDir();
+static CliProviderConfig ReadProviderConfigFromDir(const std::string& configDir,
+                                                   const std::string& provider) {
     if (configDir.empty()) return {};
 
     std::string configJson;
@@ -82,6 +83,10 @@ static CliProviderConfig ReadProviderConfig(const std::string& provider) {
 
     auto tokenPath = ResolveProviderTokenPath(configDir, configJson, provider);
     return {std::move(configJson), std::move(tokenPath)};
+}
+
+static CliProviderConfig ReadProviderConfig(const std::string& provider) {
+    return ReadProviderConfigFromDir(GetConfigDir(), provider);
 }
 
 static std::string NormalizeCloudRoot(std::string cloudRoot) {
@@ -1325,6 +1330,78 @@ std::string CmdGcBlobs(const std::string& provider, const std::string& accountId
     });
 }
 
+int CmdImportBackup(const std::string& provider, const std::string& zipPath,
+                    const std::string& cloudRootArg) {
+    auto emitLine = [](const std::string& json) {
+        printf("%s\n", json.c_str());
+        fflush(stdout);
+    };
+    auto failEarly = [&](const std::string& code, const std::string& message) -> int {
+        BackupImport::ImportResult failed;
+        failed.success = false;
+        failed.provider = provider;
+        failed.errors.push_back({code, 0, 0, {}, message});
+        emitLine(JsonObject({
+            {"type", JsonString("error")},
+            {"code", JsonString(code)},
+            {"message", JsonString(message)}
+        }));
+        emitLine(BackupImport::SerializeCompleteEvent(failed));
+        return 1;
+    };
+
+    std::string cloudRoot = NormalizeCloudRoot(cloudRootArg.empty() ? GetConfigDir() : cloudRootArg);
+    if (cloudRoot.empty()) {
+        return failEarly("config_unavailable", "Cannot determine CloudRedirect config directory");
+    }
+
+    std::string storageRoot = cloudRoot + "storage/";
+#ifdef _WIN32
+    for (auto& c : storageRoot) { if (c == '/') c = '\\'; }
+#endif
+
+    std::unique_ptr<ICloudProvider> prov;
+    if (provider != "local") {
+        emitLine(JsonObject({
+            {"type", JsonString("status")},
+            {"phase", JsonString("connecting")},
+            {"message", JsonString("Connecting to " + provider + "...")}
+        }));
+
+        auto [configJson, tokenPath] = ReadProviderConfigFromDir(cloudRoot, provider);
+        if (tokenPath.empty() && !cloudRootArg.empty()) {
+            auto fallback = ReadProviderConfig(provider);
+            configJson = std::move(fallback.json);
+            tokenPath = std::move(fallback.tokenPath);
+        }
+        if (tokenPath.empty()) {
+            return failEarly("not_configured", "Provider is not configured: " + provider);
+        }
+
+        prov = CreateCloudProvider(provider, configJson);
+        if (!prov) {
+            return failEarly("unknown_provider", "Unknown provider: " + provider);
+        }
+        if (!prov->Init(tokenPath)) {
+            return failEarly("provider_init_failed", "Failed to initialize provider: " + provider);
+        }
+        if (!prov->IsAuthenticated()) {
+            prov->Shutdown();
+            return failEarly("not_authenticated", "Provider not authenticated: " + provider);
+        }
+    }
+
+    LocalStorage::Init(storageRoot);
+    LocalMetadataStore::Init(storageRoot);
+    PendingOpsJournal::Init(storageRoot);
+    CloudStorage::Init(cloudRoot, std::move(prov));
+
+    auto result = BackupImport::ImportBackupZip(zipPath, provider, emitLine);
+
+    CloudStorage::Shutdown();
+    return result.success ? 0 : 1;
+}
+
 bool IsCliMode(int argc, char** argv) {
     return argc >= 2 && strcmp(argv[1], "--cli") == 0;
 }
@@ -1348,7 +1425,8 @@ static void PrintUsage() {
     fprintf(stderr, "  gc-blobs <provider> <account_id> <app_id> <cloud_root>  Delete unreferenced SHA blobs from cloud\n");
     fprintf(stderr, "  scan-all <provider>                                       List all apps across all accounts (single-pass)\n");
     fprintf(stderr, "  migrate <src_provider> <dst_provider>                     Copy all cloud data from one provider to another\n");
-    fprintf(stderr, "\nProviders: folder, gdrive, onedrive, r2, s3\n");
+    fprintf(stderr, "  import-backup <provider> <zip_path> [cloud_root]          Import saves from a CloudRedirect backup ZIP\n");
+    fprintf(stderr, "\nProviders: local, folder, gdrive, onedrive, r2, s3\n");
 }
 
 int RunCli(int argc, char** argv) {
@@ -1490,6 +1568,14 @@ int RunCli(int argc, char** argv) {
         }
         // migrate streams its own output and returns an exit code directly.
         return CmdMigrate(argv[3], argv[4]);
+    }
+    else if (strcmp(command, "import-backup") == 0) {
+        if (argc < 5) {
+            fprintf(stderr, "Error: import-backup requires <provider> <zip_path> [cloud_root]\n");
+            return 1;
+        }
+        std::string cloudRoot = (argc >= 6) ? argv[5] : "";
+        return CmdImportBackup(argv[3], argv[4], cloudRoot);
     }
     else {
         fprintf(stderr, "Unknown command: %s\n", command);

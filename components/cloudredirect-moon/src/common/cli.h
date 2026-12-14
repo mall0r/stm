@@ -42,6 +42,8 @@ std::string CmdSyncAllRemoteApps(const std::string& provider, const std::string&
 std::string CmdPruneLocalLegacyMetadata(const std::string& cloudRoot);
 std::string CmdPublishFullManifest(const std::string& provider, const std::string& accountId, const std::string& appId,
                                    const std::string& cloudRoot);
+int CmdImportBackup(const std::string& provider, const std::string& zipPath,
+                    const std::string& cloudRoot = {});
 
 } // namespace CloudRedirectCli
 

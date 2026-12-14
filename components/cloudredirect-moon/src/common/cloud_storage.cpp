@@ -1923,6 +1923,77 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
     return true;
 }
 
+bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
+                    std::vector<CasBlobUpload> items) {
+    if (items.empty()) return true;
+    InflightSyncScope syncGuard;
+    if (!syncGuard) return false;
+
+    auto mtx = AcquireAppSyncMutex(accountId, appId);
+    std::lock_guard<std::mutex> lock(*mtx);
+
+    if (!g_provider || !g_provider->IsAuthenticated()) {
+        LOG("[CloudStorage] UploadCasBlobs app %u: cloud provider unavailable", appId);
+        return false;
+    }
+
+    const bool shortcut = ShortcutSaveKey::IsShortcut(appId);
+    std::vector<ICloudProvider::UploadItem> batchItems;
+    batchItems.reserve(items.size());
+    std::vector<std::string> batchShaHexes;
+    batchShaHexes.reserve(items.size());
+
+    for (auto& item : items) {
+        if (item.sha.size() != 20) {
+            LOG("[CloudStorage] UploadCasBlobs app %u: invalid SHA length for %s",
+                appId, item.filename.c_str());
+            return false;
+        }
+        std::string_view pathKey = item.filename;
+        if (shortcut) {
+            pathKey = ShortcutSaveKey::Relative(accountId, appId, item.filename);
+            if (pathKey.empty() || CloudIntercept::IsReservedBlobFilename(pathKey)) {
+                LOG("[CloudStorage] UploadCasBlobs shortcut app %u: invalid filename %s",
+                    appId, item.filename.c_str());
+                return false;
+            }
+        } else if (CloudIntercept::IsReservedBlobFilename(item.filename)) {
+            LOG("[CloudStorage] UploadCasBlobs app %u: rejecting reserved filename %s",
+                appId, item.filename.c_str());
+            return false;
+        }
+
+        const uint8_t emptyByte = 0;
+        const uint8_t* ptr = item.data.empty() ? &emptyByte : item.data.data();
+        auto actualSha = FileUtil::SHA1(ptr, item.data.size());
+        if (actualSha != item.sha) {
+            LOG("[CloudStorage] UploadCasBlobs app %u: SHA-1 mismatch for %s",
+                appId, item.filename.c_str());
+            return false;
+        }
+
+        std::string shaHex = ShaToHex(item.sha);
+        ICloudProvider::UploadItem upload;
+        upload.path = CloudBlobPathByNameAndSHA(accountId, appId, pathKey, shaHex);
+        upload.data = std::move(item.data);
+        batchItems.push_back(std::move(upload));
+        batchShaHexes.push_back(std::move(shaHex));
+    }
+
+    if (!g_provider->UploadBatch(batchItems)) {
+        LOG("[CloudStorage] UploadCasBlobs app %u: batch upload failed (%zu item(s))",
+            appId, batchItems.size());
+        return false;
+    }
+
+    ClearMissingMetadataForApp(accountId, appId);
+    RecordDurableBlobShas(accountId, appId, batchShaHexes);
+    InvalidateBlobIndex(accountId, appId);
+    InvalidateBlobListingCache(accountId, appId);
+    LOG("[CloudStorage] UploadCasBlobs app %u: uploaded %zu blob(s)", appId, batchItems.size());
+    return true;
+}
+
 #ifdef __linux__
 bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::string& name,
                         std::vector<uint8_t>& bytes) {

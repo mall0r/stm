@@ -48,11 +48,13 @@ test-lumen: build-lumen
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_privatefs.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudgames.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudsettings.lua
+	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudbackup.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_token_store.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_cloudremote.lua
 	@cd $(LUMEN_DIR) && LUMEN_LUA_DIR=lua ./bin/lumen --test tools/test_inject.lua
 	@if command -v node >/dev/null 2>&1; then \
 		node $(LUMEN_DIR)/tools/test_cloud_remote_ui.js && \
+		node $(LUMEN_DIR)/tools/test_cloud_backup_import_ui.js && \
 		node $(LUMEN_DIR)/tools/test_library_shortcuts.js && \
 		(cd $(LUMEN_DIR) && node tools/test_gamepad_toasts.js) && \
 		node $(LUMEN_DIR)/tools/test_shortcut_cloud_status.js && \

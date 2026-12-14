@@ -120,6 +120,8 @@ bool RepairShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t minCN, s
 
 std::string SerializeState(const CloudAppState& state);
 bool DeserializeState(const std::string& json, CloudAppState& outState);
+bool DeserializeStateForApp(uint32_t accountId, uint32_t appId,
+                            const std::string& json, CloudAppState& outState);
 
 // Release the session lock in the cloud state (called on ExitSyncDone).
 // Blocks until any pending async publish completes before releasing.

@@ -17,6 +17,7 @@ local b64 = require("b64")
 local lfs = require("lfs")
 local utils = require("utils")
 local cloudgames = require("cloudgames")
+local cloudbackup = require("cloudbackup")
 
 local cloudsettings = {}
 
@@ -1380,6 +1381,21 @@ function cloudsettings.register(registry, config_path, shortcut_deps)
     local r = decode_arg(j)
     -- The settings list only needs presence, not per-app metadata requests.
     return cloudsettings.remote_appids(cp, r.account)
+  end
+  registry.LumenCloudImportBegin = function(j)
+    return cloudbackup.begin_import(cp, decode_arg(j))
+  end
+  registry.LumenCloudImportChunk = function(j)
+    return cloudbackup.upload_chunk(decode_arg(j))
+  end
+  registry.LumenCloudImportStart = function(j)
+    return cloudbackup.start_import(cp, decode_arg(j))
+  end
+  registry.LumenCloudImportPoll = function(j)
+    return cloudbackup.poll_import(decode_arg(j))
+  end
+  registry.LumenCloudImportCancel = function(j)
+    return cloudbackup.cancel_import(decode_arg(j))
   end
   return registry
 end

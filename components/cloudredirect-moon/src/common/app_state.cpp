@@ -379,6 +379,14 @@ static bool DeserializeShortcutState(const std::string& json, uint32_t account, 
     return DeserializeStateObject(root, state);
 }
 
+bool DeserializeStateForApp(uint32_t accountId, uint32_t appId,
+                            const std::string& json, CloudAppState& outState) {
+    if (ShortcutSaveKey::IsShortcut(appId)) {
+        return DeserializeShortcutState(json, accountId, appId, outState);
+    }
+    return DeserializeState(json, outState);
+}
+
 static constexpr size_t MAX_STATE_SIZE = 16 * 1024 * 1024; // 16 MB
 
 // allowLegacyMigration=false reads canonical state without migration side effects;
