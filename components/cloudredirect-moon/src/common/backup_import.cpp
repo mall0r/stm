@@ -116,6 +116,27 @@ bool IsLowerHexSha1(std::string_view s) {
     return true;
 }
 
+// Match either an exact 40-char hex SHA-1 leaf or a Google Drive ZIP-exported
+// CAS leaf where Drive appended a MIME-sniffed extension (e.g. "<40-hex>.xml").
+bool ExtractCasShaLeaf(const std::string& leaf, std::string& outShaLower, bool& outHasExtension) {
+    std::vector<uint8_t> tmp;
+    if (IsStrictHexSha1(leaf, outShaLower, tmp)) {
+        outHasExtension = false;
+        return true;
+    }
+    if (leaf.size() < 42 || leaf.size() > 56 || leaf[40] != '.') return false;
+    if (leaf.back() == '.' || leaf.find("..", 40) != std::string::npos) return false;
+    for (size_t i = 41; i < leaf.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(leaf[i]);
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    if (!IsStrictHexSha1(leaf.substr(0, 40), outShaLower, tmp)) return false;
+    outHasExtension = true;
+    return true;
+}
+
 bool IsSafeNonNegativeInt(const Json::Value& v, uint64_t& out) {
     if (v.type != Json::Type::Number) return false;
     double n = v.number();
@@ -290,7 +311,8 @@ struct AppKey {
 struct ZipBlobEntry {
     mz_uint zipIndex = 0;
     std::string relUnderBlobs;
-    std::string shaLeafLower; // non-empty if path ends with a 40-hex SHA leaf
+    std::string shaLeafLower; // non-empty if path ends with a 40-hex SHA leaf (or <sha>.<ext>)
+    bool hasExtensionSuffix = false;
 };
 
 struct IndexedApp {
@@ -697,9 +719,12 @@ std::string SerializeCompleteEvent(const ImportResult& result) {
 
 ImportResult ImportBackupZip(const std::string& zipPath,
                              const std::string& providerName,
-                             const EventCallback& onEvent) {
+                             const EventCallback& onEvent,
+                             const AuthFailedCheck& isAuthFailed) {
     ImportResult result;
     result.provider = providerName;
+    LOG("[BackupImport] Starting ZIP backup import: provider=%s zip=%s",
+        providerName.c_str(), zipPath.c_str());
 
     auto emit = [&](const Json::Value& v) {
         if (onEvent) onEvent(Json::Stringify(v));
@@ -764,6 +789,17 @@ ImportResult ImportBackupZip(const std::string& zipPath,
                           result.filesInvalid == 0 &&
                           result.filesFailed == 0 &&
                           result.errors.empty());
+        LOG("[BackupImport] Finished: success=%d provider=%s layout=%s apps=%lld/%lld failed_apps=%lld "
+            "imported=%lld skipped=%lld preserved=%lld conflicts=%lld invalid=%lld failed_files=%lld errors=%zu",
+            result.success ? 1 : 0, result.provider.c_str(), result.layout.c_str(),
+            static_cast<long long>(result.appsImported), static_cast<long long>(result.appsTotal),
+            static_cast<long long>(result.appsFailed), static_cast<long long>(result.filesImported),
+            static_cast<long long>(result.filesSkippedIdentical),
+            static_cast<long long>(result.filesPreservedNewer),
+            static_cast<long long>(result.filesConflict),
+            static_cast<long long>(result.filesInvalid),
+            static_cast<long long>(result.filesFailed),
+            result.errors.size());
         if (onEvent) onEvent(SerializeCompleteEvent(result));
         return result;
     };
@@ -911,20 +947,35 @@ ImportResult ImportBackupZip(const std::string& zipPath,
             entry.zipIndex = i;
             entry.relUnderBlobs = relUnderBlobs;
 
-            // Detect CAS SHA-1 leaf if the final segment is a 40-char hex hash.
+            // Detect CAS SHA-1 leaf (exact 40-char hex, or Google Drive's
+            // MIME-appended "<40-hex>.<ext>" such as ".xml").
             const std::string& leaf = segs.back();
             std::string shaLower;
-            std::vector<uint8_t> shaTmp;
-            if (IsStrictHexSha1(leaf, shaLower, shaTmp)) {
+            bool hasExtSuffix = false;
+            if (ExtractCasShaLeaf(leaf, shaLower, hasExtSuffix)) {
                 entry.shaLeafLower = shaLower;
-                // Store normalized-lowercase key for case-insensitive CAS lookup too.
-                if (leaf != shaLower) {
-                    std::string lowerRel = relUnderBlobs.substr(0, relUnderBlobs.size() - 40) + shaLower;
-                    app.blobsByPath[lowerRel] = entry;
+                entry.hasExtensionSuffix = hasExtSuffix;
+                std::string canonicalRel =
+                    relUnderBlobs.substr(0, relUnderBlobs.size() - leaf.size()) + shaLower;
+                if (canonicalRel != relUnderBlobs) {
+                    auto existing = app.blobsByPath.find(canonicalRel);
+                    if (existing == app.blobsByPath.end() ||
+                        (existing->second.hasExtensionSuffix && !hasExtSuffix)) {
+                        app.blobsByPath[canonicalRel] = entry;
+                    }
                 }
-                app.blobsBySha[shaLower].push_back(entry);
+                auto& bySha = app.blobsBySha[shaLower];
+                if (!hasExtSuffix) {
+                    bySha.insert(bySha.begin(), entry);
+                } else {
+                    bySha.push_back(entry);
+                }
             }
-            app.blobsByPath[relUnderBlobs] = std::move(entry);
+            auto existingExact = app.blobsByPath.find(relUnderBlobs);
+            if (existingExact == app.blobsByPath.end() ||
+                (existingExact->second.hasExtensionSuffix && !entry.hasExtensionSuffix)) {
+                app.blobsByPath[relUnderBlobs] = std::move(entry);
+            }
         } else if (segs[offset + 2] == "staging") {
             // Transient staging files are ignored.
             continue;
@@ -1169,13 +1220,57 @@ ImportResult ImportBackupZip(const std::string& zipPath,
             continue;
         }
 
-        // 4b) Inspect existing local and cloud state for this app.
-        LocalStorage::InitApp(accountId, appId);
-        LocalMetadataStore::InitApp(accountId, appId);
+        // 4b) Inspect existing cloud and local state for this app.
+        // Fetch cloud state FIRST so a provider/auth failure never creates empty
+        // local storage folders for apps that were not imported.
+        bool cloudExists = false;
+        CloudStorage::CloudAppState cloudState;
+        if (cloudActive) {
+            auto fetchRes = CloudStorage::FetchCloudState(accountId, appId);
+            if (fetchRes.status != CloudStorage::StateFetchStatus::Ok &&
+                fetchRes.status != CloudStorage::StateFetchStatus::NotFound) {
+                if (isAuthFailed && isAuthFailed()) {
+                    LOG("[BackupImport] Aborting import: provider '%s' authentication failed while reading app %u",
+                        providerName.c_str(), appId);
+                    recordError("not_authenticated", accountId, appId, CloudStorage::kStateFilename,
+                                "Authentication failed with " + providerName +
+                                "; reconnect your account in Lumen and try again");
+                    appReport.status = "failed";
+                    result.appsFailed++;
+                    result.filesFailed += static_cast<int64_t>(validated.size());
+                    result.apps.push_back(std::move(appReport));
+                    appsDone++;
+                    break;
+                }
+                LOG("[BackupImport] App %u: FetchCloudState failed (status=%d)",
+                    appId, static_cast<int>(fetchRes.status));
+                recordError("cloud_state_fetch_failed", accountId, appId, CloudStorage::kStateFilename,
+                            "Failed to read existing cloud state for app " + std::to_string(appId));
+                appReport.status = "failed";
+                result.appsFailed++;
+                result.filesFailed += static_cast<int64_t>(validated.size());
+                result.apps.push_back(std::move(appReport));
+                appsDone++;
+                continue;
+            }
+            if (fetchRes.status == CloudStorage::StateFetchStatus::Ok) {
+                cloudExists = true;
+                cloudState = std::move(fetchRes.state);
+            }
+        }
 
-        const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
-        const auto localList = LocalStorage::GetFileList(accountId, appId);
-        const auto localManifest = CloudStorage::LoadLocalManifest(accountId, appId);
+        uint64_t localCN = 0;
+        std::vector<LocalStorage::FileEntry> localList;
+        CloudStorage::Manifest localManifest;
+        {
+            std::error_code localDirEc;
+            const auto localAppPath = FileUtil::Utf8ToPath(LocalStorage::GetAppPath(accountId, appId));
+            if (std::filesystem::is_directory(localAppPath, localDirEc) && !localDirEc) {
+                localCN = LocalStorage::GetChangeNumber(accountId, appId);
+                localList = LocalStorage::GetFileList(accountId, appId);
+                localManifest = CloudStorage::LoadLocalManifest(accountId, appId);
+            }
+        }
 
         std::unordered_map<std::string, LocalSnapshotEntry> localMap;
         localMap.reserve(localList.size());
@@ -1190,27 +1285,6 @@ ImportResult ImportBackupZip(const std::string& zipPath,
                 snap.timestamp = mit->second.timestamp;
             }
             localMap[lfe.filename] = std::move(snap);
-        }
-
-        bool cloudExists = false;
-        CloudStorage::CloudAppState cloudState;
-        if (cloudActive) {
-            auto fetchRes = CloudStorage::FetchCloudState(accountId, appId);
-            if (fetchRes.status != CloudStorage::StateFetchStatus::Ok &&
-                fetchRes.status != CloudStorage::StateFetchStatus::NotFound) {
-                recordError("cloud_state_fetch_failed", accountId, appId, CloudStorage::kStateFilename,
-                            "Failed to read existing cloud state for app " + std::to_string(appId));
-                appReport.status = "failed";
-                result.appsFailed++;
-                result.filesFailed += static_cast<int64_t>(validated.size());
-                result.apps.push_back(std::move(appReport));
-                appsDone++;
-                continue;
-            }
-            if (fetchRes.status == CloudStorage::StateFetchStatus::Ok) {
-                cloudExists = true;
-                cloudState = std::move(fetchRes.state);
-            }
         }
 
         // 4c) Decide per file: import / skip identical / preserve newer / inconclusive conflict.
@@ -1452,11 +1526,32 @@ ImportResult ImportBackupZip(const std::string& zipPath,
                 result.filesFailed += static_cast<int64_t>(toImport.size());
                 result.apps.push_back(std::move(appReport));
                 appsDone++;
+                if (isAuthFailed && isAuthFailed()) {
+                    LOG("[BackupImport] Aborting import: provider '%s' authentication failed during upload for app %u",
+                        providerName.c_str(), appId);
+                    recordError("not_authenticated", accountId, appId, {},
+                                "Authentication failed with " + providerName +
+                                "; reconnect your account in Lumen and try again");
+                    break;
+                }
                 continue;
             }
 
             emitProgress("publishing", accountId, appId, CloudStorage::kStateFilename, filesProcessed, appsDone);
             if (!CloudStorage::PublishCloudState(accountId, appId, mergedState, /*lockOnly=*/false)) {
+                if (isAuthFailed && isAuthFailed()) {
+                    LOG("[BackupImport] Aborting import: provider '%s' authentication failed during publish for app %u",
+                        providerName.c_str(), appId);
+                    recordError("not_authenticated", accountId, appId, CloudStorage::kStateFilename,
+                                "Authentication failed with " + providerName +
+                                "; reconnect your account in Lumen and try again");
+                    appReport.status = "failed";
+                    result.appsFailed++;
+                    result.filesFailed += static_cast<int64_t>(toImport.size());
+                    result.apps.push_back(std::move(appReport));
+                    appsDone++;
+                    break;
+                }
                 recordError("publish_failed", accountId, appId, CloudStorage::kStateFilename,
                             "Failed to publish cloud metadata (state.cloudredirect) for app " +
                             std::to_string(appId));
@@ -1469,6 +1564,8 @@ ImportResult ImportBackupZip(const std::string& zipPath,
             }
 
             // Persist imported blobs into local cache now that cloud publish succeeded.
+            LocalStorage::InitApp(accountId, appId);
+            LocalMetadataStore::InitApp(accountId, appId);
             bool localWriteOk = true;
             for (const auto* bf : toImport) {
                 std::vector<uint8_t> bytes;
@@ -1546,6 +1643,8 @@ ImportResult ImportBackupZip(const std::string& zipPath,
             result.bytesImported += appImportedBytes;
         } else {
             // Local-only mode: write blobs + manifest + CN + tokens directly to LocalStorage.
+            LocalStorage::InitApp(accountId, appId);
+            LocalMetadataStore::InitApp(accountId, appId);
             bool localWriteOk = true;
             uint64_t appImportedBytes = 0;
 

@@ -19,6 +19,9 @@ cloudbackup.MAX_CHUNK_BYTES = 256 * 1024
 cloudbackup.MAX_ZIP_BYTES = 2 * 1024 * 1024 * 1024 -- 2 GiB
 local STALE_SESSION_AGE = 2 * 60 * 60 -- 2 hours
 local MAX_STREAM_DETAILS = 200
+local MAX_LOG_BYTES = 256 * 1024
+local KEEP_LOG_BYTES = 192 * 1024
+local MAX_STDERR_LOG_BYTES = 12 * 1024
 
 local sessions = {}
 
@@ -86,6 +89,147 @@ function cloudbackup.default_import_root()
   local home = os.getenv("HOME") or ""
   if home:sub(1, 1) ~= "/" then return nil end
   return home .. "/.local/share/Lumen/cloud-imports"
+end
+
+function cloudbackup.default_log_path()
+  local xdg = os.getenv("XDG_STATE_HOME")
+  local base
+  if type(xdg) == "string" and xdg:sub(1, 1) == "/" then
+    base = xdg:gsub("/+$", "")
+    if base == "" then base = "/" end
+  else
+    local home = os.getenv("HOME") or ""
+    if home:sub(1, 1) ~= "/" then return nil end
+    base = home:gsub("/+$", "") .. "/.local/state"
+  end
+  return (base == "/" and "" or base) .. "/Lumen/cloud-import.log"
+end
+
+local function sanitize_log_text(text)
+  if type(text) ~= "string" or text == "" then return "" end
+  local out = text
+  out = out:gsub("([Bb]earer%s+)[A-Za-z0-9%._~%+/=-]+", "%1[REDACTED]")
+  for _, key in ipairs({ "access_token", "refresh_token", "client_secret", "secret_access_key", "authorization" }) do
+    out = out:gsub('("' .. key .. '"%s*:%s*")[^"]*(")', '%1[REDACTED]%2')
+    out = out:gsub("(" .. key .. "%s*=%s*)[^&%s\r\n]+", "%1[REDACTED]")
+  end
+  return out
+end
+
+local function read_tail_text(path, max_bytes)
+  local f = io.open(path, "rb")
+  if not f then return "" end
+  local sz = f:seek("end") or 0
+  if sz > max_bytes then
+    f:seek("set", sz - max_bytes)
+  else
+    f:seek("set", 0)
+  end
+  local data = f:read("*a") or ""
+  f:close()
+  if sz > max_bytes then
+    local nl = data:find("\n", 1, true)
+    if nl then data = "...(truncated)...\n" .. data:sub(nl + 1) end
+  end
+  return data
+end
+
+local function persist_import_log(s, final_status, exit_code, result)
+  local log_path = s.log_path
+  if type(log_path) ~= "string" or log_path:sub(1, 1) ~= "/" then return end
+
+  local lines = {}
+  local ts = os.date("!%Y-%m-%dT%H:%M:%SZ")
+  local r = type(result) == "table" and result or {}
+  lines[#lines + 1] = string.format(
+    "=== %s session=%s status=%s provider=%s file=%s size=%s exit=%s ===",
+    ts, tostring(s.id), tostring(final_status), tostring(s.provider),
+    tostring(s.name), tostring(s.size), tostring(exit_code or "nil"))
+  lines[#lines + 1] = string.format(
+    "summary: layout=%s apps=%s/%s(failed=%s) imported=%s skipped=%s preserved=%s conflicts=%s invalid=%s failed_files=%s bytes=%s",
+    tostring(r.layout or s.progress.layout or ""),
+    tostring(r.apps_imported or 0), tostring(r.apps_total or s.progress.apps_total or 0),
+    tostring(r.apps_failed or 0), tostring(r.files_imported or 0),
+    tostring(r.files_skipped_identical or 0), tostring(r.files_preserved_newer or 0),
+    tostring(r.files_conflict or 0), tostring(r.files_invalid or 0),
+    tostring(r.files_failed or 0), tostring(r.bytes_imported or 0))
+
+  if type(r.errors) == "table" and #r.errors > 0 then
+    lines[#lines + 1] = "errors:"
+    for i = 1, math.min(#r.errors, 50) do
+      local e = r.errors[i]
+      if type(e) == "table" then
+        lines[#lines + 1] = string.format(
+          "  - [%s] app=%s file=%s: %s",
+          tostring(e.code or "error"), tostring(e.app_id or ""),
+          tostring(e.file or ""), sanitize_log_text(tostring(e.message or "")))
+      end
+    end
+  end
+
+  if type(r.conflicts) == "table" and #r.conflicts > 0 then
+    lines[#lines + 1] = "conflicts:"
+    for i = 1, math.min(#r.conflicts, 50) do
+      local c = r.conflicts[i]
+      if type(c) == "table" then
+        lines[#lines + 1] = string.format(
+          "  - [%s] app=%s file=%s",
+          tostring(c.reason or "conflict"), tostring(c.app_id or ""), tostring(c.file or ""))
+      end
+    end
+  end
+
+  local stderr_tail = sanitize_log_text(read_tail_text(s.stderr_path, MAX_STDERR_LOG_BYTES)):gsub("%s+$", "")
+  if stderr_tail ~= "" then
+    lines[#lines + 1] = "cli_stderr:"
+    lines[#lines + 1] = stderr_tail
+  end
+  lines[#lines + 1] = ""
+
+  local entry = table.concat(lines, "\n") .. "\n"
+  pcall(function()
+    local parent = dirname(log_path)
+    if parent ~= "" and parent ~= "." then ensure_parent_dirs(parent) end
+    local existing = ""
+    if lfs.symlinkattributes(log_path, "mode") == "file" then
+      local f = io.open(log_path, "rb")
+      if f then
+        existing = f:read("*a") or ""
+        f:close()
+      end
+    elseif lfs.symlinkattributes(log_path, "mode") ~= nil then
+      return
+    end
+    local combined = existing .. entry
+    if #combined > MAX_LOG_BYTES then
+      combined = combined:sub(#combined - KEEP_LOG_BYTES + 1)
+      local nl = combined:find("\n", 1, true)
+      if nl then combined = combined:sub(nl + 1) end
+    end
+    local tmp_path = log_path .. ".tmp." .. (nonce.hex(8) or tostring(os.time()))
+    if privatefs.write_private(tmp_path, combined, tonumber("600", 8)) then
+      if not os.rename(tmp_path, log_path) then
+        os.remove(tmp_path)
+      end
+    end
+  end)
+
+  if not s.custom_log_path then
+    pcall(function()
+      local logger = require("logger")
+      local msg = string.format(
+        "cloud backup import %s: provider=%s file=%s imported=%s skipped=%s preserved=%s conflicts=%s errors=%s (details: %s)",
+        tostring(final_status), tostring(s.provider), tostring(s.name),
+        tostring(r.files_imported or 0), tostring(r.files_skipped_identical or 0),
+        tostring(r.files_preserved_newer or 0), tostring(r.files_conflict or 0),
+        tostring(type(r.errors) == "table" and #r.errors or 0), log_path)
+      if final_status == "done" then
+        logger:info(msg)
+      else
+        logger:warn(msg)
+      end
+    end)
+  end
 end
 
 local function ensure_import_root(root)
@@ -232,6 +376,8 @@ function cloudbackup.begin_import(config_path, req, deps)
     provider = provider,
     config_path = config_path,
     cli_path = cli,
+    log_path = deps.log_path or cloudbackup.default_log_path(),
+    custom_log_path = deps.log_path ~= nil,
     read_offset = 0,
     partial_line = "",
     progress = initial_progress(),
@@ -541,6 +687,7 @@ local function finalize_session(s, exit_code)
 
   local final_status = result.success == true and "done" or "error"
   local progress = s.progress
+  persist_import_log(s, final_status, exit_code, result)
   remove_tree(s.dir)
   sessions[s.id] = nil
 
@@ -600,6 +747,7 @@ function cloudbackup.cancel_import(req, deps)
     end
   end
 
+  persist_import_log(s, "canceled", nil, s.complete)
   remove_tree(s.dir)
   sessions[s.id] = nil
   return json.encode({ success = true })

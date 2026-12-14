@@ -26,6 +26,7 @@ local cfg_dir = tmp .. "/cfg"
 assert(lfs.mkdir(cfg_dir))
 local cfg_path = cfg_dir .. "/config.json"
 local import_root = tmp .. "/imports"
+local import_log = tmp .. "/state/cloud-import.log"
 local fake_cli = tmp .. "/cloud_redirect_cli"
 
 local function write_file(path, data)
@@ -51,6 +52,7 @@ do
   local deps = {
     cli_path = fake_cli,
     import_root = import_root,
+    log_path = import_log,
     status_fn = function() return json.encode({ success = true, provider = "gdrive", authenticated = false }) end,
   }
   local r1 = json.decode(cb.begin_import(cfg_path, { name = "not-a-zip.txt", size = 10 }, deps))
@@ -73,6 +75,7 @@ do
   local deps = {
     cli_path = fake_cli,
     import_root = import_root,
+    log_path = import_log,
     status_fn = function() return json.encode({ success = true, provider = "local", authenticated = false }) end,
     spawn = function(s, cloud_root)
       captured_session = s
@@ -154,10 +157,14 @@ do
   local deps = {
     cli_path = fake_cli,
     import_root = import_root,
+    log_path = import_log,
     status_fn = function() return json.encode({ success = true, provider = "local", authenticated = false }) end,
     spawn = function(s)
       captured = s
-      write_file(s.stderr_path, "Unknown command: import-backup\n")
+      write_file(s.stderr_path,
+        "Unknown command: import-backup\n" ..
+        "Authorization: Bearer super-secret-token-value\n" ..
+        '{"refresh_token":"rt-secret-123","access_token":"at-secret-456","client_secret":"cs-789"}\n')
       write_file(s.exit_path, "1\n")
       return true
     end,
@@ -169,6 +176,15 @@ do
   eq(p.status, "error", "unsupported CLI produces error status")
   eq(p.result.errors[1].code, "cli_upgrade_required", "diagnoses cli_upgrade_required")
   eq(lfs.attributes(captured.dir, "mode"), nil, "staging dir cleaned up on error")
+  eq(lfs.attributes(import_log, "permissions"), "rw-------", "diagnostic log file is 0600")
+  local log_text = read_file(import_log) or ""
+  ok(log_text:find("cli_upgrade_required", 1, true) ~= nil, "diagnostic log records error code")
+  ok(log_text:find("Unknown command: import-backup", 1, true) ~= nil, "diagnostic log records CLI stderr")
+  ok(log_text:find("super-secret-token-value", 1, true) == nil, "diagnostic log redacts Bearer tokens")
+  ok(log_text:find("rt-secret-123", 1, true) == nil, "diagnostic log redacts refresh_token")
+  ok(log_text:find("at-secret-456", 1, true) == nil, "diagnostic log redacts access_token")
+  ok(log_text:find("cs-789", 1, true) == nil, "diagnostic log redacts client_secret")
+  ok(log_text:find("[REDACTED]", 1, true) ~= nil, "diagnostic log inserts [REDACTED] marker")
 end
 
 -- 4) Cancel terminates PID and cleans up staging directory
@@ -178,6 +194,7 @@ do
   local deps = {
     cli_path = fake_cli,
     import_root = import_root,
+    log_path = import_log,
     status_fn = function() return json.encode({ success = true, provider = "local", authenticated = false }) end,
     spawn = function(s)
       captured = s
@@ -213,6 +230,7 @@ do
   local deps = {
     cli_path = stream_cli,
     import_root = import_root,
+    log_path = import_log,
     status_fn = function() return json.encode({ success = true, provider = "local", authenticated = false }) end,
   }
   local b = json.decode(cb.begin_import(cfg_path, { name = "real-spawn.zip", size = 4 }, deps))

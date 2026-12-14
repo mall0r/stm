@@ -61,4 +61,18 @@ printf '%s\n' "$json" | grep -q '"authenticated":false'
 printf '%s\n' '{"refresh_token":"synthetic","oauth_client_id":"stm-fixture.apps.googleusercontent.com"}' \
     | cmp - "$work/config/CloudRedirect/oauth/test.json"
 
+# Default tokens_gdrive.json must always come from the configured file path on disk
+# (never shadowed by a host Secret Service entry and respecting sign-out removal).
+printf '%s\n' '{"provider":"gdrive","gdrive_client_id":"disk-client","gdrive_client_secret":"disk-secret"}' \
+    > "$work/config/CloudRedirect/config.json"
+printf '%s\n' '{"refresh_token":"fresh-disk-token","oauth_client_id":"disk-client"}' \
+    > "$work/config/CloudRedirect/tokens_gdrive.json"
+json="$(run_cli auth-status gdrive | awk '/^\{.*\}$/ { value=$0 } END { print value }')"
+printf '%s\n' "$json" | grep -q '"authenticated":true'
+rm "$work/config/CloudRedirect/tokens_gdrive.json"
+status=0
+json="$(run_cli auth-status gdrive | awk '/^\{.*\}$/ { value=$0 } END { print value }')" || status=$?
+test "$status" -eq 1
+printf '%s\n' "$json" | grep -q '"authenticated":false'
+
 echo "cli packaging test passed"

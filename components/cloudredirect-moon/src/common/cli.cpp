@@ -9,6 +9,7 @@
 #include "local_storage.h"
 #include "pending_ops_journal.h"
 #include "cloud_provider.h"
+#include "cloud_provider_base.h"
 #include "google_drive_provider.h"
 #include "file_util.h"
 #include "json.h"
@@ -1361,6 +1362,7 @@ int CmdImportBackup(const std::string& provider, const std::string& zipPath,
 #endif
 
     std::unique_ptr<ICloudProvider> prov;
+    std::atomic<bool> authFailed{false};
     if (provider != "local") {
         emitLine(JsonObject({
             {"type", JsonString("status")},
@@ -1382,6 +1384,11 @@ int CmdImportBackup(const std::string& provider, const std::string& zipPath,
         if (!prov) {
             return failEarly("unknown_provider", "Unknown provider: " + provider);
         }
+        if (auto* oauthProv = dynamic_cast<CloudProviderBase*>(prov.get())) {
+            oauthProv->SetAuthFailureCallback([&authFailed](const std::string&) {
+                authFailed.store(true, std::memory_order_relaxed);
+            });
+        }
         if (!prov->Init(tokenPath)) {
             return failEarly("provider_init_failed", "Failed to initialize provider: " + provider);
         }
@@ -1396,7 +1403,9 @@ int CmdImportBackup(const std::string& provider, const std::string& zipPath,
     PendingOpsJournal::Init(storageRoot);
     CloudStorage::Init(cloudRoot, std::move(prov));
 
-    auto result = BackupImport::ImportBackupZip(zipPath, provider, emitLine);
+    auto result = BackupImport::ImportBackupZip(
+        zipPath, provider, emitLine,
+        [&authFailed]() { return authFailed.load(std::memory_order_relaxed); });
 
     CloudStorage::Shutdown();
     return result.success ? 0 : 1;

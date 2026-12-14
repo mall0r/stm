@@ -71,13 +71,17 @@ struct ImportResult {
 };
 
 using EventCallback = std::function<void(const std::string& jsonLine)>;
+using AuthFailedCheck = std::function<bool()>;
 
 // Imports a CloudRedirect ZIP backup into already-initialized LocalStorage,
 // LocalMetadataStore, and CloudStorage (cloud provider or local-only).
 // Emits NDJSON events via onEvent (including the final "complete" summary).
+// If isAuthFailed is provided and returns true after a cloud fetch/upload
+// failure, the import aborts immediately with a single "not_authenticated" error.
 ImportResult ImportBackupZip(const std::string& zipPath,
                              const std::string& providerName,
-                             const EventCallback& onEvent = nullptr);
+                             const EventCallback& onEvent = nullptr,
+                             const AuthFailedCheck& isAuthFailed = nullptr);
 
 // Serialize an ImportResult as the final NDJSON "complete" object.
 std::string SerializeCompleteEvent(const ImportResult& result);

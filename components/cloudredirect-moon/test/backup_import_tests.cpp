@@ -116,11 +116,21 @@ public:
         std::make_shared<std::map<std::string, std::vector<uint8_t>>>();
     std::shared_ptr<Counters> counters = std::make_shared<Counters>();
     bool failUploads = false;
+    bool failReads = false;
+    std::function<void()> onReadFail;
 
     const char* Name() const override { return "mock"; }
     bool Init(const std::string&) override { return true; }
     void Shutdown() override {}
     bool IsAuthenticated() const override { return true; }
+
+    StateRead ReadAppState(const std::string& path, std::vector<uint8_t>& outData) override {
+        if (failReads) {
+            if (onReadFail) onReadFail();
+            return StateRead::Error;
+        }
+        return ICloudProvider::ReadAppState(path, outData);
+    }
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override {
         if (failUploads) return false;
@@ -662,6 +672,105 @@ void TestLocalOnlyMode() {
     CloudStorage::Shutdown();
 }
 
+void TestGoogleDriveBlobExtensions() {
+    TempWorkspace ws("gdrive_blob_ext");
+    auto prov = std::make_unique<MockCloudProvider>();
+    auto store = prov->store;
+    InitSubsystems(ws, std::move(prov));
+
+    // Real Google Drive ZIP behavior: Drive appends MIME-sniffed extensions (e.g. ".xml")
+    // to extensionless CAS SHA-1 blob leaves like Celeste's XML saves.
+    const std::string celesteXml = "<?xml version=\"1.0\"?><SaveData><Deaths>42</Deaths></SaveData>";
+    const std::string celesteSha = Sha1Hex(celesteXml);
+    const std::string settingsXml = "<?xml version=\"1.0\"?><Settings><Fullscreen>true</Fullscreen></Settings>";
+    const std::string settingsSha = Sha1Hex(settingsXml);
+
+    fs::path zipDrive = ws.root / "gdrive_ext.zip";
+    WriteZipFile(zipDrive, {
+        {"CloudRedirect/7001/504230/state.cloudredirect",
+         MakeStateJson(2, {
+             {"Saves/0.celeste", celesteSha, 1700010000, celesteXml.size()},
+             {"Saves/settings.celeste", settingsSha, 1700010000, settingsXml.size()},
+         })},
+        {"CloudRedirect/7001/504230/blobs/Saves/0.celeste/" + celesteSha + ".xml", celesteXml},
+        {"CloudRedirect/7001/504230/blobs/Saves/settings.celeste/" + settingsSha + ".xml", settingsXml},
+    });
+
+    auto res = BackupImport::ImportBackupZip(zipDrive.string(), "mock");
+    if (!res.success) DumpErrors("gdrive_ext", res);
+    Expect(res.success && res.filesImported == 2 && res.filesInvalid == 0,
+           "Google Drive .xml-suffixed CAS blobs validate SHA-1 and import cleanly");
+    Expect(store->count("7001/504230/blobs/Saves/0.celeste/" + celesteSha) == 1 &&
+           store->count("7001/504230/blobs/Saves/settings.celeste/" + settingsSha) == 1,
+           "imported .xml-suffixed blobs are published to canonical extensionless CAS paths");
+    Expect(store->count("7001/504230/blobs/Saves/0.celeste/" + celesteSha + ".xml") == 0,
+           "spurious .xml suffix is NOT propagated to cloud CAS paths");
+
+    // Exact un-suffixed leaf takes priority over a suffixed sibling even if suffixed appears first.
+    const std::string exactData = "{\"ok\":true}";
+    const std::string exactSha = Sha1Hex(exactData);
+    const std::string badSuffixed = "{\"ok\":NOPE}";
+    fs::path zipPriority = ws.root / "gdrive_ext_priority.zip";
+    WriteZipFile(zipPriority, {
+        {"CloudRedirect/7001/504231/state.cloudredirect",
+         MakeStateJson(1, {{"cfg.json", exactSha, 1700010100, exactData.size()}})},
+        {"CloudRedirect/7001/504231/blobs/cfg.json/" + exactSha + ".json", badSuffixed},
+        {"CloudRedirect/7001/504231/blobs/cfg.json/" + exactSha, exactData},
+    });
+    auto resPrio = BackupImport::ImportBackupZip(zipPriority.string(), "mock");
+    if (!resPrio.success) DumpErrors("gdrive_ext_priority", resPrio);
+    Expect(resPrio.success && resPrio.filesImported == 1,
+           "exact 40-hex CAS leaf takes priority over extension-suffixed entry");
+
+    // Tampered .xml-suffixed blob must still fail strict SHA-1 validation.
+    const std::string tamperedXml = "<?xml version=\"1.0\"?><SaveData><Deaths>99</Deaths></SaveData>";
+    fs::path zipTampered = ws.root / "gdrive_ext_tampered.zip";
+    WriteZipFile(zipTampered, {
+        {"CloudRedirect/7001/504232/state.cloudredirect",
+         MakeStateJson(1, {{"Saves/0.celeste", celesteSha, 1700010200, celesteXml.size()}})},
+        {"CloudRedirect/7001/504232/blobs/Saves/0.celeste/" + celesteSha + ".xml", tamperedXml},
+    });
+    auto resTamp = BackupImport::ImportBackupZip(zipTampered.string(), "mock");
+    Expect(!resTamp.success && resTamp.filesInvalid == 1 &&
+           !resTamp.errors.empty() && resTamp.errors[0].code == "sha1_mismatch",
+           "tampered .xml-suffixed blob is rejected with sha1_mismatch");
+
+    CloudStorage::Shutdown();
+}
+
+void TestAuthFailureFastFailAndNoEmptyDirs() {
+    TempWorkspace ws("auth_fast_fail");
+    bool authFailed = false;
+    auto prov = std::make_unique<MockCloudProvider>();
+    prov->failReads = true;
+    prov->onReadFail = [&authFailed]() { authFailed = true; };
+    InitSubsystems(ws, std::move(prov));
+
+    const std::string d1 = "save one";
+    const std::string d2 = "save two";
+    fs::path zipTwo = ws.root / "two_apps.zip";
+    WriteZipFile(zipTwo, {
+        {"CloudRedirect/8001/901/state.cloudredirect",
+         MakeStateJson(1, {{"a.sav", Sha1Hex(d1), 1700020000, d1.size()}})},
+        {"CloudRedirect/8001/901/blobs/a.sav/" + Sha1Hex(d1), d1},
+        {"CloudRedirect/8001/902/state.cloudredirect",
+         MakeStateJson(1, {{"b.sav", Sha1Hex(d2), 1700020000, d2.size()}})},
+        {"CloudRedirect/8001/902/blobs/b.sav/" + Sha1Hex(d2), d2},
+    });
+
+    auto res = BackupImport::ImportBackupZip(zipTwo.string(), "gdrive", nullptr,
+                                             [&authFailed]() { return authFailed; });
+    Expect(!res.success, "auth failure marks import as failed");
+    Expect(res.errors.size() == 1 && res.errors[0].code == "not_authenticated",
+           "auth failure aborts immediately with a single not_authenticated error");
+    Expect(res.appsFailed == 1, "does not continue failing remaining apps after auth failure");
+    Expect(!fs::exists(LocalStorage::GetAppPath(8001, 901)) &&
+           !fs::exists(LocalStorage::GetAppPath(8001, 902)),
+           "auth failure leaves zero empty local app directories behind");
+
+    CloudStorage::Shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -669,6 +778,8 @@ int main() {
     TestSha1IntegrityValidation();
     TestRecencyPreservationAndInconclusiveConflicts();
     TestLocalCloudDivergedConflict();
+    TestGoogleDriveBlobExtensions();
+    TestAuthFailureFastFailAndNoEmptyDirs();
     TestShortcutAppBackup();
     TestLocalOnlyMode();
 
