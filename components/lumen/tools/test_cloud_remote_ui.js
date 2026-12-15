@@ -251,6 +251,107 @@ async function testGameSettings() {
   eq(elements(body).some((e) => e.readOnly), false, "no launch command to copy");
 }
 
+async function testPortableShortcutMatchAndLink() {
+  const body = stubElement();
+  const setCalls = [];
+  const metaCalls = [];
+  const localShortcut = {
+    appid: 4112222222,
+    account: 7,
+    name: "Hollow Knight",
+    shortcut: true,
+    enabled: false,
+    path: "",
+    cloud_id: 4193870645,
+    cloud_key: "hollow knight",
+    cloud_name: "Hollow Knight",
+    cloud_id_pinned: false,
+    legacy_id: false,
+  };
+  const unmatchedLegacyId = 2273303451;
+  context.window.Millennium = {
+    async callServerMethod(_plugin, method, args) {
+      if (method === "LumenCloudApps") {
+        return JSON.stringify({
+          success: true,
+          apps: [],
+          accounts: [{ id: 7 }],
+          games: [localShortcut],
+        });
+      }
+      if (method === "LumenCloudRemoteApps") {
+        return JSON.stringify({
+          success: true,
+          stale: false,
+          appids: [4193870645, unmatchedLegacyId],
+        });
+      }
+      if (method === "LumenCloudShortcutMeta") {
+        const req = JSON.parse(args.json);
+        metaCalls.push(req);
+        return JSON.stringify({
+          success: true,
+          shortcuts: [{
+            app_id: unmatchedLegacyId,
+            valid: true,
+            legacy: true,
+            shortcut_name: "",
+            shortcut_key: "",
+            cn: 3,
+            files: 2,
+            size: 2048,
+          }],
+        });
+      }
+      if (method === "LumenCloudShortcutArtwork") {
+        return JSON.stringify({ art: null });
+      }
+      if (method === "LumenCloudSetGame") {
+        const req = JSON.parse(args.json);
+        setCalls.push(req);
+        return JSON.stringify({
+          success: true,
+          game: Object.assign({}, localShortcut, {
+            path: req.path || "",
+            enabled: req.enabled,
+            cloud_id: req.cloud_id || localShortcut.cloud_id,
+            cloud_key: req.cloud_key || "",
+            legacy_id: !req.cloud_key,
+            cloud_id_pinned: true,
+          }),
+        });
+      }
+      throw new Error("unexpected RPC: " + method);
+    },
+  };
+
+  await context.window.__testCloudRenderAppsSection(body, S, { provider: "gdrive", authenticated: true });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const text = body.textContent;
+  eq(text.includes("Hollow Knight"), true, "local shortcut renders with its Steam name");
+  eq(text.includes(S.badgeCloud), true, "auto-matched portable cloud_id attaches Cloud badge to local shortcut");
+  eq(text.includes("App 4193870645"), false, "matched portable cloud_id does NOT create a duplicate orphan card");
+  eq(metaCalls.length, 1, "metadata inspected only once for unmatched remote shortcuts");
+  eq(JSON.stringify(metaCalls[0].appids), JSON.stringify([unmatchedLegacyId]),
+    "already-matched portable cloud_id is excluded from metadata inspection");
+
+  // 1-click link to legacy slot when save path is filled
+  const elements = (parent) => parent.children.flatMap((child) => [child, ...elements(child)]);
+  const pathInput = elements(body).find((e) => e.placeholder === S.gamePathPlaceholder);
+  const linkSelect = elements(body).find((e) => e.className === "lumen-cloud-acctsel" &&
+    e.children.some((o) => o.value === String(unmatchedLegacyId)));
+  eq(Boolean(linkSelect), true, "unmatched legacy cloud slot appears in 1-click link selector");
+  pathInput.value = "/home/user/saves/old";
+  linkSelect.value = String(unmatchedLegacyId);
+  linkSelect.events.change();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  eq(setCalls.length, 1, "1-click link immediately persists cloud_id");
+  eq(setCalls[0].cloud_id, unmatchedLegacyId, "1-click link sends the selected legacy cloud_id");
+  eq(setCalls[0].path, "/home/user/saves/old", "1-click link includes the entered save path");
+}
+
 function testSteamAppCategories() {
   const injector = fs.readFileSync(path.join(menuDir, "..", "injector.lua"), "utf8");
   const expr = injector.match(/function injector\.cloud_game_types_expr[^]*?\[\[([^]*?)\]\]/)[1];
@@ -281,7 +382,7 @@ async function testSteamShortcutIcon() {
   eq(await run(), null, "another Steam user's icon is not returned");
 }
 
-testRendering().then(testGameSettings).then(testSteamAppCategories).then(testSteamShortcutIcon).then(() => {
+testRendering().then(testGameSettings).then(testPortableShortcutMatchAndLink).then(testSteamAppCategories).then(testSteamShortcutIcon).then(() => {
   console.log("test_cloud_remote_ui: ALL PASS");
 }).catch((error) => {
   console.error(error);

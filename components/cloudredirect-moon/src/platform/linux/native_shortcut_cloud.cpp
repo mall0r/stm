@@ -434,8 +434,9 @@ ShortcutAccess::Grant Authorize(uint32_t account, uint32_t app) noexcept {
         // A cold Properties view can precede Steam's first UFS query. Only
         // the engine dispatcher may construct the native object, never CEF.
         const auto session = Eligible(client, account, app, missing);
-        ShortcutAccess::Grant grant{session.token, account, app};
-        if (!session.Account() || AppSyncSettings::ShortcutSavePath(account, app, &grant.revision).empty()) return {};
+        const auto cfg = AppSyncSettings::ReadShortcutConfig(account, app);
+        if (!session.Account() || !cfg) return {};
+        ShortcutAccess::Grant grant{session.token, account, app, cfg.revision, cfg.cloudAppId};
         const std::lock_guard lock(rules.mutex);
         if (rules.entries.contains(key) && AccountMatches(client, session)) return grant;
     } catch (...) {}
@@ -455,13 +456,13 @@ bool CanShowProperties(uint32_t account, uint32_t app) noexcept {
 bool StillAuthorized(const ShortcutAccess::Grant& grant) noexcept {
     try {
         const auto client = g_client.load(std::memory_order_acquire);
-        uint64_t revision = 0;
         const Session session{grant.token};
+        const auto cfg = AppSyncSettings::ReadShortcutConfig(grant.account, grant.app);
         return grant.account == session.Account() && AccountMatches(client, session) &&
                CloudHooks::NativeShortcutTransportReady() && IsRegistered(grant.account, grant.app) &&
                static_cast<bool>(NativeShortcutPaths::Resolve(grant.account, grant.app)) &&
-               !AppSyncSettings::ShortcutSavePath(grant.account, grant.app, &revision).empty() &&
-               revision == grant.revision && AccountMatches(client, session);
+               cfg && cfg.revision == grant.revision && cfg.cloudAppId == grant.CloudApp() &&
+               AccountMatches(client, session);
     } catch (...) {
         return false;
     }

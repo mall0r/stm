@@ -1,10 +1,13 @@
 #pragma once
 
 #include "json.h"
+#include "shortcut_identity.h"
 #include "xdg.h"
 
+#include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <string>
 
 namespace AppSyncSettings {
 
@@ -51,8 +54,17 @@ inline bool ShouldRedirectSteamCloud(uint32_t appId, bool isNamespaceApp, bool h
 
 enum class Purpose { Sync, Properties };
 
-inline std::string ShortcutSavePath(uint32_t accountId, uint32_t appId, uint64_t* revision = nullptr,
-                                    Purpose purpose = Purpose::Sync) {
+struct ShortcutConfig {
+    std::string path;
+    uint64_t revision = 0;
+    uint32_t cloudAppId = 0;
+    std::string cloudKey;
+    std::string cloudName;
+    explicit operator bool() const noexcept { return !path.empty() && cloudAppId != 0; }
+};
+
+inline ShortcutConfig ReadShortcutConfig(uint32_t accountId, uint32_t appId,
+                                         Purpose purpose = Purpose::Sync) {
     if (!accountId || !(appId & 0x80000000u) ||
         access((XdgConfigHome() + "/CloudRedirect/disable").c_str(), F_OK) == 0) return {};
     const auto settings = Read();
@@ -66,8 +78,54 @@ inline std::string ShortcutSavePath(uint32_t accountId, uint32_t appId, uint64_t
     const auto& version = entry["revision"];
     if (!version.isNull() && (version.type != Json::Type::Number || !(version.number() >= 0 &&
         version.number() <= UINT32_MAX) || version.integer() != version.number())) return {};
-    if (revision) *revision = static_cast<uint64_t>(version.integer());
-    return path;
+
+    ShortcutConfig cfg;
+    cfg.path = path;
+    cfg.revision = static_cast<uint64_t>(version.integer());
+    cfg.cloudAppId = appId;
+
+    bool hasExplicitCloudId = false;
+    if (entry.has("cloud_id") && !entry["cloud_id"].isNull()) {
+        const auto& cid = entry["cloud_id"];
+        if (cid.type != Json::Type::Number ||
+            !(cid.number() >= static_cast<double>(ShortcutIdentity::kMinCloudId) &&
+              cid.number() <= static_cast<double>(ShortcutIdentity::kMaxCloudId)) ||
+            std::trunc(cid.number()) != cid.number()) {
+            return {};
+        }
+        cfg.cloudAppId = static_cast<uint32_t>(cid.number());
+        hasExplicitCloudId = true;
+    }
+
+    if (entry.has("cloud_key") && !entry["cloud_key"].isNull()) {
+        const auto& ckey = entry["cloud_key"];
+        if (ckey.type != Json::Type::String) return {};
+        if (!ckey.str().empty()) {
+            if (!hasExplicitCloudId || !ShortcutIdentity::IsValidKey(ckey.str()) ||
+                ShortcutIdentity::DeriveCloudId(ckey.str()) != cfg.cloudAppId) {
+                return {};
+            }
+            cfg.cloudKey = ckey.str();
+        }
+    }
+
+    if (entry.has("cloud_name") && !entry["cloud_name"].isNull()) {
+        const auto& cname = entry["cloud_name"];
+        if (cname.type != Json::Type::String || !ShortcutIdentity::IsValidDisplayName(cname.str())) {
+            return {};
+        }
+        cfg.cloudName = cname.str();
+    }
+
+    return cfg;
+}
+
+inline std::string ShortcutSavePath(uint32_t accountId, uint32_t appId, uint64_t* revision = nullptr,
+                                    Purpose purpose = Purpose::Sync) {
+    const auto cfg = ReadShortcutConfig(accountId, appId, purpose);
+    if (!cfg) return {};
+    if (revision) *revision = cfg.revision;
+    return cfg.path;
 }
 
 } // namespace AppSyncSettings

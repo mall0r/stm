@@ -1409,13 +1409,32 @@ ImportResult ImportBackupZip(const std::string& zipPath,
 
         // 4d) Upload blobs and publish metadata reusing CloudRedirect's storage system.
         if (cloudActive) {
+            if (cloudExists && ShortcutSaveKey::IsShortcut(appId) &&
+                !cloudState.shortcutKey.empty() && !prep.backupState.shortcutKey.empty() &&
+                cloudState.shortcutKey != prep.backupState.shortcutKey) {
+                recordError("shortcut_identity_mismatch", accountId, appId, {},
+                            "Shortcut backup key does not match existing remote shortcut slot");
+                appReport.status = "failed";
+                result.appsFailed++;
+                result.apps.push_back(std::move(appReport));
+                appsDone++;
+                emitProgress("importing", accountId, appId, {}, filesProcessed, appsDone);
+                continue;
+            }
             CloudStorage::CloudAppState mergedState = cloudExists ? cloudState : CloudStorage::CloudAppState{};
             if (!cloudExists) {
                 mergedState.version = 2;
                 mergedState.appBuildId = prep.backupState.appBuildId;
                 mergedState.quota = prep.backupState.quota;
                 mergedState.machines = prep.backupState.machines;
+                mergedState.shortcutKey = prep.backupState.shortcutKey;
+                mergedState.shortcutName = prep.backupState.shortcutName;
                 mergedState.session = {}; // Never import a stale session lock from a backup.
+            } else if (ShortcutSaveKey::IsShortcut(appId)) {
+                if (mergedState.shortcutKey.empty() && !prep.backupState.shortcutKey.empty())
+                    mergedState.shortcutKey = prep.backupState.shortcutKey;
+                if (mergedState.shortcutName.empty() && !prep.backupState.shortcutName.empty())
+                    mergedState.shortcutName = prep.backupState.shortcutName;
             }
 
             // If cloud didn't have existing local-only files (e.g. fresh provider with

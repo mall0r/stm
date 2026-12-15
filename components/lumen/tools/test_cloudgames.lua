@@ -169,6 +169,125 @@ local function run()
   local res_off = json.decode(rp.LumenCloudSetGame('{"appid":440,"enabled":false}'))
   assert(res_off.success and not res_off.game.enabled)
   assert(assert(cloudgames.read(sidecar)).steam["440"] == nil, "RPC opt-out clears override for owned game")
+
+  -- Cross-language parity with CloudRedirect ShortcutIdentity::NormalizeKey / DeriveCloudId
+  assert(cloudgames.normalize_shortcut_key("Hollow Knight") == "hollow knight")
+  assert(cloudgames.normalize_shortcut_key("The Witcher 3: Wild Hunt") == "the witcher 3 wild hunt")
+  assert(cloudgames.normalize_shortcut_key("The Witcher 3 - Wild Hunt") == "the witcher 3 wild hunt")
+  assert(cloudgames.normalize_shortcut_key("Baldur's Gate 3") == "baldurs gate 3")
+  assert(cloudgames.normalize_shortcut_key("Baldur\xE2\x80\x99s Gate 3") == "baldurs gate 3")
+  assert(cloudgames.normalize_shortcut_key("Hades\xE2\x84\xA2") == "hades")
+  assert(cloudgames.normalize_shortcut_key("DOOM\xC2\xAE Eternal\xC2\xA9") == "doom eternal")
+  assert(cloudgames.normalize_shortcut_key("POK\xC3\x89MON") == "pok\xC3\xA9mon")
+  assert(cloudgames.normalize_shortcut_key("A\xC3\x87\xC3\x83O") == "a\xC3\xA7\xC3\xA3o")
+  assert(cloudgames.normalize_shortcut_key("   ---:::'''???   ") == "")
+  assert(cloudgames.derive_shortcut_cloud_id_from_name("Hollow Knight") == 4193870645, "hk vector parity")
+  assert(cloudgames.derive_shortcut_cloud_id_from_name("The Witcher 3: Wild Hunt") == 2799236251, "witcher colon vector parity")
+  assert(cloudgames.derive_shortcut_cloud_id_from_name("The Witcher 3 - Wild Hunt") == 2799236251, "witcher dash vector parity")
+  assert(cloudgames.derive_shortcut_cloud_id_from_name("Baldur's Gate 3") == 2693681562, "bg3 vector parity")
+  assert(cloudgames.derive_shortcut_cloud_id_from_name("POK\xC3\x89MON") == 2604673371, "pokemon vector parity")
+
+  -- Portable identity, legacy preservation, explicit 1-click link, and duplicate guard
+  local id2 = 0xf0000002
+  local id3 = 0xf0000003
+  local legacy_id = 0x877b7f5b -- 2273303451
+  local multi_shortcuts = "\0shortcuts\0" ..
+    "\0" .. "0\0\2appid\0" .. string.pack("<I4", id) .. "\1AppName\0Example shortcut\0\8" ..
+    "\0" .. "1\0\2appid\0" .. string.pack("<I4", id2) .. "\1AppName\0Hollow Knight\0\8" ..
+    "\0" .. "2\0\2appid\0" .. string.pack("<I4", id3) .. "\1AppName\0Hollow Knight (Alt)\0\8" ..
+    "\0" .. "3\0\2appid\0" .. string.pack("<I4", legacy_id) .. "\1AppName\0Old Game\0\8\8\8"
+  put("userdata/77/config/shortcuts.vdf", multi_shortcuts)
+
+  -- Seed a pre-existing legacy configured shortcut (no cloud_id in app-sync.json)
+  local existing_cfg = assert(cloudgames.read(sidecar))
+  existing_cfg.shortcuts["77"][tostring(legacy_id)] = {
+    path = root .. "/legacy-saves", enabled = true, revision = 5
+  }
+  put("cr/app-sync.json", json.encode(existing_cfg))
+
+  local listed = {}
+  for _, g in ipairs(cloudgames.list(assert(cloudgames.read(sidecar)), root, sls_opts)) do
+    if g.shortcut then listed[g.appid] = g end
+  end
+  assert(listed[legacy_id].cloud_id == legacy_id and listed[legacy_id].legacy_id == true and
+    listed[legacy_id].cloud_id_pinned == true, "legacy configured shortcut stays on local appid")
+  assert(listed[id2].cloud_id == 4193870645 and listed[id2].cloud_key == "hollow knight" and
+    listed[id2].cloud_id_pinned == false, "unconfigured shortcut derives portable cloud_id from AppName")
+
+  -- Toggling a legacy shortcut keeps it on its legacy local appid
+  local leg_off = assert(cloudgames.set(sidecar, root, { appid = legacy_id, account = uid, shortcut = true, enabled = false }))
+  assert(leg_off.cloud_id == legacy_id and leg_off.legacy_id == true, "legacy shortcut stays legacy on toggle")
+
+  -- First-time save of id2 pins portable cloud_id automatically
+  local hk_saved = assert(cloudgames.set(sidecar, root, {
+    appid = id2, account = uid, shortcut = true, enabled = true, path = root .. "/hk-saves"
+  }))
+  assert(hk_saved.cloud_id == 4193870645 and hk_saved.cloud_key == "hollow knight" and hk_saved.cloud_id_pinned == true)
+
+  -- Enabling id3 with the same cloud_name ("Hollow Knight") must fail with duplicate_cloud_id
+  local dup_ok, dup_err = cloudgames.set(sidecar, root, {
+    appid = id3, account = uid, shortcut = true, enabled = true,
+    path = root .. "/hk-alt-saves", cloud_name = "Hollow Knight"
+  })
+  assert(not dup_ok and dup_err == "duplicate_cloud_id", "reject duplicate active cloud_id on same account")
+
+  -- Reject invalid cloud_id (Steam store appid or 0xFFFFFFFF sentinel)
+  local bad_cid, bad_cid_err = cloudgames.set(sidecar, root, {
+    appid = id3, account = uid, shortcut = true, enabled = true,
+    path = root .. "/hk-alt-saves", cloud_id = 730
+  })
+  assert(not bad_cid and bad_cid_err == "invalid_cloud_id", "reject Steam appid as shortcut cloud_id")
+  local bad_sent, bad_sent_err = cloudgames.set(sidecar, root, {
+    appid = id3, account = uid, shortcut = true, enabled = true,
+    path = root .. "/hk-alt-saves", cloud_id = 0xffffffff
+  })
+  assert(not bad_sent and bad_sent_err == "invalid_cloud_id", "reject 0xffffffff sentinel as cloud_id")
+
+  -- Explicit 1-click link of id3 to legacy_id (disabled on legacy_id above) succeeds and bumps revision
+  local linked = assert(cloudgames.set(sidecar, root, {
+    appid = id3, account = uid, shortcut = true, enabled = true,
+    path = root .. "/hk-alt-saves", cloud_id = legacy_id
+  }))
+  assert(linked.cloud_id == legacy_id and linked.legacy_id == true and linked.cloud_id_pinned == true)
+  local rev_before_rename = assert(cloudgames.read(sidecar)).shortcuts["77"][tostring(id3)].revision
+  local relinked = assert(cloudgames.set(sidecar, root, {
+    appid = id3, account = uid, shortcut = true, enabled = true,
+    path = root .. "/hk-alt-saves", cloud_name = "Hollow Knight Modded"
+  }))
+  assert(relinked.cloud_key == "hollow knight modded" and relinked.cloud_id ~= legacy_id)
+  assert(assert(cloudgames.read(sidecar)).shortcuts["77"][tostring(id3)].revision == rev_before_rename + 1,
+    "changing cloud slot bumps revision")
+
+  -- LumenCloudShortcutMeta with folder provider reads portable and legacy states
+  mkdir("sync-folder")
+  mkdir("sync-folder/77")
+  mkdir("sync-folder/77/4193870645")
+  mkdir("sync-folder/77/" .. tostring(legacy_id))
+  put("cr/config.json", json.encode({ provider = "folder", sync_folder_path = root .. "/sync-folder" }))
+  put("sync-folder/77/4193870645/state.cloudredirect", json.encode({
+    shortcut_alias = ".stm-shortcut-cloud/77/4193870645",
+    shortcut_relative_paths = true,
+    shortcut_key = "hollow knight",
+    shortcut_name = "Hollow Knight",
+    v = 2, cn = 4,
+    files = { ["save.dat"] = { sha = string.rep("a", 40), ts = 1700000000, size = 128 } },
+  }))
+  put("sync-folder/77/" .. tostring(legacy_id) .. "/state.cloudredirect", json.encode({
+    shortcut_alias = ".stm-shortcut-cloud/77/" .. tostring(legacy_id),
+    shortcut_relative_paths = true,
+    v = 2, cn = 2,
+    files = { ["old.sav"] = { sha = string.rep("b", 40), ts = 1700000000, size = 64 } },
+  }))
+  local meta_res = json.decode(rp.LumenCloudShortcutMeta(json.encode({
+    account = 77, appids = { 4193870645, legacy_id, 730 }
+  })))
+  assert(meta_res.success and #meta_res.shortcuts == 2)
+  assert(meta_res.shortcuts[1].app_id == 4193870645 and meta_res.shortcuts[1].shortcut_name == "Hollow Knight" and
+    meta_res.shortcuts[1].shortcut_key == "hollow knight" and meta_res.shortcuts[1].legacy == false and
+    meta_res.shortcuts[1].files == 1 and meta_res.shortcuts[1].size == 128)
+  assert(meta_res.shortcuts[2].app_id == legacy_id and meta_res.shortcuts[2].legacy == true and
+    meta_res.shortcuts[2].shortcut_name == "" and meta_res.shortcuts[2].files == 1 and meta_res.shortcuts[2].size == 64)
+
   put("cr/app-sync.json", "{broken")
   assert(not cloudgames.set(sidecar, root, { appid = 440, enabled = false }))
   assert(not json.decode(rp.LumenCloudApps()).success)

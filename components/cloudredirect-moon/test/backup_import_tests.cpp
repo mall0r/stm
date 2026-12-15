@@ -10,6 +10,7 @@
 #include "manifest_store.h"
 #include "miniz.h"
 #include "pending_ops_journal.h"
+#include "shortcut_identity.h"
 #include "shortcut_save_key.h"
 #include "token_store.h"
 
@@ -616,6 +617,29 @@ void TestShortcutAppBackup() {
     Expect(fetched.status == CloudStorage::StateFetchStatus::Ok &&
            fetched.state.files.count(alias + "/profile/save.dat") == 1,
            "shortcut state.cloudredirect round-trips via DeserializeShortcutState");
+
+    // Portable shortcut backup preserves shortcut_key and shortcut_name.
+    const std::string pKey = ShortcutIdentity::NormalizeKey("Hollow Knight");
+    const uint32_t pApp = ShortcutIdentity::DeriveCloudId(pKey);
+    const std::string pAlias = ShortcutSaveKey::Alias(account, pApp);
+    Json::Value pState = Json::Parse(MakeStateJson(2, {{"slot.sav", sha, 1700006000, data.size()}}, pAlias));
+    pState.objVal["shortcut_key"] = Json::String(pKey);
+    pState.objVal["shortcut_name"] = Json::String("Hollow Knight");
+    fs::path zipPortable = ws.root / "shortcut_portable.zip";
+    WriteZipFile(zipPortable, {
+        {"CloudRedirect/" + std::to_string(account) + "/" + std::to_string(pApp) + "/state.cloudredirect",
+         Json::Stringify(pState)},
+        {"CloudRedirect/" + std::to_string(account) + "/" + std::to_string(pApp) +
+         "/blobs/slot.sav/" + sha, data},
+    });
+    auto resPortable = BackupImport::ImportBackupZip(zipPortable.string(), "mock");
+    Expect(resPortable.success && resPortable.filesImported == 1,
+           "portable shortcut backup imports cleanly");
+    auto fetchedP = CloudStorage::FetchCloudState(account, pApp);
+    Expect(fetchedP.status == CloudStorage::StateFetchStatus::Ok &&
+           fetchedP.state.shortcutKey == pKey &&
+           fetchedP.state.shortcutName == "Hollow Knight",
+           "portable shortcut_key and shortcut_name preserved after ZIP import");
 
     CloudStorage::Shutdown();
 }

@@ -356,7 +356,8 @@ static void WorkerLoop(int threadId) {
 #ifdef __linux__
             case WorkItem::ShortcutMirrors: {
                 const auto& grant = item.shortcut.grant;
-                ShortcutAccess::Scope scope(grant, item.shortcut.check);
+                ShortcutAccess::Scope scope(grant, item.shortcut.check, {},
+                                            item.shortcut.cloudKey, item.shortcut.cloudName);
                 if (g_shuttingDown.load() || !ShortcutAccess::Valid(grant)) {
                     success = true;
                 } else if (CloudStorage::RepairShortcutMirrors(grant.account, grant.app, item.shortcutCN,

@@ -1273,6 +1273,84 @@ function cloudsettings.remote_appids(config_path, account, deps)
   return json.encode({ success = true, appids = json.array(appids), provider = provider })
 end
 
+-- Inspect state.cloudredirect metadata (shortcut_name, shortcut_key, cn, files, size)
+-- for specific high-bit shortcut IDs so another PC can identify and link legacy or
+-- differently named cloud saves without downloading save blobs.
+function cloudsettings.shortcut_meta(config_path, account, raw_appids, deps)
+  local cfg = cloudsettings.read_config(config_path)
+  local provider = cfg.provider or "local"
+  local acct = math.tointeger(tonumber(account))
+  if not acct or acct < 1 or acct > 0xffffffff then
+    return json.encode({ success = false, error = "bad account" })
+  end
+  local ids, seen = {}, {}
+  for _, raw in ipairs(type(raw_appids) == "table" and raw_appids or {}) do
+    if #ids >= 64 then break end
+    local id = math.tointeger(tonumber(raw))
+    if id and id >= 0x80000000 and id <= 0xfffffffe and not seen[id] then
+      seen[id] = true
+      ids[#ids + 1] = id
+    end
+  end
+  if #ids == 0 or provider == "local" then
+    return json.encode({ success = true, shortcuts = json.array({}), provider = provider })
+  end
+  if provider == "folder" then
+    local root = cfg.sync_folder_path
+    if not nonempty(root) then
+      return json.encode({ success = false, error = "missing sync folder", provider = provider })
+    end
+    local ok, cr = pcall(require, "cloudremote")
+    if not ok then return json.encode({ success = false, error = "cloudremote unavailable" }) end
+    local shortcuts = {}
+    for _, id in ipairs(ids) do
+      local path = root .. "/" .. tostring(acct) .. "/" .. tostring(id) .. "/state.cloudredirect"
+      local f = io.open(path, "rb")
+      local meta
+      if f then
+        local body = f:read(2 * 1024 * 1024) or ""
+        f:close()
+        meta = cr.parse_shortcut_state_meta(acct, id, body)
+      end
+      shortcuts[#shortcuts + 1] = meta or {
+        app_id = id, valid = false, legacy = true,
+        shortcut_name = "", shortcut_key = "", cn = 0, files = 0, size = 0,
+      }
+    end
+    return json.encode({ success = true, shortcuts = json.array(shortcuts), provider = provider })
+  end
+  if provider == "onedrive" then
+    local rt = read_refresh_token(config_path, provider, cfg)
+    if not rt then
+      return json.encode({ success = false, reason = "not_authenticated", provider = provider })
+    end
+    local ok, cr = pcall(require, "cloudremote")
+    if not ok then return json.encode({ success = false, error = "cloudremote unavailable" }) end
+    local shortcuts, err = cr.inspect_shortcuts(provider, rt, acct, ids, deps)
+    if not shortcuts then
+      return json.encode({ success = false, error = tostring(err), provider = provider })
+    end
+    return json.encode({ success = true, shortcuts = json.array(shortcuts), provider = provider })
+  end
+  if provider == "gdrive" then
+    local client = cloudsettings.provider_credentials(provider, cfg)
+    if not read_refresh_token(config_path, provider, cfg, client) then
+      return json.encode({ success = false, reason = "not_authenticated", provider = provider })
+    end
+  end
+  if provider == "gdrive" or provider == "r2" or provider == "s3" then
+    local args = { provider, tostring(acct) }
+    for _, id in ipairs(ids) do args[#args + 1] = tostring(id) end
+    local result, err = cli_json("inspect-remote-shortcuts", args, deps)
+    if not result then
+      return json.encode({ success = false, error = err, provider = provider })
+    end
+    local shortcuts = type(result.shortcuts) == "table" and result.shortcuts or {}
+    return json.encode({ success = true, shortcuts = json.array(shortcuts), provider = provider })
+  end
+  return json.encode({ success = true, shortcuts = json.array({}), provider = provider })
+end
+
 -- ── registration ────────────────────────────────────────────────────────────
 
 -- The frontend calls these with a single {json: JSON.stringify(payload)} arg
@@ -1381,6 +1459,10 @@ function cloudsettings.register(registry, config_path, shortcut_deps)
     local r = decode_arg(j)
     -- The settings list only needs presence, not per-app metadata requests.
     return cloudsettings.remote_appids(cp, r.account)
+  end
+  registry.LumenCloudShortcutMeta = function(j)
+    local r = decode_arg(j)
+    return cloudsettings.shortcut_meta(cp, r.account, r.appids)
   end
   registry.LumenCloudImportBegin = function(j)
     return cloudbackup.begin_import(cp, decode_arg(j))

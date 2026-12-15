@@ -446,9 +446,19 @@ static std::string ExtractRootToken(const std::string& filename) {
     return "";
 }
 
+static uint32_t ShortcutCloudApp(uint32_t account, uint32_t app) noexcept {
+#ifdef __linux__
+    return ShortcutSaveKey::IsShortcut(app) ? ShortcutAccess::CloudApp(account, app) : app;
+#else
+    (void)account;
+    return app;
+#endif
+}
+
 static std::string ShortcutFileKey(uint32_t account, uint32_t app, std::string_view filename) {
-    auto key = ShortcutSaveKey::FromSteam(account, app, ShortcutAccess::GetSteamPath(account, app), filename);
-    const auto relative = ShortcutSaveKey::Relative(account, app, key);
+    const uint32_t cloudApp = ShortcutCloudApp(account, app);
+    auto key = ShortcutSaveKey::FromSteam(account, cloudApp, ShortcutAccess::GetSteamPath(account, app), filename);
+    const auto relative = ShortcutSaveKey::Relative(account, cloudApp, key);
     return !relative.empty() && !IsReservedBlobFilename(relative) ? std::move(key) : std::string{};
 }
 
@@ -1184,7 +1194,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         std::string mappedName;
         std::string_view wireName = fe.filename;
         if (shortcut) {
-            const auto relative = ShortcutSaveKey::Relative(accountId, appId, fe.filename);
+            const auto relative = ShortcutSaveKey::Relative(accountId, ShortcutCloudApp(accountId, appId), fe.filename);
             if (relative.empty()) return {PB::Writer(), kEResultFail};
             mappedName.assign(shortcutPath.directory);
             mappedName += '/';
@@ -1397,7 +1407,7 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
     if (stateResult.status == CloudStorage::StateFetchStatus::Ok) {
         // Sync mutex: serialize state RMW to prevent interleaved publishes.
         // Cooperative acquire: hard lock would stall BMainLoop past 15s watchdog.
-        auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
+        auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, ShortcutCloudApp(accountId, appId));
         auto syncLock = CoopYield::LockCooperatively(*syncMtx);
 
         auto& state = stateResult.state;
@@ -1550,7 +1560,7 @@ RpcResult HandleQuotaUsage(uint32_t appId, const std::vector<PB::Field>& reqBody
     }
 
     // count from manifest, not blob cache -- blobs may be orphaned/stale
-    auto manifest = CloudStorage::LoadLocalManifest(accountId, appId);
+    auto manifest = CloudStorage::LoadLocalManifest(accountId, ShortcutCloudApp(accountId, appId));
     size_t fileCount = 0;
     uint64_t totalBytes = 0;
     for (const auto& [name, entry] : manifest) {
@@ -1628,7 +1638,8 @@ static RpcResult BeginShortcutBatch(uint32_t account, uint32_t app, uint64_t id,
     batch.declaredDeletes = static_cast<int>(batch.expectedDeletes.size());
     if (!batch.declaredUploads && !batch.declaredDeletes) return failed;
 
-    auto mutex = CloudStorage::AcquireAppSyncMutex(account, app);
+    const uint32_t cloudApp = batch.grant.CloudApp();
+    auto mutex = CloudStorage::AcquireAppSyncMutex(account, cloudApp);
     std::lock_guard lock(*mutex);
     auto base = CloudStorage::FetchCloudStateForServe(account, app);
     if (base.status != CloudStorage::StateFetchStatus::Ok &&
@@ -1637,7 +1648,7 @@ static RpcResult BeginShortcutBatch(uint32_t account, uint32_t app, uint64_t id,
         const auto owner = PendingOpsJournal::LoadCurrentSession(account, app);
         if (!owner || owner->clientId != base.state.session.clientId) return failed;
     }
-    const auto cn = (std::max)(LocalStorage::GetChangeNumber(account, app), base.state.cn);
+    const auto cn = (std::max)(LocalStorage::GetChangeNumber(account, cloudApp), base.state.cn);
     if (cn >= 9007199254740991ULL || !ShortcutAccess::Valid(batch.grant)) return failed;
     batch.assignedCN = cn + 1;
     batch.shortcutBase = std::make_shared<CloudStorage::StateFetchResult>(std::move(base));
@@ -1872,7 +1883,8 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
         if (!transferSucceeded || !RequireAccountId("ClientCommitFileUpload", appId, account)) return reply(false);
         cleanName = ShortcutFileKey(account, appId, filename);
         if (cleanName.empty()) return reply(false);
-        auto mutex = CloudStorage::AcquireAppSyncMutex(account, appId);
+        const uint32_t cloudApp = ShortcutAccess::CloudApp(account, appId);
+        auto mutex = CloudStorage::AcquireAppSyncMutex(account, cloudApp);
         std::lock_guard lock(*mutex);
         const auto file = BatchTracker_ShortcutFile(account, appId, cleanName);
         const auto& meta = file.expected;
@@ -1883,7 +1895,7 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
                      !std::equal(meta.sha.begin(), meta.sha.end(), sha->data))) ||
             !BatchTracker_TakePut(file, cleanName, data) ||
             !ShortcutAccess::Valid(file.grant) ||
-            !CloudStorage::StoreBlobStaged(account, appId, file.batchId, cleanName, data.data(), data.size()) ||
+            !CloudStorage::StoreBlobStaged(account, cloudApp, file.batchId, cleanName, data.data(), data.size()) ||
             !ShortcutAccess::Valid(file.grant)) return reply(false);
         BatchTracker_RecordUpload(account, appId, cleanName, meta.sha, meta.size, meta.timestamp);
         return reply(ShortcutAccess::Valid(file.grant));
@@ -2141,7 +2153,7 @@ static std::vector<std::string> ApplyNativeOverQuotaEviction(
 #ifdef __linux__
 static bool CommitShortcutBatch(const UploadBatchState& batch) {
     const auto& grant = batch.grant;
-    const auto account = grant.account, app = grant.app;
+    const auto account = grant.account, app = grant.app, cloudApp = grant.CloudApp();
     CloudStorage::InflightSyncScope guard;
     if (!guard || !ShortcutAccess::Valid(grant) || !batch.shortcutBase ||
         batch.uploads.size() != batch.expectedUploads.size() || batch.deletes != batch.expectedDeletes ||
@@ -2171,13 +2183,13 @@ static bool CommitShortcutBatch(const UploadBatchState& batch) {
     for (const auto& [name, file] : state.files)
         manifest.emplace(name, CloudStorage::ManifestEntry{file.sha, file.timestamp, file.size});
     for (const auto& name : batch.deletes) {
-        if (!ShortcutAccess::Valid(grant) || !CloudStorage::DeleteBlobStaged(account, app, name)) return false;
+        if (!ShortcutAccess::Valid(grant) || !CloudStorage::DeleteBlobStaged(account, cloudApp, name)) return false;
     }
-    if (!ShortcutAccess::Valid(grant) || !CloudStorage::SaveManifestLocal(account, app, manifest)) return false;
-    CloudStorage::SaveManifestSnapshot(account, app, state.cn);
-    if (!CloudStorage::ManifestSnapshotExists(account, app, state.cn) || !ShortcutAccess::Valid(grant)) return false;
-    LocalStorage::SetChangeNumber(account, app, state.cn);
-    return LocalStorage::GetChangeNumber(account, app) == state.cn && ShortcutAccess::Valid(grant);
+    if (!ShortcutAccess::Valid(grant) || !CloudStorage::SaveManifestLocal(account, cloudApp, manifest)) return false;
+    CloudStorage::SaveManifestSnapshot(account, cloudApp, state.cn);
+    if (!CloudStorage::ManifestSnapshotExists(account, cloudApp, state.cn) || !ShortcutAccess::Valid(grant)) return false;
+    LocalStorage::SetChangeNumber(account, cloudApp, state.cn);
+    return LocalStorage::GetChangeNumber(account, cloudApp) == state.cn && ShortcutAccess::Valid(grant);
 }
 #endif
 
@@ -2196,7 +2208,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
                 return {PB::Writer(), kEResultFail};
             seen = true;
         }
-        auto mutex = CloudStorage::AcquireAppSyncMutex(account, appId);
+        auto mutex = CloudStorage::AcquireAppSyncMutex(account, ShortcutAccess::CloudApp(account, appId));
         std::lock_guard lock(*mutex);
         const auto batch = BatchTracker_Get(account, appId, completeInfo.batchId);
         if (!batch.batchId || !CurrentBatchGrant(batch.grant)) return {PB::Writer(), kEResultFail};
@@ -2679,7 +2691,7 @@ RpcResult HandleDeleteFile(uint32_t appId, const std::vector<PB::Field>& reqBody
         if (!RequireAccountId("ClientDeleteFile", appId, account)) return {PB::Writer(), kEResultFail};
         cleanName = ShortcutFileKey(account, appId, filename);
         if (cleanName.empty()) return {PB::Writer(), kEResultFail};
-        auto mutex = CloudStorage::AcquireAppSyncMutex(account, appId);
+        auto mutex = CloudStorage::AcquireAppSyncMutex(account, ShortcutAccess::CloudApp(account, appId));
         std::lock_guard lock(*mutex);
         const auto file = BatchTracker_ShortcutFile(account, appId, cleanName, true);
         if (!file.batchId || !CurrentBatchGrant(file.grant)) return {PB::Writer(), kEResultFail};

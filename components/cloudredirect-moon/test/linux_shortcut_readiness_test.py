@@ -26,8 +26,12 @@ static std::atomic<uint32_t> current{77};
 static std::atomic<bool> enabled{true};
 namespace CloudIntercept {
 uint32_t GetAccountId() { return current; }
+bool IsNamespaceApp(uint32_t) { return true; }
 ShortcutFile BatchTracker_ShortcutFile(uint32_t, uint32_t, const std::string&, bool) { return {}; }
 bool BatchTracker_Put(const ShortcutFile&, const std::string&, std::vector<uint8_t>) { return false; }
+}
+namespace StatsEligibility {
+bool HasNativeLicense(uint32_t) { return false; }
 }
 namespace NativeShortcutCloud {
 ShortcutAccess::Grant Authorize(uint32_t, uint32_t) noexcept { return {}; }

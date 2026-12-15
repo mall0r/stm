@@ -14,6 +14,8 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#include "shortcut_identity.h"
+#include "shortcut_save_key.h"
 
 #include <charconv>
 #include <cstdio>
@@ -322,6 +324,94 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
     };
     if (useCache) response.emplace_back("stale", JsonBool(stale));
     return JsonObject(response);
+}
+
+std::string CmdInspectRemoteShortcuts(const std::string& provider, const std::string& accountId,
+                                      const std::vector<std::string>& appIds) {
+    uint32_t numericAccountId = 0;
+    {
+        const char* end = accountId.data() + accountId.size();
+        auto parsed = std::from_chars(accountId.data(), end, numericAccountId);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || numericAccountId == 0)
+            return JsonError("Invalid account ID");
+    }
+
+    std::vector<uint32_t> targets;
+    std::unordered_set<uint32_t> seen;
+    constexpr size_t kMaxInspectShortcuts = 64;
+    for (const auto& raw : appIds) {
+        if (targets.size() >= kMaxInspectShortcuts) break;
+        uint32_t id = 0;
+        const char* end = raw.data() + raw.size();
+        auto parsed = std::from_chars(raw.data(), end, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !ShortcutIdentity::IsValidCloudId(id))
+            continue;
+        if (seen.insert(id).second) targets.push_back(id);
+    }
+
+    if (targets.empty()) {
+        return JsonObject({{"success", JsonBool(true)}, {"shortcuts", "[]"}});
+    }
+
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
+    if (tokenPath.empty()) {
+        return JsonError("Cannot determine config directory");
+    }
+    auto prov = CreateCloudProvider(provider, configJson);
+    if (!prov) {
+        return JsonError("Unknown provider: " + provider);
+    }
+    if (!prov->Init(tokenPath)) {
+        return JsonError("Failed to initialize provider");
+    }
+    if (!prov->IsAuthenticated()) {
+        prov->Shutdown();
+        return JsonError("Not authenticated");
+    }
+
+    std::ostringstream out;
+    out << "[";
+    bool first = true;
+    for (uint32_t id : targets) {
+        std::string statePath = std::to_string(numericAccountId) + "/" +
+                                std::to_string(id) + "/" + CloudStorage::kStateFilename;
+        std::vector<uint8_t> data;
+        auto read = prov->ReadAppState(statePath, data);
+        bool valid = false;
+        CloudStorage::CloudAppState state;
+        if (read == ICloudProvider::StateRead::Downloaded && !data.empty()) {
+            std::string json(data.begin(), data.end());
+            valid = CloudStorage::DeserializeStateForApp(numericAccountId, id, json, state);
+        }
+
+        uint64_t filesCount = 0;
+        uint64_t totalSize = 0;
+        if (valid) {
+            for (const auto& [_, fe] : state.files) {
+                if (fe.persistState == 0) {
+                    ++filesCount;
+                    totalSize += fe.size;
+                }
+            }
+        }
+
+        if (!first) out << ",";
+        first = false;
+        out << JsonObject({
+            {"app_id", std::to_string(id)},
+            {"valid", JsonBool(valid)},
+            {"legacy", JsonBool(!valid || state.shortcutKey.empty())},
+            {"shortcut_name", JsonString(valid ? state.shortcutName : std::string{})},
+            {"shortcut_key", JsonString(valid ? state.shortcutKey : std::string{})},
+            {"cn", std::to_string(valid ? state.cn : 0ULL)},
+            {"files", std::to_string(filesCount)},
+            {"size", std::to_string(totalSize)},
+        });
+    }
+
+    prov->Shutdown();
+    out << "]";
+    return JsonObject({{"success", JsonBool(true)}, {"shortcuts", out.str()}});
 }
 
 std::string CmdListRemoteAppFiles(const std::string& provider, const std::string& accountId, const std::string& appId) {
@@ -1421,6 +1511,7 @@ static void PrintUsage() {
     fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
     fprintf(stderr, "  list-remote-app-ids <provider> <account_id> [--cached]  List app IDs (gdrive cache opt-in)\n");
+    fprintf(stderr, "  inspect-remote-shortcuts <provider> <account_id> <app_id>...  Read shortcut metadata from state.cloudredirect\n");
     fprintf(stderr, "  list-remote-app-files <provider> <account_id> <app_id>  List every file path in one remote app\n");
     fprintf(stderr, "  delete-remote-app <provider> <account_id> <app_id>  Delete app from cloud\n");
     fprintf(stderr, "  list-blobs <provider> <account_id> <app_id>  List blob files in app\n");
@@ -1481,6 +1572,15 @@ int RunCli(int argc, char** argv) {
             return 1;
         }
         result = CmdListRemoteAppIds(argv[3], argv[4], useCache);
+    }
+    else if (strcmp(command, "inspect-remote-shortcuts") == 0) {
+        if (argc < 6) {
+            fprintf(stderr, "Error: inspect-remote-shortcuts requires <provider> <account_id> <app_id>...\n");
+            return 1;
+        }
+        std::vector<std::string> ids;
+        for (int i = 5; i < argc; ++i) ids.push_back(argv[i]);
+        result = CmdInspectRemoteShortcuts(argv[3], argv[4], ids);
     }
     else if (strcmp(command, "list-remote-app-files") == 0) {
         if (argc < 6) {

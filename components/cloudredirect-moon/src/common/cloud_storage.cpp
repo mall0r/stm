@@ -16,6 +16,7 @@
 #include "shortcut_save_key.h"
 #ifdef __linux__
 #include "batch_tracker.h"
+#include "shortcut_access.h"
 #endif
 #include <fstream>
 #include <filesystem>
@@ -1308,17 +1309,23 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    bool* found,
                                    const std::string& expectedShaHex) {
     if (found) *found = false;
-    
-    std::string localPath = LocalBlobPath(accountId, appId, filename);
+
+    const bool shortcut = ShortcutSaveKey::IsShortcut(appId);
+#ifdef __linux__
+    const uint32_t storageAppId = shortcut ? ShortcutAccess::CloudApp(accountId, appId) : appId;
+#else
+    const uint32_t storageAppId = appId;
+#endif
+    std::string localPath = LocalBlobPath(accountId, storageAppId, filename);
     if (localPath.empty()) return {}; // path traversal blocked
 
     InflightSyncScope guard;
     const bool cloudActive = guard && g_provider;
 
-    if (ShortcutSaveKey::IsShortcut(appId)) {
+    if (shortcut) {
         // Native transfers name the advertised SHA. Never promote or delete an
         // older helper blob, or substitute a newer/local version mid-download.
-        if (!cloudActive || !ShortcutSaveKey::Contains(accountId, appId, filename) ||
+        if (!cloudActive || !ShortcutSaveKey::Contains(accountId, storageAppId, filename) ||
             expectedShaHex.size() != 40 || expectedShaHex.find_first_not_of("0123456789abcdef") != expectedShaHex.npos)
             return {};
         std::vector<uint8_t> data;
@@ -1326,14 +1333,14 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             return ShaToHex(FileUtil::SHA1(data.data(), data.size())) == expectedShaHex;
         };
         if (!(TryReadCachedBlob(localPath, filename, data) && matches())) {
-            const auto relative = ShortcutSaveKey::Relative(accountId, appId, filename);
-            const auto path = CloudBlobPathByNameAndSHA(accountId, appId, relative, expectedShaHex);
+            const auto relative = ShortcutSaveKey::Relative(accountId, storageAppId, filename);
+            const auto path = CloudBlobPathByNameAndSHA(accountId, storageAppId, relative, expectedShaHex);
             data.clear();
             if (!g_provider->Download(path, data)) {
                 // Existing native backups used the virtual Steam prefix on
                 // disk. Only try that exact old key when the new key is absent.
                 if (g_provider->CheckExists(path) != ICloudProvider::ExistsStatus::Missing ||
-                    !g_provider->Download(CloudBlobPathByNameAndSHA(accountId, appId, filename, expectedShaHex), data))
+                    !g_provider->Download(CloudBlobPathByNameAndSHA(accountId, storageAppId, filename, expectedShaHex), data))
                     return {};
             }
             if (!matches()) return {};
@@ -1998,8 +2005,9 @@ bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
 bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::string& name,
                         std::vector<uint8_t>& bytes) {
     const auto& grant = file.grant;
+    const uint32_t cloudApp = grant.CloudApp();
     InflightSyncScope guard;
-    if (!guard || !file.batchId || !ShortcutSaveKey::Contains(grant.account, grant.app, name) ||
+    if (!guard || !file.batchId || !ShortcutSaveKey::Contains(grant.account, cloudApp, name) ||
         CloudIntercept::IsReservedBlobFilename(name) || !g_provider || !g_provider->IsAuthenticated() ||
         file.expected.sha.size() != 20 || file.expected.size != bytes.size() ||
         FileUtil::SHA1(bytes.data(), bytes.size()) != file.expected.sha || !ShortcutAccess::Valid(grant)) return false;
@@ -2007,22 +2015,23 @@ bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::str
     // The Steam PUT worker owns these bytes until the provider confirms the
     // immutable object. Only CompleteBatch can make it visible in the manifest.
     std::vector<ICloudProvider::UploadItem> items(1);
-    items[0].path = CloudBlobPathByNameAndSHA(grant.account, grant.app,
-        ShortcutSaveKey::Relative(grant.account, grant.app, name), ShaToHex(file.expected.sha));
+    items[0].path = CloudBlobPathByNameAndSHA(grant.account, cloudApp,
+        ShortcutSaveKey::Relative(grant.account, cloudApp, name), ShaToHex(file.expected.sha));
     items[0].data.swap(bytes);
     const bool ok = g_provider->UploadBatch(items);
     items[0].data.swap(bytes);
-    InvalidateBlobIndex(grant.account, grant.app);
-    InvalidateBlobListingCache(grant.account, grant.app);
+    InvalidateBlobIndex(grant.account, cloudApp);
+    InvalidateBlobListingCache(grant.account, cloudApp);
     return ok && ShortcutAccess::Valid(grant);
 }
 
 bool VerifyShortcutCache(const CloudIntercept::UploadBatchState& batch) {
     const auto& grant = batch.grant;
+    const uint32_t cloudApp = grant.CloudApp();
     for (const auto& [name, meta] : batch.uploadMeta) {
         std::vector<uint8_t> bytes;
-        if (!ShortcutSaveKey::Contains(grant.account, grant.app, name) ||
-            !TryReadCachedBlob(LocalBlobPath(grant.account, grant.app, name), name, bytes) ||
+        if (!ShortcutSaveKey::Contains(grant.account, cloudApp, name) ||
+            !TryReadCachedBlob(LocalBlobPath(grant.account, cloudApp, name), name, bytes) ||
             bytes.size() != meta.size || FileUtil::SHA1(bytes.data(), bytes.size()) != meta.sha) return false;
     }
     return ShortcutAccess::Valid(grant);

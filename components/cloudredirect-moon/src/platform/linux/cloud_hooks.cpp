@@ -909,12 +909,15 @@ static int HandleShortcutReply(Shortcut shortcut, const char* method, const uint
 
     try {
         const auto location = NativeShortcutPaths::Resolve(accountId, shortcut.appId);
-        if (!location) return FinishShortcutReply(flags, CloudIntercept::kEResultFail);
-        ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized, location.WirePath());
+        const auto cfg = AppSyncSettings::ReadShortcutConfig(accountId, shortcut.appId);
+        if (!location || !cfg || cfg.cloudAppId != grant.CloudApp() || cfg.revision != grant.revision)
+            return FinishShortcutReply(flags, CloudIntercept::kEResultFail);
+        ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized, location.WirePath(),
+                                    cfg.cloudKey, cfg.cloudName);
         if (response) {
             auto fields = PB::Parse(body, len);
-            LocalStorage::InitApp(accountId, shortcut.appId);
-            LocalMetadataStore::InitApp(accountId, shortcut.appId);
+            LocalStorage::InitApp(accountId, grant.CloudApp());
+            LocalMetadataStore::InitApp(accountId, grant.CloudApp());
             auto result = DispatchCloudRpc(method, shortcut.appId, fields);
             if (result && ShortcutAccess::Valid(grant) && (result->body.Size() == 0 ||
                 ParseIntoMessage(response, result->body.Data().data(), result->body.Size()))) {
@@ -1115,7 +1118,9 @@ static void HandleShortcutNotification(Shortcut shortcut, const char* method,
     const auto grant = AuthorizeShortcut(shortcut);
     if (ShortcutCloudRouting::Select(shortcut, grant.token != 0) != Route::Dispatch) return;
     ProviderDeadline deadline(std::chrono::seconds(10), NativeShortcutAccount::GetOwnerWaitPump());
-    ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized);
+    const auto cfg = AppSyncSettings::ReadShortcutConfig(grant.account, shortcut.appId);
+    if (!cfg || cfg.cloudAppId != grant.CloudApp() || cfg.revision != grant.revision) return;
+    ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized, {}, cfg.cloudKey, cfg.cloudName);
     try {
         auto fields = PB::Parse(body.data(), body.size());
         if (strcmp(method, CloudIntercept::RPC_EXIT_SYNC) == 0)

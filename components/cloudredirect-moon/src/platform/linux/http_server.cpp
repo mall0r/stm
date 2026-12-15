@@ -380,7 +380,7 @@ static void HandleConnection(int clientFd) {
             return AppSyncSettings::ShouldRedirectSteamCloud(
                 appId, CloudIntercept::IsNamespaceApp(appId), StatsEligibility::HasNativeLicense(appId));
         }
-        return g_running.load() && ShortcutSaveKey::Contains(accountId, appId, filename) &&
+        return g_running.load() && ShortcutSaveKey::Contains(accountId, grant.CloudApp(), filename) &&
                ShortcutAccess::Valid(grant);
     };
     const auto deny = [&] {

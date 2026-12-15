@@ -57,6 +57,8 @@ struct CloudAppState {
     SessionLock session;
     std::vector<std::string> machines; // Machine name array (indexed by FileEntry.machineIndex)
     std::unordered_map<std::string, FileEntry> files;
+    std::string shortcutKey;        // Optional normalized portable identity key for non-Steam shortcuts
+    std::string shortcutName;       // Optional display name for non-Steam shortcuts
 
     bool hasActiveSession() const;
     bool operator==(const CloudAppState&) const = default;

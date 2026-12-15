@@ -259,7 +259,7 @@ if(NOT WIN32)
         COMMAND bash ${CMAKE_SOURCE_DIR}/test/cli_import_backup_test.sh
                      $<TARGET_FILE:cloud_redirect_cli>)
     foreach(target provider_config_tests google_drive_app_list_tests backup_import_tests
-                   linux_native_shortcut_paths_tests
+                   linux_shortcut_identity_tests linux_native_shortcut_paths_tests
                    linux_native_shortcut_cloud_tests linux_native_shortcut_ufs_tests
                    linux_native_shortcut_roundtrip_tests)
         add_executable(${target} test/${target}.cpp)

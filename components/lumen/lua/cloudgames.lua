@@ -6,13 +6,127 @@ local nonce = require("nonce")
 local privatefs = require("privatefs")
 local manifestpins = require("manifestpins")
 local b64 = require("b64")
+local sha256 = require("sha256")
 
 local games = {}
 local MAX_CONFIG = 1024 * 1024
+local MIN_CLOUD_ID = 0x80000000
+local MAX_CLOUD_ID = 0xfffffffe
+local MAX_SHORTCUT_KEY = 256
+local MAX_SHORTCUT_NAME = 256
 
 local function uint(value, min, max)
   local n = math.tointeger(tonumber(value))
   if n and n >= min and n <= max then return n end
+end
+
+local function trim_ascii(s)
+  if type(s) ~= "string" then return "" end
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+function games.valid_shortcut_key(key)
+  if type(key) ~= "string" or key == "" or #key > MAX_SHORTCUT_KEY then return false end
+  if key:byte(1) == 0x20 or key:byte(#key) == 0x20 then return false end
+  local prev_space = false
+  for i = 1, #key do
+    local b = key:byte(i)
+    if b < 0x20 or b == 0x7f then return false end
+    if b == 0x20 then
+      if prev_space then return false end
+      prev_space = true
+    else
+      prev_space = false
+    end
+  end
+  return true
+end
+
+function games.valid_shortcut_name(name)
+  if type(name) ~= "string" or #name > MAX_SHORTCUT_NAME then return false end
+  for i = 1, #name do
+    local b = name:byte(i)
+    if b < 0x20 or b == 0x7f then return false end
+  end
+  return true
+end
+
+-- Locale-independent UTF-8 normalization (bit-for-bit parity with CloudRedirect
+-- ShortcutIdentity::NormalizeKey in shortcut_identity.h).
+function games.normalize_shortcut_key(name)
+  if type(name) ~= "string" then return "" end
+  local out = {}
+  local pending_space = false
+  local function emit(b)
+    if pending_space and #out > 0 then out[#out + 1] = " " end
+    pending_space = false
+    out[#out + 1] = string.char(b)
+  end
+  local i, len = 1, #name
+  while i <= len do
+    local b0 = name:byte(i)
+    local handled = false
+    if b0 == 0xe2 and i + 2 <= len then
+      local b1, b2 = name:byte(i + 1, i + 2)
+      if (b1 == 0x84 and b2 == 0xa2) or (b1 == 0x80 and (b2 == 0x98 or b2 == 0x99)) then
+        i = i + 3
+        handled = true
+      elseif b1 == 0x80 and (b2 == 0x93 or b2 == 0x94 or b2 == 0x9c or b2 == 0x9d) then
+        if #out > 0 then pending_space = true end
+        i = i + 3
+        handled = true
+      end
+    elseif b0 == 0xc2 and i + 1 <= len then
+      local b1 = name:byte(i + 1)
+      if b1 == 0xae or b1 == 0xa9 then
+        i = i + 2
+        handled = true
+      elseif b1 == 0xa0 then
+        if #out > 0 then pending_space = true end
+        i = i + 2
+        handled = true
+      end
+    elseif b0 == 0xc3 and i + 1 <= len then
+      local b1 = name:byte(i + 1)
+      if (b1 >= 0x80 and b1 <= 0x96) or (b1 >= 0x98 and b1 <= 0x9e) then
+        emit(0xc3)
+        out[#out + 1] = string.char(b1 + 0x20)
+        i = i + 2
+        handled = true
+      end
+    end
+    if not handled then
+      if b0 < 0x80 then
+        if b0 >= 0x41 and b0 <= 0x5a then
+          emit(b0 + 32)
+        elseif (b0 >= 0x61 and b0 <= 0x7a) or (b0 >= 0x30 and b0 <= 0x39) then
+          emit(b0)
+        elseif b0 == 0x27 or b0 == 0x60 then
+          -- strip apostrophe
+        else
+          if #out > 0 then pending_space = true end
+        end
+      else
+        emit(b0)
+      end
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+function games.derive_shortcut_cloud_id(key)
+  if not games.valid_shortcut_key(key) then return nil end
+  local digest = sha256.digest("stm-shortcut-v1:" .. key)
+  local b1, b2, b3, b4 = digest:byte(1, 4)
+  local raw = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+  return MIN_CLOUD_ID | (raw % 0x7fffffff)
+end
+
+function games.derive_shortcut_cloud_id_from_name(name)
+  local key = games.normalize_shortcut_key(name)
+  if key == "" then return nil, "" end
+  return games.derive_shortcut_cloud_id(key), key
 end
 
 local function read(path, limit)
@@ -262,8 +376,49 @@ end
 local function shortcut_game(cfg, account, id, entry)
   local item = shortcut_state(cfg, account, id)
   local path = type(item.path) == "string" and item.path or ""
-  return { appid = id, account = account, name = entry and entry.appname,
-    shortcut = true, enabled = item.enabled == true and path ~= "", path = path }
+  local steam_name = entry and entry.appname
+  local default_cloud_id, default_cloud_key = games.derive_shortcut_cloud_id_from_name(steam_name)
+  local explicit_cloud_id = uint(item.cloud_id, MIN_CLOUD_ID, MAX_CLOUD_ID)
+  local configured = (item.enabled == true) or (path ~= "")
+  local cloud_id, cloud_key, cloud_name, cloud_id_pinned, legacy_id
+
+  if explicit_cloud_id then
+    cloud_id = explicit_cloud_id
+    cloud_key = (type(item.cloud_key) == "string" and games.valid_shortcut_key(item.cloud_key) and
+      games.derive_shortcut_cloud_id(item.cloud_key) == explicit_cloud_id) and item.cloud_key or ""
+    cloud_name = (type(item.cloud_name) == "string" and item.cloud_name ~= "") and item.cloud_name or (steam_name or "")
+    cloud_id_pinned = true
+    legacy_id = (cloud_key == "")
+  elseif configured then
+    -- Existing shortcut configured before portable IDs stays on its legacy local AppID.
+    cloud_id = id
+    cloud_key = ""
+    cloud_name = steam_name or ""
+    cloud_id_pinned = true
+    legacy_id = true
+  else
+    cloud_id = default_cloud_id or id
+    cloud_key = default_cloud_id and default_cloud_key or ""
+    cloud_name = steam_name or ""
+    cloud_id_pinned = false
+    legacy_id = (default_cloud_id == nil)
+  end
+
+  return {
+    appid = id,
+    account = account,
+    name = steam_name,
+    shortcut = true,
+    enabled = item.enabled == true and path ~= "",
+    path = path,
+    cloud_id = cloud_id,
+    cloud_key = cloud_key,
+    cloud_name = cloud_name,
+    default_cloud_id = default_cloud_id,
+    default_cloud_key = (default_cloud_id and default_cloud_key ~= "") and default_cloud_key or nil,
+    cloud_id_pinned = cloud_id_pinned,
+    legacy_id = legacy_id,
+  }
 end
 
 function games.list(cfg, root, opts)
@@ -428,13 +583,96 @@ function games.set(path, root, req, opts)
     end
     local key = tostring(account)
     if type(cfg.shortcuts[key]) ~= "table" then cfg.shortcuts[key] = {} end
-    -- Off then on must not revive a transfer authorized before the opt-out.
+
+    local old_configured = (old.enabled == true) or (type(old.path) == "string" and old.path ~= "")
+    local old_explicit_id = uint(old.cloud_id, MIN_CLOUD_ID, MAX_CLOUD_ID)
+    local old_effective_id = old_explicit_id or id
+    local old_key = type(old.cloud_key) == "string" and old.cloud_key or ""
+    local old_name = type(old.cloud_name) == "string" and old.cloud_name or nil
+    local steam_name = entry and entry.appname
+
+    local next_cloud_id, next_cloud_key, next_cloud_name
+    if req.cloud_id ~= nil then
+      local cid = uint(req.cloud_id, MIN_CLOUD_ID, MAX_CLOUD_ID)
+      if not cid then return nil, "invalid_cloud_id" end
+      next_cloud_id = cid
+      if req.cloud_key ~= nil and req.cloud_key ~= "" then
+        if not games.valid_shortcut_key(req.cloud_key) or
+            games.derive_shortcut_cloud_id(req.cloud_key) ~= cid then
+          return nil, "invalid_cloud_id"
+        end
+        next_cloud_key = req.cloud_key
+      else
+        next_cloud_key = nil
+      end
+      if req.cloud_name ~= nil then
+        local trimmed = trim_ascii(req.cloud_name)
+        if not games.valid_shortcut_name(trimmed) then return nil, "invalid_cloud_name" end
+        next_cloud_name = trimmed ~= "" and trimmed or nil
+      else
+        local fallback = trim_ascii(old_name or steam_name or "")
+        next_cloud_name = (fallback ~= "" and games.valid_shortcut_name(fallback)) and fallback or nil
+      end
+    elseif req.cloud_name ~= nil then
+      local trimmed = trim_ascii(req.cloud_name)
+      if trimmed == "" then trimmed = trim_ascii(steam_name or "") end
+      if trimmed == "" or not games.valid_shortcut_name(trimmed) then
+        return nil, "invalid_cloud_name"
+      end
+      local derived_id, derived_key = games.derive_shortcut_cloud_id_from_name(trimmed)
+      if not derived_id then return nil, "invalid_cloud_name" end
+      next_cloud_id = derived_id
+      next_cloud_key = derived_key
+      next_cloud_name = trimmed
+    elseif old_explicit_id then
+      next_cloud_id = old_explicit_id
+      next_cloud_key = (old_key ~= "" and games.valid_shortcut_key(old_key) and
+        games.derive_shortcut_cloud_id(old_key) == old_explicit_id) and old_key or nil
+      next_cloud_name = (old_name and old_name ~= "" and games.valid_shortcut_name(old_name)) and old_name or nil
+    elseif old_configured then
+      -- Preserve pre-existing legacy shortcut on its local AppID.
+      next_cloud_id = nil
+      next_cloud_key = nil
+      next_cloud_name = nil
+    else
+      -- First-time configuration of a shortcut: derive portable cloud identity from Steam name.
+      local trimmed = trim_ascii(steam_name or "")
+      local derived_id, derived_key = games.derive_shortcut_cloud_id_from_name(trimmed)
+      if derived_id then
+        next_cloud_id = derived_id
+        next_cloud_key = derived_key
+        next_cloud_name = games.valid_shortcut_name(trimmed) and trimmed or nil
+      end
+    end
+
+    local next_effective_id = next_cloud_id or id
+    if req.enabled == true then
+      for other_id_str, other_item in pairs(cfg.shortcuts[key]) do
+        if other_id_str ~= tostring(id) and type(other_item) == "table" and other_item.enabled == true then
+          local other_eff = uint(other_item.cloud_id, MIN_CLOUD_ID, MAX_CLOUD_ID) or
+            uint(other_id_str, 0x80000000, 0xffffffff)
+          if other_eff == next_effective_id then
+            return nil, "duplicate_cloud_id"
+          end
+        end
+      end
+    end
+
+    -- Off then on, path changes, or cloud slot changes must not revive prior grants.
     local revision = uint(old.revision, 0, 0xffffffff) or 0
-    if old.enabled ~= req.enabled or old.path ~= (save_path or "") then
+    if old.enabled ~= req.enabled or old.path ~= (save_path or "") or
+        old_effective_id ~= next_effective_id or old_key ~= (next_cloud_key or "") then
       revision = (revision + 1) % 0x100000000
     end
-    cfg.shortcuts[key][tostring(id)] = { path = save_path or "", enabled = req.enabled, revision = revision,
-      steam_disabled = old.steam_disabled == true or nil }
+    cfg.shortcuts[key][tostring(id)] = {
+      path = save_path or "",
+      enabled = req.enabled,
+      revision = revision,
+      steam_disabled = old.steam_disabled == true or nil,
+      cloud_id = next_cloud_id,
+      cloud_key = next_cloud_key,
+      cloud_name = next_cloud_name,
+    }
     game = shortcut_game(cfg, account, id, entry)
   else
     local added = sls_added_apps(root, opts)

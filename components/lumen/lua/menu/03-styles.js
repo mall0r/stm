@@ -626,7 +626,7 @@
       ".lumen-cloud-game-toggle input:focus-visible + .sl{outline:2px solid #dcdedf;outline-offset:3px;}",
       ".lumen-cloud-game-toggle input:disabled + .sl{opacity:.6;cursor:wait;}",
       ".lumen-cloud-game-path{display:block;margin-top:6px;}",
-      ".lumen-cloud-game-path input{margin-top:6px;}",
+      ".lumen-cloud-game-path input,.lumen-cloud-game-path select{margin-top:6px;width:100%;box-sizing:border-box;}",
       ".lumen-cloud-game-launch{margin-top:10px;}",
       ".lumen-cloud-acct{display:inline-flex;align-items:center;gap:6px;margin:0 0 12px;",
       "padding:3px 4px 3px 10px;border-radius:14px;background:rgba(255,255,255,.05);",

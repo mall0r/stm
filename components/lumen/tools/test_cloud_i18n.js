@@ -29,6 +29,7 @@ const okmsg = (m) => console.log("ok   " + m);
   for (const rpc of ["LumenCloudStatus", "LumenCloudApplyAndRestart",
                      "LumenCloudDiscardPending", "LumenCloudAuthorize",
                      "LumenCloudAuthPoll", "LumenCloudApps", "LumenCloudRemoteApps",
+                     "LumenCloudShortcutMeta",
                      "LumenCloudImportBegin", "LumenCloudImportChunk",
                      "LumenCloudImportStart", "LumenCloudImportPoll",
                      "LumenCloudImportCancel"]) {

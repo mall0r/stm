@@ -69,6 +69,26 @@ function cloudremote.parse_state_stats(body)
   return logical_stats(state.files, true)
 end
 
+function cloudremote.parse_shortcut_state_meta(account_id, appid, body)
+  local ok, state = pcall(json.decode, body or "")
+  if not ok or type(state) ~= "table" then return nil end
+  local expected_alias = ".stm-shortcut-cloud/" .. tostring(account_id) .. "/" .. tostring(appid)
+  if state.shortcut_alias ~= expected_alias then return nil end
+  local stats = logical_stats(state.files, true) or { files = 0, size = 0 }
+  local key = type(state.shortcut_key) == "string" and state.shortcut_key or ""
+  local name = type(state.shortcut_name) == "string" and state.shortcut_name or ""
+  return {
+    app_id = appid,
+    valid = true,
+    legacy = (key == ""),
+    shortcut_name = name,
+    shortcut_key = key,
+    cn = tonumber(state.cn) or 0,
+    files = stats.files,
+    size = stats.size,
+  }
+end
+
 function cloudremote.parse_manifest_stats(body)
   local ok, manifest = pcall(json.decode, body or "")
   if not ok or type(manifest) ~= "table" then return nil end
@@ -263,6 +283,33 @@ function cloudremote.list_appids(provider, refresh_token, account_id, deps)
   if not token then return nil, terr end
 
   return numeric_appids(onedrive_list_app_folders(http, token, account_id))
+end
+
+-- inspect_shortcuts(provider, refresh_token, account_id, appids[, deps]) ->
+-- {{app_id, valid, legacy, shortcut_name, shortcut_key, cn, files, size}...} or nil, err.
+function cloudremote.inspect_shortcuts(provider, refresh_token, account_id, appids, deps)
+  if provider ~= "onedrive" then return nil, "unsupported provider" end
+  local http = resolve_http(deps)
+  local token, terr = get_access_token(http, provider, refresh_token)
+  if not token then return nil, terr end
+
+  local out = {}
+  for _, appid in ipairs(appids or {}) do
+    local url = "https://graph.microsoft.com/v1.0/me/drive/root:/CloudRedirect/" ..
+      tostring(account_id) .. "/" .. tostring(appid) .. "/state.cloudredirect:/content"
+    local r = authed_content_get(http, token, url)
+    local meta = (r and r.status == 200) and
+      cloudremote.parse_shortcut_state_meta(account_id, appid, r.body) or nil
+    if meta then
+      out[#out + 1] = meta
+    else
+      out[#out + 1] = {
+        app_id = appid, valid = false, legacy = true,
+        shortcut_name = "", shortcut_key = "", cn = 0, files = 0, size = 0,
+      }
+    end
+  end
+  return out
 end
 
 return cloudremote

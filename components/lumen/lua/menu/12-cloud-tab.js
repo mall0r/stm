@@ -883,29 +883,66 @@
     return app.appid >= 0x80000000 ? app.account + ":" + app.appid : String(app.appid);
   }
 
-  function cloudAppControls(card, S, app, onSaved) {
+  function cloudFormatTemplate(template, vars) {
+    return String(template || "").replace(/\{(\w+)\}/g, function (_, k) {
+      return vars && vars[k] != null ? String(vars[k]) : "";
+    });
+  }
+
+  function cloudShortcutErrorText(S, code) {
+    if (code === "invalid_path") return S.gameInvalidPath;
+    if (code === "duplicate_cloud_id") return S.gameDuplicateCloudId;
+    if (code === "invalid_cloud_name") return S.gameInvalidCloudName;
+    if (code === "invalid_cloud_id") return S.gameInvalidCloudId;
+    return code;
+  }
+
+  function cloudAppControls(card, S, app, onSaved, linkOptions) {
     var error = document.createElement("div");
     error.className = "lumen-err";
-    var path, save, checkbox;
-    function persist(enabled, control, withPath) {
+    var path, cloudNameInput, linkSelect, save, checkbox;
+    var initialCloudName = app.cloud_name || app.name || "";
+    function setDisabled(disabled) {
+      if (checkbox) checkbox.disabled = disabled;
+      if (path) path.disabled = disabled;
+      if (cloudNameInput) cloudNameInput.disabled = disabled;
+      if (linkSelect) linkSelect.disabled = disabled;
+      if (save) save.disabled = disabled;
+    }
+    function persist(enabled, control, withDetails) {
       var args = { appid: app.appid, shortcut: app.shortcut === true, enabled: enabled };
       if (app.shortcut) {
         args.account = app.account;
-        if (withPath) args.path = path.value;
-        path.disabled = save.disabled = true;
+        if (withDetails) {
+          args.path = path.value;
+          var selectedLink = linkSelect && linkSelect.value ? Number(linkSelect.value) : 0;
+          var editedName = cloudNameInput ? cloudNameInput.value.trim() : "";
+          var nameChanged = cloudNameInput && editedName !== initialCloudName.trim();
+          if (selectedLink) {
+            var chosen = (linkOptions || []).find(function (opt) { return opt.appid === selectedLink; });
+            args.cloud_id = selectedLink;
+            if (chosen && chosen.shortcut_key) args.cloud_key = chosen.shortcut_key;
+            if (chosen && chosen.shortcut_name) args.cloud_name = chosen.shortcut_name;
+          } else if (nameChanged) {
+            args.cloud_name = editedName;
+          } else if (app.legacy_suggested) {
+            args.cloud_id = app.appid;
+          }
+        }
       }
-      (checkbox || control).disabled = true;
+      setDisabled(true);
+      if (control) control.disabled = true;
       error.textContent = "";
       call("LumenCloudSetGame", { json: JSON.stringify(args) }).then(function (raw) {
         var result = JSON.parse(raw);
         if (!result.success || !result.game) throw new Error(result.error || S.gameSync);
         onSaved(result.game);
       }).catch(function (err) {
-        error.textContent = S.saveFail + (err.message === "invalid_path" ? S.gameInvalidPath : err.message);
+        error.textContent = S.saveFail + cloudShortcutErrorText(S, err.message);
         (checkbox || control).checked = app.enabled === true;
       }).finally(function () {
-        (checkbox || control).disabled = false;
-        if (path) path.disabled = save.disabled = false;
+        setDisabled(false);
+        if (control) control.disabled = false;
       });
     }
     var toggle = cloudToggleRow(S.gameSync, "", app.enabled === true, function (value, control) {
@@ -927,10 +964,54 @@
       path.value = app.path || "";
       label.appendChild(path);
       card.appendChild(label);
+
+      var nameLabel = document.createElement("label");
+      nameLabel.className = "lumen-cloud-game-path";
+      var nameCaption = document.createElement("span");
+      nameCaption.textContent = S.gameCloudName;
+      nameLabel.appendChild(nameCaption);
+      cloudNameInput = document.createElement("input");
+      cloudNameInput.type = "text";
+      cloudNameInput.className = "lumen-cloud-search";
+      cloudNameInput.placeholder = S.gameCloudNamePlaceholder;
+      cloudNameInput.value = initialCloudName;
+      nameLabel.appendChild(cloudNameInput);
+      card.appendChild(nameLabel);
+
+      if (Array.isArray(linkOptions) && linkOptions.length > 0) {
+        var linkLabel = document.createElement("label");
+        linkLabel.className = "lumen-cloud-game-path";
+        var linkCaption = document.createElement("span");
+        linkCaption.textContent = S.gameLinkCloud;
+        linkLabel.appendChild(linkCaption);
+        linkSelect = document.createElement("select");
+        linkSelect.className = "lumen-cloud-acctsel";
+        var defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = S.gameLinkCloudDefault;
+        linkSelect.appendChild(defOpt);
+        linkOptions.forEach(function (opt) {
+          var o = document.createElement("option");
+          o.value = String(opt.appid);
+          o.textContent = opt.shortcut_name
+            ? cloudFormatTemplate(S.gameLinkCloudNamed, { name: opt.shortcut_name, id: opt.appid })
+            : cloudFormatTemplate(S.gameLinkCloudLegacy, { id: opt.appid });
+          linkSelect.appendChild(o);
+        });
+        linkSelect.value = "";
+        linkSelect.addEventListener("change", function () {
+          if (linkSelect.value && path.value.trim()) {
+            persist(app.enabled === true, linkSelect, true);
+          }
+        });
+        linkLabel.appendChild(linkSelect);
+        card.appendChild(linkLabel);
+      }
+
       save = document.createElement("button");
       save.type = "button";
       save.className = "lumen-cloud-btn secondary";
-      save.textContent = S.gameSavePath;
+      save.textContent = S.gameSaveShortcut || S.gameSavePath;
       save.addEventListener("click", function () { persist(app.enabled === true, save, true); });
       card.appendChild(save);
       if (app.path) {
@@ -954,7 +1035,7 @@
     '<path d="M39 16h14a6 6 0 0 1 6 5l1 5a3 3 0 0 1-5 3l-4-4H41l-4 4a3 3 0 0 1-5-3l1-5a6 6 0 0 1 6-5z" fill="none" stroke="#9fb3c4" stroke-width="1.5"/>' +
     '<path d="M38 21h6m-3-3v6m12-3h1m2-2h1" stroke="#9fb3c4" stroke-width="1.5"/></svg>');
 
-  function cloudAppCard(S, app, resolved, onSaved, loadShortcutArt) {
+  function cloudAppCard(S, app, resolved, onSaved, loadShortcutArt, linkOptions) {
     var card = document.createElement("div");
     card.className = "lumen-game";
     var head = document.createElement("div");
@@ -987,6 +1068,12 @@
       ? S.gameNonSteam
       : (app.owned === true ? S.gameOwned : "");
     sub.textContent = (kindLabel ? kindLabel + " \u00b7 " : "") + "ID: " + app.appid;
+    if (app.shortcut && app.cloud_id && app.cloud_id !== app.appid) {
+      sub.textContent += " \u00b7 " + S.gameCloudIdLabel + ": " + app.cloud_id +
+        (app.legacy_id && app.cloud_id_pinned ? " (" + S.gameLegacyIdTag + ")" : "");
+    } else if (app.shortcut && app.legacy_id && app.cloud_id_pinned) {
+      sub.textContent += " (" + S.gameLegacyIdTag + ")";
+    }
     if (app.statsKnown !== false) {
       sub.textContent += " \u2022 " + (app.files || 0) + " " + S.appsFiles
         + " \u2022 " + cloudFormatSize(app.size);
@@ -997,7 +1084,7 @@
     head.appendChild(meta);
     if ((app.files || 0) > 0 || app.remote) head.appendChild(cloudBadge(S, app, resolved));
     card.appendChild(head);
-    if (app.appid <= 0xffffff || app.shortcut) cloudAppControls(card, S, app, onSaved);
+    if (app.appid <= 0xffffff || app.shortcut) cloudAppControls(card, S, app, onSaved, linkOptions);
 
     if (!app.name && app.appid < 0x80000000 && typeof fetchAppName === "function") {
       fetchAppName(app.appid).then(function (n) { if (n) nm.textContent = n; }).catch(function () {});
@@ -1114,6 +1201,8 @@
     var nameCache = {};
     var remoteResults = {};    // account id -> { set, stale } or { error }
     var remotePending = {};
+    var shortcutMeta = {};     // account id -> { [cloudAppId]: { shortcut_name, shortcut_key, legacy, files, size, cn, valid } }
+    var shortcutMetaPending = {};
     var artwork = {};
     var pendingArt = new WeakMap();
     var artObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(function (entries) {
@@ -1165,18 +1254,82 @@
         list.appendChild(notice);
       }
       var combined = {};
+      var consumedBackupKeys = {};
       cloudMergeApps(allApps, remote && remote.set, currentAccount).forEach(function (a) {
         if ((a.files || 0) > 0 || a.remote) combined[cloudGameKey(a)] = a;
       });
       Object.keys(games).forEach(function (key) {
         var game = games[key];
         if (game.shortcut && currentAccount != null && game.account !== currentAccount) return;
-        var backup = combined[key];
-        combined[key] = Object.assign({ statsKnown: false }, backup, game);
+        if (!game.shortcut) {
+          var backup = combined[key];
+          combined[key] = Object.assign({ statsKnown: false }, backup, game);
+          return;
+        }
+        var cloudId = game.cloud_id || game.appid;
+        var cloudBackupKey = game.account + ":" + cloudId;
+        var localBackupKey = game.account + ":" + game.appid;
+        var matchedKey = null;
+        var suggestedLegacy = false;
+        if (combined[cloudBackupKey]) {
+          matchedKey = cloudBackupKey;
+        } else if (!game.cloud_id_pinned && cloudId !== game.appid && combined[localBackupKey]) {
+          matchedKey = localBackupKey;
+          suggestedLegacy = true;
+        }
+        var matchedBackup = matchedKey ? combined[matchedKey] : undefined;
+        if (matchedKey) {
+          consumedBackupKeys[matchedKey] = true;
+          if (matchedKey !== localBackupKey) delete combined[matchedKey];
+        }
+        combined[localBackupKey] = Object.assign({ statsKnown: false }, matchedBackup, game, {
+          appid: game.appid,
+          cloud_id: suggestedLegacy ? game.appid : cloudId,
+          legacy_suggested: suggestedLegacy,
+        });
       });
+
+      // Collect unmatched remote shortcut slots so another PC can link legacy or
+      // differently-named cloud saves in 1 click without re-uploading.
+      var acctMeta = currentAccount != null ? (shortcutMeta[currentAccount] || {}) : {};
+      var unmatchedRemoteShortcuts = [];
+      if (remote && remote.set && currentAccount != null) {
+        Object.keys(remote.set).forEach(function (idStr) {
+          var rid = Number(idStr);
+          if (rid < 0x80000000 || rid > 0xfffffffe) return;
+          var rkey = currentAccount + ":" + rid;
+          if (consumedBackupKeys[rkey]) return;
+          var m = acctMeta[rid];
+          unmatchedRemoteShortcuts.push({
+            appid: rid,
+            shortcut_name: (m && m.shortcut_name) || "",
+            shortcut_key: (m && m.shortcut_key) || "",
+            legacy: !m || m.legacy !== false,
+          });
+          if (combined[rkey] && !combined[rkey].shortcut && m) {
+            if (m.shortcut_name) combined[rkey].name = m.shortcut_name;
+            if (m.valid && combined[rkey].statsKnown === false) {
+              combined[rkey].files = m.files;
+              combined[rkey].size = m.size;
+              combined[rkey].statsKnown = true;
+            }
+          }
+        });
+      }
+      unmatchedRemoteShortcuts.sort(function (a, b) {
+        if (a.shortcut_name && !b.shortcut_name) return -1;
+        if (!a.shortcut_name && b.shortcut_name) return 1;
+        if (a.shortcut_name !== b.shortcut_name) return a.shortcut_name.localeCompare(b.shortcut_name);
+        return a.appid - b.appid;
+      });
+      if (unmatchedRemoteShortcuts.length > 0 && currentAccount != null) {
+        ensureShortcutMeta(currentAccount, unmatchedRemoteShortcuts.map(function (o) { return o.appid; }));
+      }
+
       var shown = Object.values(combined).filter(function (a) {
-        var n = (a.name || nameCache[a.appid] || "").toLowerCase();
-        return !q || String(a.appid).indexOf(q) !== -1 || n.indexOf(q) !== -1;
+        var n = (a.name || a.cloud_name || nameCache[a.appid] || "").toLowerCase();
+        var cid = a.cloud_id ? String(a.cloud_id) : "";
+        return !q || String(a.appid).indexOf(q) !== -1 || (cid && cid.indexOf(q) !== -1) || n.indexOf(q) !== -1;
       });
       shown.sort(function (a, b) { return a.appid - b.appid; });
       if (shown.length === 0) {
@@ -1193,7 +1346,47 @@
           games[key] = Object.assign({}, games[key], game);
           if (game.shortcut) draw();
           else a.enabled = game.enabled;
-        }, loadShortcutArt));
+        }, loadShortcutArt, a.shortcut ? unmatchedRemoteShortcuts : null));
+      });
+    }
+
+    function ensureShortcutMeta(account, ids) {
+      if (!remoteEnabled || account == null || !Array.isArray(ids) || ids.length === 0) return;
+      if (!shortcutMeta[account]) shortcutMeta[account] = {};
+      if (!shortcutMetaPending[account]) shortcutMetaPending[account] = {};
+      var missing = ids.filter(function (id) {
+        return !shortcutMeta[account][id] && !shortcutMetaPending[account][id];
+      });
+      if (missing.length === 0) return;
+      missing.forEach(function (id) { shortcutMetaPending[account][id] = true; });
+      call("LumenCloudShortcutMeta", {
+        json: JSON.stringify({ account: account, appids: missing }),
+      }).then(function (raw) {
+        var r; try { r = JSON.parse(raw); } catch (e) {}
+        var changed = false;
+        if (r && r.success === true && Array.isArray(r.shortcuts)) {
+          r.shortcuts.forEach(function (item) {
+            var id = Number(item && item.app_id);
+            if (!id) return;
+            shortcutMeta[account][id] = item;
+            changed = true;
+          });
+        }
+        missing.forEach(function (id) {
+          if (!shortcutMeta[account][id]) {
+            shortcutMeta[account][id] = { app_id: id, valid: false, legacy: true, shortcut_name: "", shortcut_key: "" };
+          }
+        });
+        if (changed) draw();
+      }).catch(function () {
+        // Mark failed IDs with an empty fallback so we don't spin in a redraw loop.
+        missing.forEach(function (id) {
+          if (!shortcutMeta[account][id]) {
+            shortcutMeta[account][id] = { app_id: id, valid: false, legacy: true, shortcut_name: "", shortcut_key: "" };
+          }
+        });
+      }).finally(function () {
+        missing.forEach(function (id) { delete shortcutMetaPending[account][id]; });
       });
     }
 

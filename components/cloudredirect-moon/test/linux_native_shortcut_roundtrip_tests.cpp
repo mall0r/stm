@@ -12,6 +12,7 @@
 #include "pending_ops_journal.h"
 #include "rpc_handlers.h"
 #include "shortcut_access.h"
+#include "shortcut_identity.h"
 #include "shortcut_save_key.h"
 
 #include <algorithm>
@@ -387,6 +388,187 @@ int main() {
     std::ofstream(manifest, std::ios::binary | std::ios::trunc) << oldInventory;
     check(HandleGetChangelist(app, {}).eresult == kEResultFail, "legacy state returns an RPC error, not an empty inventory");
     check(content(manifest) == std::vector<uint8_t>(oldInventory.begin(), oldInventory.end()), "legacy state remains untouched");
+
+    // Cross-PC portable shortcut identity: two different local Steam AppIDs
+    // converge on the same deterministic cloudAppId, with fail-closed collision protection.
+    {
+        constexpr uint32_t localPcA = 0xf0000010u;
+        constexpr uint32_t localPcB = 0xf0000020u;
+        constexpr uint32_t localPcC = 0xf0000030u;
+        const std::string normKey = ShortcutIdentity::NormalizeKey("Hollow Knight");
+        const uint32_t portableCloud = ShortcutIdentity::DeriveCloudId(normKey);
+        const auto portableAlias = ShortcutSaveKey::Alias(account, portableCloud);
+        const std::string relFile = "saves/slot1.dat";
+        const std::string logicalKey = portableAlias + "/" + relFile;
+        const std::vector<uint8_t> pcABytes{'h', 'k', '-', 's', 'a', 'v', 'e', '1'};
+        const auto pcASha = FileUtil::SHA1(pcABytes.data(), pcABytes.size());
+        const auto pcADigest = ShaToHex(pcASha);
+
+        LocalStorage::InitApp(account, portableCloud);
+        LocalMetadataStore::InitApp(account, portableCloud);
+
+        // PC A uploads from its own local Steam directory and localAppId.
+        constexpr ShortcutSaveKey::SteamPath pathPcA{ShortcutSaveKey::NativeToken, "Games/PC-A/HollowKnight"};
+        const ShortcutAccess::Grant grantA{(2ull << 32) | account, account, localPcA, 1, portableCloud};
+        {
+            ShortcutAccess::Scope scopeA(grantA, checkAuthorized, pathPcA, normKey, "Hollow Knight");
+            const std::string wireA = std::string(pathPcA.token) + std::string(pathPcA.directory) + "/" + relFile;
+
+            PB::Writer begReq;
+            begReq.WriteVarint(1, localPcA);
+            begReq.WriteString(3, wireA);
+            const auto begRes = HandleBeginBatch(localPcA, parse(begReq));
+            const auto begFields = parse(begRes.body);
+            const auto* batchIdField = PB::FindField(begFields, 1);
+            check(begRes.eresult == kEResultOK && batchIdField && batchIdField->varintVal,
+                  "PC A portable BeginBatch succeeds");
+            const uint64_t batchId = batchIdField ? batchIdField->varintVal : 0;
+
+            PB::Writer upReq;
+            upReq.WriteVarint(1, localPcA);
+            upReq.WriteVarint(2, pcABytes.size());
+            upReq.WriteVarint(3, pcABytes.size());
+            upReq.WriteBytes(4, pcASha.data(), pcASha.size());
+            upReq.WriteVarint(5, 1700001000);
+            upReq.WriteString(6, wireA);
+            const auto upRes = HandleBeginFileUpload(localPcA, parse(upReq));
+            const auto putFile = BatchTracker_ShortcutFile(account, localPcA, logicalKey);
+            check(upRes.eresult == kEResultOK && putFile.batchId == batchId &&
+                  BatchTracker_Put(putFile, logicalKey, pcABytes),
+                  "PC A portable PUT uploads blob under portable cloudAppId");
+
+            PB::Writer commitReq;
+            commitReq.WriteVarint(1, 1);
+            commitReq.WriteVarint(2, localPcA);
+            commitReq.WriteBytes(3, pcASha.data(), pcASha.size());
+            commitReq.WriteString(4, wireA);
+            check(HandleCommitFileUpload(localPcA, parse(commitReq)).eresult == kEResultOK,
+                  "PC A portable CommitFileUpload succeeds");
+
+            PB::Writer doneReq;
+            doneReq.WriteVarint(1, localPcA);
+            doneReq.WriteVarint(2, batchId);
+            doneReq.WriteVarint(3, 1);
+            check(HandleCompleteBatch(localPcA, parse(doneReq)).eresult == kEResultOK,
+                  "PC A portable CompleteBatch publishes state under portable cloudAppId");
+        }
+        CloudWorkQueue::DrainQueue();
+
+        const fs::path portableStatePath = providerRoot / CloudMetadataPath(account, portableCloud, kStateFilename);
+        const fs::path portableBlobPath = providerRoot / (std::to_string(account) + "/" +
+            std::to_string(portableCloud) + "/blobs/" + relFile + "/" + pcADigest);
+        check(fs::is_regular_file(portableStatePath) && content(portableBlobPath) == pcABytes,
+              "portable state and blob live under cloudAppId, not localPcA");
+        check(!fs::exists(providerRoot / std::to_string(account) / std::to_string(localPcA)),
+              "nothing written to localPcA provider folder");
+        {
+            std::ifstream f(portableStatePath, std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(f)), {});
+            Json::Value st;
+            check(Json::ParseStrict(raw, st) &&
+                  st["shortcut_alias"].str() == portableAlias &&
+                  st["shortcut_key"].str() == "hollow knight" &&
+                  st["shortcut_name"].str() == "Hollow Knight",
+                  "published portable state records alias, shortcut_key, and shortcut_name");
+        }
+
+        // Wipe local cache to simulate a clean PC B with a different localAppId and save directory.
+        std::error_code rmEc;
+        fs::remove_all(storage / std::to_string(account) / std::to_string(portableCloud), rmEc);
+        LocalStorage::InitApp(account, portableCloud);
+        LocalMetadataStore::InitApp(account, portableCloud);
+
+        constexpr ShortcutSaveKey::SteamPath pathPcB{ShortcutSaveKey::DataToken, "PC-B/Hollow_Knight_Saves"};
+        const ShortcutAccess::Grant grantB{(3ull << 32) | account, account, localPcB, 1, portableCloud};
+        {
+            ShortcutAccess::Scope scopeB(grantB, checkAuthorized, pathPcB, normKey, "Hollow Knight");
+            const auto clRes = HandleGetChangelist(localPcB, {});
+            const auto clFields = parse(clRes.body);
+            const auto* cnField = PB::FindField(clFields, 1);
+            const auto* prefixField = PB::FindField(clFields, 4);
+            check(clRes.eresult == kEResultOK && cnField && cnField->varintVal == 1 &&
+                  prefixField && std::string(reinterpret_cast<const char*>(prefixField->data), prefixField->dataLen) ==
+                      "%LinuxXdgDataHome%PC-B/Hollow_Knight_Saves/saves/",
+                  "PC B with different localAppId receives PC A changelist mapped to PC B path");
+
+            const std::string wireB = std::string(pathPcB.token) + std::string(pathPcB.directory) + "/" + relFile;
+            PB::Writer dlReq;
+            dlReq.WriteVarint(1, localPcB);
+            dlReq.WriteString(2, wireB);
+            const auto dlRes = HandleFileDownload(localPcB, parse(dlReq));
+            const auto dlFields = parse(dlRes.body);
+            const auto* dlApp = PB::FindField(dlFields, 1);
+            const auto* dlPath = PB::FindField(dlFields, 8);
+            const std::string urlPath = dlPath
+                ? std::string(reinterpret_cast<const char*>(dlPath->data), dlPath->dataLen) : "";
+            check(dlRes.eresult == kEResultOK && dlApp && dlApp->varintVal == localPcB &&
+                  urlPath.find("/download/" + std::to_string(account) + "/" + std::to_string(localPcB) + "/") == 0 &&
+                  urlPath.find("&cloud=" + std::to_string(portableCloud)) != std::string::npos,
+                  "PC B FileDownload returns localPcB wire appid and cloud query tag");
+
+            bool dlFound = false;
+            check(RetrieveBlob(account, localPcB, logicalKey, &dlFound, pcADigest) == pcABytes && dlFound,
+                  "PC B RetrieveBlob fetches PC A bytes from portable cloudAppId");
+        }
+
+        // PC C with a mismatched shortcut_key pointing to the same cloudAppId must fail closed.
+        const ShortcutAccess::Grant grantC{(4ull << 32) | account, account, localPcC, 1, portableCloud};
+        {
+            ShortcutAccess::Scope scopeC(grantC, checkAuthorized, pathPcB, "different game", "Different Game");
+            check(HandleGetChangelist(localPcC, {}).eresult == kEResultFail,
+                  "mismatched shortcut_key fails closed instead of mixing saves");
+        }
+
+        // Explicit legacy link (empty cloudKey) on PC D reads a pre-existing legacy slot without shortcut_key.
+        constexpr uint32_t legacyCloud = 0xf0000099u;
+        constexpr uint32_t localPcD = 0xf0000040u;
+        const auto legacyAlias = ShortcutSaveKey::Alias(account, legacyCloud);
+        const std::string legacyLogical = legacyAlias + "/legacy.sav";
+        {
+            Json::Value st = Json::Object();
+            st.objVal["shortcut_alias"] = Json::String(legacyAlias);
+            st.objVal["shortcut_relative_paths"].type = Json::Type::Bool;
+            st.objVal["shortcut_relative_paths"].boolVal = true;
+            st.objVal["v"] = Json::Number(2);
+            st.objVal["cn"] = Json::Number(4);
+            st.objVal["build_id"] = Json::Number(0);
+            Json::Value fe = Json::Object();
+            fe.objVal["sha"] = Json::String(pcADigest);
+            fe.objVal["ts"] = Json::Number(1700002000);
+            fe.objVal["size"] = Json::Number(pcABytes.size());
+            Json::Value legFiles = Json::Object();
+            legFiles.objVal["legacy.sav"] = std::move(fe);
+            st.objVal["files"] = std::move(legFiles);
+            const std::string stJson = Json::Stringify(st);
+            check(remote->Upload(CloudMetadataPath(account, legacyCloud, kStateFilename),
+                                 reinterpret_cast<const uint8_t*>(stJson.data()), stJson.size()) &&
+                  remote->Upload(std::to_string(account) + "/" + std::to_string(legacyCloud) +
+                                     "/blobs/legacy.sav/" + pcADigest,
+                                 pcABytes.data(), pcABytes.size()),
+                  "seed pre-existing legacy shortcut slot without shortcut_key");
+        }
+        LocalStorage::InitApp(account, legacyCloud);
+        LocalMetadataStore::InitApp(account, legacyCloud);
+        const ShortcutAccess::Grant grantD{(5ull << 32) | account, account, localPcD, 1, legacyCloud};
+        {
+            ShortcutAccess::Scope scopeD(grantD, checkAuthorized, pathPcB, "", "");
+            const auto clLegacy = HandleGetChangelist(localPcD, {});
+            const auto clFields = parse(clLegacy.body);
+            const auto* cnField = PB::FindField(clFields, 1);
+            bool legFound = false;
+            check(clLegacy.eresult == kEResultOK && cnField && cnField->varintVal == 4 &&
+                  RetrieveBlob(account, localPcD, legacyLogical, &legFound, pcADigest) == pcABytes && legFound,
+                  "explicit legacy cloud_id link restores pre-existing legacy slot");
+        }
+        // Conversely, a name-derived portable scope with non-empty cloudKey must NOT adopt an unmarked legacy slot.
+        const ShortcutAccess::Grant grantCollide{(6ull << 32) | account, account, localPcC, 1, legacyCloud};
+        {
+            ShortcutAccess::Scope scopeCollide(grantCollide, checkAuthorized, pathPcB, "some key", "Some Key");
+            check(HandleGetChangelist(localPcC, {}).eresult == kEResultFail,
+                  "portable scope with cloudKey refuses to adopt unmarked legacy slot");
+        }
+    }
+
     if (!failures) std::puts("native shortcut RPC and folder-provider round trip: PASS");
     return failures ? 1 : 0;
 }
