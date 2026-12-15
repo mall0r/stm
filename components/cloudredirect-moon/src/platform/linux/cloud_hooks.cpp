@@ -875,6 +875,11 @@ static uint32_t LegacySteamAppId(uint32_t appId) noexcept {
     return ShortcutCloudRouting::IsShortcut(appId) ? 0 : appId;
 }
 
+static bool ShouldRedirectSteamCloud(uint32_t appId) {
+    return AppSyncSettings::ShouldRedirectSteamCloud(
+        appId, CloudIntercept::IsNamespaceApp(appId), StatsEligibility::HasNativeLicense(appId));
+}
+
 static ShortcutAccess::Grant AuthorizeShortcut(Shortcut shortcut) noexcept {
     if (!shortcut.dispatchable || !CloudHooks::NativeShortcutTransportReady() ||
         g_shuttingDown.load(std::memory_order_acquire)) return {};
@@ -997,7 +1002,7 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
     }
     CR_SetCrashContext("BYieldingSend:app", methodName, appId);
 
-    if (!CloudIntercept::IsNamespaceApp(appId) || !AppSyncSettings::SteamEnabled(appId)) {
+    if (!ShouldRedirectSteamCloud(appId)) {
         return origFn(pThis, methodName, request, response, flags);
     }
     CR_SetCrashContext("BYieldingSend:namespace", methodName, appId);
@@ -1155,7 +1160,7 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
     const auto* appField = PB::FindField(fields, 1);
     const uint32_t appId = appField ? LegacySteamAppId(static_cast<uint32_t>(appField->varintVal)) : 0;
     CR_SetCrashContext("NotificationDirect:checked", methodName, appId);
-    if (appId == 0 || !CloudIntercept::IsNamespaceApp(appId) || !AppSyncSettings::SteamEnabled(appId)) {
+    if (appId == 0 || !ShouldRedirectSteamCloud(appId)) {
         LOG("[Hook-Notif] %s: not a managed Steam game, passing through", methodName);
         return origFn(pThis, methodName, body, flags);
     }
@@ -1224,7 +1229,7 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
     }
     CR_SetCrashContext("SyncSend2:app", methodName, appId);
 
-    if (!CloudIntercept::IsNamespaceApp(appId) || !AppSyncSettings::SteamEnabled(appId)) {
+    if (!ShouldRedirectSteamCloud(appId)) {
         return origFn(pThis, methodName, buf, bufLen, response, flags);
     }
     CR_SetCrashContext("SyncSend2:namespace", methodName, appId);

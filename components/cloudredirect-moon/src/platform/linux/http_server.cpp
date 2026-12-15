@@ -2,6 +2,7 @@
 #include "app_sync_settings.h"
 #include "batch_tracker.h"
 #include "cloud_intercept.h"
+#include "stats_eligibility.h"
 #include "native_shortcut_cloud.h"
 #include "file_util.h"
 #include "cloud_storage.h"
@@ -375,7 +376,10 @@ static void HandleConnection(int clientFd) {
     const auto grant = shortcut ? NativeShortcutCloud::Authorize(accountId, appId) : ShortcutAccess::Grant{};
     ShortcutAccess::Scope scope(grant, NativeShortcutCloud::StillAuthorized);
     const auto permitted = [&] {
-        if (!shortcut) return AppSyncSettings::SteamEnabled(appId);
+        if (!shortcut) {
+            return AppSyncSettings::ShouldRedirectSteamCloud(
+                appId, CloudIntercept::IsNamespaceApp(appId), StatsEligibility::HasNativeLicense(appId));
+        }
         return g_running.load() && ShortcutSaveKey::Contains(accountId, appId, filename) &&
                ShortcutAccess::Valid(grant);
     };

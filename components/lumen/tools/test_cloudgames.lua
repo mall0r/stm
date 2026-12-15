@@ -16,6 +16,7 @@ end
 
 local function run()
   for _, dir in ipairs({ "userdata", "userdata/77", "userdata/77/config", "steamapps",
+      "config", "config/stplug-in", "sls",
       "userdata/77/config/grid", "second-drive", "second-drive/steamapps", "cr" }) do mkdir(dir) end
   local id = 0xf0000001
   local uid = 77
@@ -25,25 +26,32 @@ local function run()
   assert(cloudgames.parse_shortcuts(shortcut)[id].appname == "Example shortcut")
   assert(next(cloudgames.parse_shortcuts(shortcut:sub(1, 22))) == nil)
   put("steamapps/appmanifest_440.acf", '"AppState" { "name" "Team Fortress 2" }')
+  put("steamapps/appmanifest_900.acf", '"AppState" { "name" "Added Lua Game" }')
   put("steamapps/appmanifest_1493710.acf", '"AppState" { "name" "Proton Experimental" }')
   put("steamapps/appmanifest_228980.acf", '"AppState" { "name" "Steamworks Common Redistributables" }')
   put("steamapps/appmanifest_701.acf", '"AppState" { "name" "Other Tool" }')
   put("steamapps/appmanifest_702.acf", '"AppState" { "name" "App without Library metadata" }')
   put("steamapps/libraryfolders.vdf", '"libraryfolders" { "1" { "path" "' .. root .. '/second-drive" } }')
   put("second-drive/steamapps/appmanifest_42.acf", '"AppState" { "name" "Other disk" }')
+  -- 900 is unlocked via stplug-in (non-owned); 440 has a DLC-only script (owned base game);
+  -- 901 is listed in luaappids.yaml (non-owned).
+  put("config/stplug-in/900.lua", "addappid(900)\naddappid(9001, 1, 'key')\n")
+  put("config/stplug-in/440.lua", "-- comment addappid(440)\naddappid(44001)\n")
+  put("sls/luaappids.yaml", "AdditionalApps:\n  - 901\n")
 
   local sidecar = root .. "/cr/app-sync.json"
+  local sls_opts = { sls_config_dirs = { root .. "/sls" } }
 
   local cfg = assert(cloudgames.read(sidecar))
   local by_id = {}
-  local listings = cloudgames.filter_listings({ games = cloudgames.list(cfg, root),
+  local listings = cloudgames.filter_listings({ games = cloudgames.list(cfg, root, sls_opts),
     apps = { { appid = 701, files = 1 }, { appid = 703, files = 1 } },
     appids = { 228980, "701", { appid = 701 }, 703, id } }, function(ids)
       for _, candidate in ipairs(ids) do
         assert(candidate ~= 1493710 and candidate ~= 228980 and candidate ~= id,
           "known tools and shortcuts don't need Steam metadata")
       end
-      return { ["440"] = true, ["42"] = true, ["701"] = false }
+      return { ["440"] = true, ["42"] = true, ["900"] = true, ["901"] = true, ["701"] = false }
     end)
   for _, game in ipairs(listings.games) do by_id[game.appid] = game end
   assert(not by_id[1493710] and not by_id[228980] and not by_id[701] and not by_id[702])
@@ -51,8 +59,14 @@ local function run()
   assert(#listings.appids == 2 and listings.appids[1] == 703 and listings.appids[2] == id)
   local offline = cloudgames.filter_listings({ appids = { 1493710, 228980, 703, id } }, function() end)
   assert(#offline.appids == 2 and offline.appids[1] == 703 and offline.appids[2] == id)
-  assert(by_id[440].enabled and by_id[440].name == "Team Fortress 2")
-  assert(by_id[42].name == "Other disk")
+  assert(by_id[440].owned and not by_id[440].enabled and by_id[440].name == "Team Fortress 2",
+    "owned Steam game (even with DLC-only lua) defaults off")
+  assert(by_id[42].owned and not by_id[42].enabled and by_id[42].name == "Other disk",
+    "owned Steam game on second drive defaults off")
+  assert(not by_id[900].owned and by_id[900].enabled and by_id[900].name == "Added Lua Game",
+    "non-owned stplug-in game defaults on")
+  assert(not by_id[901].owned and by_id[901].enabled,
+    "non-owned luaappids.yaml game defaults on")
   assert(by_id[id].shortcut and not by_id[id].enabled and by_id[id].account == uid)
   assert(not by_id[id].launch_options, "no custom command is needed for sync")
   local art, account, appid = cloudgames.shortcut_artwork(root, uid, id)
@@ -66,10 +80,19 @@ local function run()
   local saved, err = cloudgames.set(sidecar, root, args)
   assert(not saved and err == "invalid_path")
   args.path = root .. "/my saves"
-  assert(cloudgames.set(sidecar, root, args).enabled)
-  assert(not cloudgames.set(sidecar, root, { appid = 440, enabled = false }).enabled)
+  assert(cloudgames.set(sidecar, root, args, sls_opts).enabled)
+  assert(cloudgames.set(sidecar, root, { appid = 440, enabled = true }, sls_opts).enabled,
+    "owned Steam game can opt in to CloudRedirect")
+  assert(not cloudgames.set(sidecar, root, { appid = 900, enabled = false }, sls_opts).enabled,
+    "non-owned Steam game can opt out of CloudRedirect")
   cfg = assert(cloudgames.read(sidecar))
-  assert(cfg.steam["440"] == false and cfg.shortcuts["77"][tostring(id)].enabled)
+  assert(cfg.steam["440"] == true and cfg.steam["900"] == false and cfg.shortcuts["77"][tostring(id)].enabled)
+  local updated_list = {}
+  for _, g in ipairs(cloudgames.list(cfg, root, sls_opts)) do updated_list[g.appid] = g end
+  assert(updated_list[440].owned and updated_list[440].enabled, "opted-in owned game shows enabled")
+  assert(not updated_list[900].owned and not updated_list[900].enabled, "opted-out added game shows disabled")
+  assert(not cloudgames.set(sidecar, root, { appid = 440, enabled = false }, sls_opts).enabled)
+  assert(assert(cloudgames.read(sidecar)).steam["440"] == nil, "turning owned game back off clears override")
   local revision = cfg.shortcuts["77"][tostring(id)].revision
   args.enabled = false
   assert(not cloudgames.set(sidecar, root, args).enabled)
@@ -142,7 +165,10 @@ local function run()
   cloudsettings.register(rp, root .. "/cr/config.json")
   local res = json.decode(rp.LumenCloudSetGame('{"appid":440,"enabled":true}'))
   assert(res.success and res.game.enabled)
-  assert(assert(cloudgames.read(sidecar)).steam["440"] == nil)
+  assert(assert(cloudgames.read(sidecar)).steam["440"] == true, "RPC opt-in persists explicit true for owned game")
+  local res_off = json.decode(rp.LumenCloudSetGame('{"appid":440,"enabled":false}'))
+  assert(res_off.success and not res_off.game.enabled)
+  assert(assert(cloudgames.read(sidecar)).steam["440"] == nil, "RPC opt-out clears override for owned game")
   put("cr/app-sync.json", "{broken")
   assert(not cloudgames.set(sidecar, root, { appid = 440, enabled = false }))
   assert(not json.decode(rp.LumenCloudApps()).success)

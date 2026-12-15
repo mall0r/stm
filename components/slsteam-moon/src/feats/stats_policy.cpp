@@ -61,3 +61,9 @@ extern "C" uint64_t slsteam_local_stats_epoch_v1(uint32_t app, uint32_t id,
 	try { return StatsPolicy::localEpoch(app, id, refresh == 1); }
 	catch (...) { return 0; } // No C++ exceptions may cross linker namespaces.
 }
+
+extern "C" uint32_t slsteam_has_native_license_v1(uint32_t app, uint32_t id) noexcept
+{
+	try { return (app && id && state.hasNativeLicense(id, app)) ? 1u : 0u; }
+	catch (...) { return 0u; } // No C++ exceptions may cross linker namespaces.
+}

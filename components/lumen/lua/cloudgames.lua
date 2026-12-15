@@ -34,6 +34,119 @@ local function directory(path)
   return dirs
 end
 
+-- Mirrors CloudRedirect's LuaDiscovery::TextUnlocksAppId: true when a live
+-- (non-commented) `addappid(<id>)` or `addappid(<id>, ...)` call unlocks its
+-- own app id. DLC-only scripts (e.g. for an owned base game) return false.
+local function lua_unlocks_appid(text, appid)
+  if type(text) ~= "string" then return false end
+  local target = tostring(appid)
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    local code = line:gsub("%-%-.*$", "")
+    local pos = 1
+    while true do
+      local s, e = code:find("addappid", pos, true)
+      if not s then break end
+      local prev = s > 1 and code:sub(s - 1, s - 1) or ""
+      if prev == "" or not prev:match("[%w_]") then
+        local rest = code:sub(e + 1)
+        local digits, sep = rest:match("^%s*%(%s*(%d+)%s*([%),])")
+        if digits == target and sep then return true end
+      end
+      pos = e + 1
+    end
+  end
+  return false
+end
+
+local function parse_yaml_additional_apps(text, require_cloud_enabled)
+  if type(text) ~= "string" or text == "" then return {} end
+  local disable_cloud = nil
+  local in_list = false
+  local out = {}
+  for raw in (text .. "\n"):gmatch("([^\n]*)\n") do
+    local line = raw:gsub("#.*$", ""):gsub("\r$", "")
+    local dc = line:match("^%s*DisableCloud%s*:%s*(%S+)")
+    if dc then
+      local low = dc:lower()
+      if low == "false" then disable_cloud = false
+      elseif low == "true" then disable_cloud = true end
+      in_list = false
+    elseif line:match("^%s*AdditionalApps%s*:") then
+      in_list = true
+      local inline = line:match("^%s*AdditionalApps%s*:%s*%[(.-)%]")
+      if inline then
+        for digits in inline:gmatch("(%d+)") do
+          local id = uint(digits, 1, 0xffffff)
+          if id then out[id] = true end
+        end
+        in_list = false
+      end
+    elseif in_list then
+      local item = line:match('^%s*%-%s*["\']?(%d+)["\']?%s*$')
+      if item then
+        local id = uint(item, 1, 0xffffff)
+        if id then out[id] = true end
+      elseif line:match("^%s*[%w_]+%s*:") then
+        in_list = false
+      end
+    end
+  end
+  if require_cloud_enabled and disable_cloud ~= false then return {} end
+  return out
+end
+
+local function default_sls_config_dirs()
+  local dirs = {}
+  local xdg = os.getenv("XDG_CONFIG_HOME")
+  local home = os.getenv("HOME")
+  if type(xdg) == "string" and xdg:sub(1, 1) == "/" then
+    dirs[#dirs + 1] = xdg:gsub("/+$", "") .. "/SLSsteam"
+  elseif type(home) == "string" and home:sub(1, 1) == "/" then
+    dirs[#dirs + 1] = home:gsub("/+$", "") .. "/.config/SLSsteam"
+  end
+  if type(home) == "string" and home:sub(1, 1) == "/" then
+    dirs[#dirs + 1] = home:gsub("/+$", "") .. "/.var/app/com.valvesoftware.Steam/.config/SLSsteam"
+  end
+  return dirs
+end
+
+-- Collect Steam AppIDs managed by SLSsteam (non-owned added games):
+--   1. <Steam>/config/stplug-in/<id>.lua that unlocks <id>
+--   2. ~/.config/SLSsteam/luaappids.yaml (AdditionalApps)
+--   3. ~/.config/SLSsteam/config.yaml (AdditionalApps when DisableCloud: false)
+local function sls_added_apps(root, opts)
+  local added = {}
+  if root then
+    local stplug = root .. "/config/stplug-in"
+    for _, entry in ipairs(directory(stplug)) do
+      local id = uint(entry:match("^(%d+)%.lua$"), 1, 0xffffff)
+      if id then
+        local text = read(stplug .. "/" .. entry, MAX_CONFIG)
+        if lua_unlocks_appid(text, id) then
+          added[id] = true
+        end
+      end
+    end
+  end
+  local dirs = (opts and opts.sls_config_dirs) or default_sls_config_dirs()
+  for _, dir in ipairs(dirs) do
+    local lua_text = read(dir .. "/luaappids.yaml", MAX_CONFIG)
+    for id in pairs(parse_yaml_additional_apps(lua_text, false)) do
+      added[id] = true
+    end
+  end
+  for _, dir in ipairs(dirs) do
+    local cfg_text = read(dir .. "/config.yaml", MAX_CONFIG)
+    if cfg_text then
+      for id in pairs(parse_yaml_additional_apps(cfg_text, true)) do
+        added[id] = true
+      end
+      break
+    end
+  end
+  return added
+end
+
 function games.read(path)
   if not path then return nil, "missing CloudRedirect config directory" end
   local text, err, code = read(path, MAX_CONFIG)
@@ -153,11 +266,15 @@ local function shortcut_game(cfg, account, id, entry)
     shortcut = true, enabled = item.enabled == true and path ~= "", path = path }
 end
 
-function games.list(cfg, root)
+function games.list(cfg, root, opts)
   local installed, registered, out = {}, {}, {}
+  local added = sls_added_apps(root, opts)
   for key in pairs(cfg.steam) do
     local id = uint(key, 1, 0xffffff)
     if id then installed[id], registered[id] = true, true end
+  end
+  for id in pairs(added) do
+    installed[id], registered[id] = installed[id] or true, true
   end
   if root then
     local paths = { [root] = true }
@@ -176,14 +293,18 @@ function games.list(cfg, root)
         end
       end
     end
-    for _, entry in ipairs(directory(root .. "/config/stplug-in")) do
-      local id = uint(entry:match("^(%d+)%.lua$"), 1, 0xffffff)
-      if id then installed[id], registered[id] = installed[id] or true, true end
-    end
   end
   for id, name in pairs(installed) do
+    local is_added = added[id] == true
+    local override = cfg.steam[tostring(id)]
+    local enabled
+    if type(override) == "boolean" then
+      enabled = override
+    else
+      enabled = is_added
+    end
     out[#out + 1] = { appid = id, name = type(name) == "string" and name or nil,
-      shortcut = false, enabled = cfg.steam[tostring(id)] ~= false,
+      shortcut = false, owned = not is_added, enabled = enabled,
       needs_game_type = not registered[id] or nil }
   end
   local owners = {}
@@ -284,7 +405,7 @@ function games.steam_preference(path, account, id, enabled)
   return item.steam_disabled ~= true
 end
 
-function games.set(path, root, req)
+function games.set(path, root, req, opts)
   local shortcut = req.shortcut == true
   local id = uint(req.appid, shortcut and 0x80000000 or 1, shortcut and 0xffffffff or 0xffffff)
   if not id or type(req.enabled) ~= "boolean" then return nil, "invalid_game" end
@@ -316,9 +437,17 @@ function games.set(path, root, req)
       steam_disabled = old.steam_disabled == true or nil }
     game = shortcut_game(cfg, account, id, entry)
   else
-    -- A missing override means enabled. Keep no redundant true records.
-    if req.enabled then cfg.steam[tostring(id)] = nil else cfg.steam[tostring(id)] = false end
-    game = { appid = id, shortcut = false, enabled = req.enabled }
+    local added = sls_added_apps(root, opts)
+    local is_added = added[id] == true
+    -- Owned games default off: store explicit true on opt-in, clear on off.
+    -- Added (SLSsteam) games store explicit true/false so an explicit opt-in
+    -- also survives if the user later owns a native license on Steam.
+    if not is_added and not req.enabled then
+      cfg.steam[tostring(id)] = nil
+    else
+      cfg.steam[tostring(id)] = req.enabled
+    end
+    game = { appid = id, shortcut = false, owned = not is_added, enabled = req.enabled }
   end
   local ok, why = write(path, cfg)
   if not ok then return nil, why end

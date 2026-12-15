@@ -7,11 +7,15 @@
 #include <cstdio>
 
 static uint64_t policy = 0;
+static bool nativeOwned = false;
 static bool changeDuringRead = false;
 static uint32_t account = 39734273;
 #ifdef STATS_TEST_WITH_BRIDGE
 extern "C" uint64_t slsteam_local_stats_epoch_v1(uint32_t app, uint32_t id, uint32_t) noexcept {
     return id == 39734273 && app == 12345 ? policy : 0;
+}
+extern "C" uint32_t slsteam_has_native_license_v1(uint32_t app, uint32_t id) noexcept {
+    return id == 39734273 && app == 12345 && nativeOwned ? 1u : 0u;
 }
 #endif
 
@@ -77,8 +81,16 @@ int main() {
     check(!StatsEligibility::FilterLastPlayed(times.Data()).empty(), "local playtime remains available");
     policy = 0;
     check(StatsEligibility::FilterLastPlayed(times.Data()).empty(), "queued playtime is removed after license changes");
+    check(!StatsEligibility::HasNativeLicense(12345), "native license query defaults false");
+    nativeOwned = true;
+    check(StatsEligibility::HasNativeLicense(12345), "native license bridge reports owned app");
+    check(!StatsEligibility::HasNativeLicense(99999), "native license bridge scopes to app");
+    account = 0;
+    check(!StatsEligibility::HasNativeLicense(12345), "unknown account reports no native license");
+    account = 39734273; nativeOwned = false;
 #else
     check(!StatsEligibility::Epoch(12345, true), "missing/old SLS bridge fails closed");
+    check(!StatsEligibility::HasNativeLicense(12345), "missing/old SLS bridge reports no native license");
 #endif
     return failures ? 1 : 0;
 }

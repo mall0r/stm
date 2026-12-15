@@ -15,6 +15,7 @@ namespace AuditBinding
 		PosixSpawn,
 		PosixSpawnp,
 		LocalStatsEpoch,
+		HasNativeLicense,
 		ShortcutMetadata,
 	};
 
@@ -30,6 +31,7 @@ namespace AuditBinding
 		{
 			case 's':
 				if (std::strcmp(name, "slsteam_local_stats_epoch_v1") == 0) return Symbol::LocalStatsEpoch;
+				if (std::strcmp(name, "slsteam_has_native_license_v1") == 0) return Symbol::HasNativeLicense;
 				if (std::strcmp(name, "slsteam_shortcut_metadata_v1") == 0) return Symbol::ShortcutMetadata;
 				return Symbol::None;
 			case 'e':

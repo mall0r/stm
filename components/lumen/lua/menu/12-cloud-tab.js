@@ -902,13 +902,13 @@
         onSaved(result.game);
       }).catch(function (err) {
         error.textContent = S.saveFail + (err.message === "invalid_path" ? S.gameInvalidPath : err.message);
-        (checkbox || control).checked = app.enabled !== false;
+        (checkbox || control).checked = app.enabled === true;
       }).finally(function () {
         (checkbox || control).disabled = false;
         if (path) path.disabled = save.disabled = false;
       });
     }
-    var toggle = cloudToggleRow(S.gameSync, "", app.enabled !== false, function (value, control) {
+    var toggle = cloudToggleRow(S.gameSync, "", app.enabled === true, function (value, control) {
       persist(value, control, value);
     });
     checkbox = toggle.querySelector && toggle.querySelector("input");
@@ -983,7 +983,10 @@
     nm.textContent = app.name || ("App " + app.appid);
     var sub = document.createElement("div");
     sub.className = "lumen-game-sub";
-    sub.textContent = (app.appid >= 0x80000000 ? S.gameNonSteam + " · " : "") + "ID: " + app.appid;
+    var kindLabel = app.appid >= 0x80000000
+      ? S.gameNonSteam
+      : (app.owned === true ? S.gameOwned : "");
+    sub.textContent = (kindLabel ? kindLabel + " \u00b7 " : "") + "ID: " + app.appid;
     if (app.statsKnown !== false) {
       sub.textContent += " \u2022 " + (app.files || 0) + " " + S.appsFiles
         + " \u2022 " + cloudFormatSize(app.size);

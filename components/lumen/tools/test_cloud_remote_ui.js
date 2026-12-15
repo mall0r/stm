@@ -206,7 +206,11 @@ async function testGameSettings() {
   context.window.Millennium = {
     async callServerMethod(_plugin, method, args) {
       if (method === "LumenCloudApps") return JSON.stringify({ success: true, apps: [],
-        accounts: [{ id: 7 }], games: [{ appid: 440, name: "TF2", enabled: true }, shortcut] });
+        accounts: [{ id: 7 }], games: [
+          { appid: 440, name: "TF2", owned: false, enabled: true },
+          { appid: 620, name: "Portal 2", owned: true, enabled: false },
+          shortcut,
+        ] });
       if (method === "LumenCloudShortcutArtwork") {
         eq(JSON.parse(args.json).appid, shortcut.appid, "asks for shortcut art only for the shortcut");
         return JSON.stringify({ art });
@@ -221,19 +225,25 @@ async function testGameSettings() {
   await context.window.__testCloudRenderAppsSection(body, S, { provider: "local" });
   const elements = (parent) => parent.children.flatMap((child) => [child, ...elements(child)]);
   const switches = elements(body).filter((e) => e.type === "checkbox");
-  eq(switches.length, 2, "games without backups still have toggles");
-  eq(switches[0].checked, true, "Steam toggle defaults on");
-  eq(switches[1].checked, false, "shortcut defaults off");
+  eq(switches.length, 3, "games without backups still have toggles");
+  eq(switches[0].checked, true, "non-owned Steam toggle defaults on");
+  eq(switches[1].checked, false, "owned Steam toggle defaults off");
+  eq(body.textContent.includes(S.gameOwned), true, "owned Steam game shows account label");
+  eq(switches[2].checked, false, "shortcut defaults off");
   switches[0].checked = false;
   switches[0].events.change();
   eq(requests[0].appid, 440, "Steam toggle sends the correct app ID");
   eq(requests[0].enabled, false, "Steam toggle sends the disabled choice");
-  const savePath = elements(body).find((e) => e.placeholder === S.gamePathPlaceholder);
-  savePath.value = "/mnt/game/saves";
   switches[1].checked = true;
   switches[1].events.change();
-  eq(requests[1].account, 7, "shortcut set is scoped to its Steam account");
-  eq(requests[1].path, savePath.value, "enabling a shortcut stores the manual path");
+  eq(requests[1].appid, 620, "owned Steam toggle sends the correct app ID");
+  eq(requests[1].enabled, true, "owned Steam toggle allows opting in to CloudRedirect");
+  const savePath = elements(body).find((e) => e.placeholder === S.gamePathPlaceholder);
+  savePath.value = "/mnt/game/saves";
+  switches[2].checked = true;
+  switches[2].events.change();
+  eq(requests[2].account, 7, "shortcut set is scoped to its Steam account");
+  eq(requests[2].path, savePath.value, "enabling a shortcut stores the manual path");
   await new Promise((resolve) => setImmediate(resolve));
   eq(body.textContent.includes(S.gameNativeCloudHint), true, "enabled shortcuts do not imply native availability");
   eq(elements(body).some((e) => e.className === "lumen-cap" && e.src === art), true,

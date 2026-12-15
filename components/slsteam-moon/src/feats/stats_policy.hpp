@@ -132,3 +132,8 @@ uint64_t localEpoch(uint32_t app, uint32_t account, bool refresh = false);
 // CloudRedirect stays on the official stats path.
 extern "C" uint64_t slsteam_local_stats_epoch_v1(uint32_t app, uint32_t account,
                                                 uint32_t refresh) noexcept;
+// Read-only native license bridge for CloudRedirect. Returns 1 when Steam has
+// observed a real native license (package > 0 or account package list) for app
+// under account, 0 otherwise. Thread-safe and never calls into Steam.
+extern "C" uint32_t slsteam_has_native_license_v1(uint32_t app,
+                                                  uint32_t account) noexcept;

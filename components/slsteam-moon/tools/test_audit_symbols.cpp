@@ -36,6 +36,7 @@ int main()
 		{"posix_spawn", Symbol::PosixSpawn},
 		{"posix_spawnp", Symbol::PosixSpawnp},
 		{"slsteam_local_stats_epoch_v1", Symbol::LocalStatsEpoch},
+		{"slsteam_has_native_license_v1", Symbol::HasNativeLicense},
 		{"slsteam_shortcut_metadata_v1", Symbol::ShortcutMetadata},
 	};
 
@@ -56,6 +57,8 @@ int main()
 		"eexecv",
 		"slsteam_local_stats_epoch_v2",
 		"slsteam_local_stats_epoch_v1_extra",
+		"slsteam_has_native_license_v2",
+		"slsteam_has_native_license_v1_extra",
 		"slsteam_shortcut_metadata_v2",
 		"slsteam_shortcut_metadata_v1_extra",
 	};

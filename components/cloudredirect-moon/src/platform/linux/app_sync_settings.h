@@ -24,10 +24,29 @@ inline Json::Value Read() {
     return Json::ParseStrict(text, settings) ? std::move(settings) : Json::Value{};
 }
 
-inline bool SteamEnabled(uint32_t appId) {
+enum class SteamOverride { Default, Enabled, Disabled };
+
+inline SteamOverride SteamSetting(uint32_t appId) {
     const auto settings = Read();
     const auto& entry = settings["steam"][std::to_string(appId)];
-    return entry.type != Json::Type::Bool || entry.boolean();
+    if (entry.type != Json::Type::Bool) return SteamOverride::Default;
+    return entry.boolean() ? SteamOverride::Enabled : SteamOverride::Disabled;
+}
+
+inline bool SteamEnabled(uint32_t appId, bool defaultEnabled = true) {
+    const auto setting = SteamSetting(appId);
+    if (setting == SteamOverride::Enabled) return true;
+    if (setting == SteamOverride::Disabled) return false;
+    return defaultEnabled;
+}
+
+// Owned Steam games (not in SLSsteam's managed namespace, or carrying a real
+// native Steam license even if a stplug-in script exists) stay on Steam Cloud
+// by default unless explicitly opted in via app-sync.json["steam"][appId]=true.
+// Non-owned SLSsteam games default to CloudRedirect unless explicitly disabled.
+inline bool ShouldRedirectSteamCloud(uint32_t appId, bool isNamespaceApp, bool hasNativeLicense) {
+    if (!appId || (appId & 0x80000000u)) return false;
+    return SteamEnabled(appId, isNamespaceApp && !hasNativeLicense);
 }
 
 enum class Purpose { Sync, Properties };

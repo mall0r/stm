@@ -6,6 +6,8 @@
 // fallback via la_symbind32. Old/missing SLSsteam => official passthrough.
 extern "C" __attribute__((weak, visibility("default")))
 uint64_t slsteam_local_stats_epoch_v1(uint32_t, uint32_t, uint32_t) noexcept { return 0; }
+extern "C" __attribute__((weak, visibility("default")))
+uint32_t slsteam_has_native_license_v1(uint32_t, uint32_t) noexcept { return 0; }
 
 namespace StatsEligibility {
 uint64_t Epoch(uint32_t appId, bool refresh) {
@@ -18,6 +20,16 @@ uint64_t Epoch(uint32_t appId, bool refresh) {
     return query ? query(appId, account, refresh ? 1 : 0) : 0;
 }
 bool IsLocalApp(uint32_t appId) { return Epoch(appId) != 0; }
+
+bool HasNativeLicense(uint32_t appId) {
+    if (!appId) return false;
+    const auto account = CloudIntercept::GetAccountId();
+    if (!account) return false;
+    using Query = uint32_t (*)(uint32_t, uint32_t);
+    static const auto query = reinterpret_cast<Query>(
+        dlsym(RTLD_DEFAULT, "slsteam_has_native_license_v1"));
+    return query && query(appId, account) != 0;
+}
 
 uint64_t RequestEpoch(const std::vector<PB::Field>& fields, bool legacy, uint32_t& appId) {
     appId = 0;

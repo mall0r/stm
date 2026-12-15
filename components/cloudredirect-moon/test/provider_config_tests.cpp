@@ -172,11 +172,23 @@ int main() {
         const auto config = xdg + "/CloudRedirect";
         std::filesystem::create_directories(config);
         CHECK(AppSyncSettings::SteamEnabled(440), "Steam defaults to its existing CloudRedirect behavior");
+        CHECK(!AppSyncSettings::ShouldRedirectSteamCloud(440, false, false),
+              "owned Steam games (not in namespace) default off");
+        CHECK(!AppSyncSettings::ShouldRedirectSteamCloud(440, true, true),
+              "owned Steam games with a native license default off even if in namespace");
+        CHECK(AppSyncSettings::ShouldRedirectSteamCloud(441, true, false),
+              "non-owned namespace Steam games default on");
         CHECK(AppSyncSettings::ShortcutSavePath(77, 0xf0000001).empty(), "shortcuts default off");
         std::ofstream(config + "/app-sync.json") <<
-            R"({"steam":{"440":false},"shortcuts":{"77":{"4026531841":{"enabled":true,"path":"/games/my saves"}}}})";
+            R"({"steam":{"440":false,"620":true,"621":true},"shortcuts":{"77":{"4026531841":{"enabled":true,"path":"/games/my saves"}}}})";
         CHECK(!AppSyncSettings::SteamEnabled(440) && AppSyncSettings::SteamEnabled(441),
               "disabling a Steam game does not disable other games");
+        CHECK(!AppSyncSettings::ShouldRedirectSteamCloud(440, true, false),
+              "explicitly disabling a non-owned game turns CloudRedirect off");
+        CHECK(AppSyncSettings::ShouldRedirectSteamCloud(620, false, false),
+              "explicitly enabling an owned Steam game redirects it to CloudRedirect");
+        CHECK(AppSyncSettings::ShouldRedirectSteamCloud(621, true, true),
+              "explicitly enabling a natively licensed namespace game redirects it to CloudRedirect");
         CHECK(AppSyncSettings::ShortcutSavePath(77, 0xf0000001) == "/games/my saves",
               "the shortcut keeps its manually selected path");
         CHECK(AppSyncSettings::ShortcutSavePath(78, 0xf0000001).empty(), "shortcuts are scoped to the account");

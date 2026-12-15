@@ -869,6 +869,7 @@ namespace
 			case AuditBinding::Symbol::PosixSpawn: return "posix_spawn";
 			case AuditBinding::Symbol::PosixSpawnp: return "posix_spawnp";
 			case AuditBinding::Symbol::LocalStatsEpoch: return "slsteam_local_stats_epoch_v1";
+			case AuditBinding::Symbol::HasNativeLicense: return "slsteam_has_native_license_v1";
 			case AuditBinding::Symbol::ShortcutMetadata: return "slsteam_shortcut_metadata_v1";
 			default: return "<unknown>";
 		}
@@ -1037,8 +1038,9 @@ static uintptr_t symbind(uintptr_t value, uintptr_t* refcook, uintptr_t* defcook
 	const AuditBinding::Symbol symbol = AuditBinding::classify(symname);
 	if (symbol == AuditBinding::Symbol::None)
 		return value;
-	// Outside the client only the stats bridge stays bound.
+	// Outside the client only the stats/license bridges stay bound.
 	if (symbol != AuditBinding::Symbol::LocalStatsEpoch
+	    && symbol != AuditBinding::Symbol::HasNativeLicense
 	    && g_auditInactive.load(std::memory_order_acquire))
 		return value;
 
@@ -1048,6 +1050,8 @@ static uintptr_t symbind(uintptr_t value, uintptr_t* refcook, uintptr_t* defcook
 	{
 		case AuditBinding::Symbol::LocalStatsEpoch:
 			return reinterpret_cast<uintptr_t>(&slsteam_local_stats_epoch_v1);
+		case AuditBinding::Symbol::HasNativeLicense:
+			return reinterpret_cast<uintptr_t>(&slsteam_has_native_license_v1);
 		case AuditBinding::Symbol::ShortcutMetadata:
 			if (!AuditBinding::hasSuffix(auditObjectName(defcook), "/cloud_redirect.so")) return orig;
 			return reinterpret_cast<uintptr_t>(&NativeShortcutMetadata::slsteam_shortcut_metadata_v1);
