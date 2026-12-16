@@ -4,6 +4,8 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#include "shortcut_save_key.h"
+#include <cmath>
 
 #include <filesystem>
 #include <fstream>
@@ -591,8 +593,7 @@ static std::string ManifestSnapshotFilename(uint32_t accountId, uint32_t appId,
         "manifest." + std::to_string(cn) + ".cloudredirect";
 }
 
-static Manifest LoadManifestSnapshotInternal(uint32_t accountId, uint32_t appId,
-                                              uint64_t cn) {
+static std::string ReadManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn) {
     std::string path = ManifestSnapshotFilename(accountId, appId, cn);
     std::ifstream f(FileUtil::Utf8ToPath(path), std::ios::binary);
     if (!f) return {};
@@ -603,10 +604,34 @@ static Manifest LoadManifestSnapshotInternal(uint32_t accountId, uint32_t appId,
     f.seekg(0);
     std::string json(static_cast<size_t>(sz), '\0');
     f.read(json.data(), sz);
-    auto bytesRead = f.gcount();
-    if (bytesRead != static_cast<std::streamsize>(sz))
-        json.resize(static_cast<size_t>(bytesRead));
-    return ParseManifestJson(json);
+    if (!f || f.gcount() != static_cast<std::streamsize>(sz)) return {};
+    return json;
+}
+
+// A partially parsed recovery manifest is not evidence for deleting provider data.
+bool LoadShortcutSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn, Manifest& out) {
+    const auto path = FileUtil::Utf8ToPath(ManifestSnapshotFilename(accountId, appId, cn));
+    std::error_code ec;
+    Json::Value root;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) || ec ||
+        !Json::ParseStrict(ReadManifestSnapshot(accountId, appId, cn), root) ||
+        root.type != Json::Type::Object || root.size() > 100000) return false;
+    Manifest snapshot;
+    for (const auto& [name, entry] : root.objVal) {
+        const auto rel = ShortcutSaveKey::Relative(accountId, appId, name);
+        const auto& sha = entry["sha"].str();
+        const auto number = [](const Json::Value& v, double max) {
+            return v.type == Json::Type::Number && v.number() >= 0 && v.number() <= max &&
+                   std::trunc(v.number()) == v.number();
+        };
+        if (rel.empty() || CloudIntercept::IsReservedBlobFilename(rel) || sha.size() != 40 ||
+            sha.find_first_not_of("0123456789abcdef") != sha.npos || !number(entry["size"], UINT32_MAX) ||
+            !number(entry["ts"], 9007199254740991.0)) return false;
+        snapshot.emplace(name, ManifestEntry{HexToSha(sha), static_cast<uint64_t>(entry["ts"].integer()),
+                                            static_cast<uint64_t>(entry["size"].integer())});
+    }
+    out = std::move(snapshot);
+    return true;
 }
 
 static void PruneOldManifestSnapshots(uint32_t accountId, uint32_t appId,
@@ -621,11 +646,14 @@ static void PruneOldManifestSnapshots(uint32_t accountId, uint32_t appId,
 }
 
 void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn) {
-    Manifest manifest = LoadLocalManifest(accountId, appId);
+    SaveManifestSnapshot(accountId, appId, cn, LoadLocalManifest(accountId, appId));
+}
+
+void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn, const Manifest& manifest) {
     std::string json = ManifestToJson(manifest);
     std::string path = ManifestSnapshotFilename(accountId, appId, cn);
     if (FileUtil::AtomicWriteText(path, json)) {
-        PruneOldManifestSnapshots(accountId, appId, cn, 100);
+        PruneOldManifestSnapshots(accountId, appId, cn, kManifestSnapshotRetention);
     } else {
         LOG("[ManifestStore] SaveManifestSnapshot app %u CN=%llu: write failed, skipping prune",
             appId, (unsigned long long)cn);
@@ -652,7 +680,7 @@ ManifestDelta ComputeManifestDelta(uint32_t accountId, uint32_t appId,
 
     bool snapshotExists = ManifestSnapshotExists(accountId, appId, clientCN);
     Manifest baseline = snapshotExists
-        ? LoadManifestSnapshotInternal(accountId, appId, clientCN)
+        ? ParseManifestJson(ReadManifestSnapshot(accountId, appId, clientCN))
         : Manifest{};
     // Treat corrupt snapshot as missing; empty "{}" is valid.
     if (snapshotExists && baseline.empty()) {

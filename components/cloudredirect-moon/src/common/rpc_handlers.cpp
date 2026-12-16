@@ -20,6 +20,9 @@
 #include "log.h"
 #include "json.h"
 #include "shortcut_save_key.h"
+#ifdef __linux__
+#include "shortcut_reconcile.h"
+#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
@@ -48,16 +51,32 @@ namespace CloudIntercept {
 // advertised version so a concurrent publisher cannot change those bytes.
 struct ShortcutDownloads {
     ShortcutAccess::Grant grant;
+    uint64_t request;
     std::unordered_map<std::string, CloudStorage::FileEntry> files;
 };
 static std::mutex g_downloadMutex;
+static uint64_t g_downloadRequest = 0;
 static std::unordered_map<uint64_t, ShortcutDownloads> g_shortcutDownloads;
+
+bool ShortcutDownloadMatches(uint32_t accountId, uint32_t appId, const std::string& name,
+                             const std::string& sha) {
+    const auto grant = ShortcutAccess::Capture(accountId, appId);
+    if (!ShortcutAccess::Valid(grant)) return false;
+    std::lock_guard lock(g_downloadMutex);
+    const auto view = g_shortcutDownloads.find(MakeAppAccountKey(accountId, appId));
+    if (view == g_shortcutDownloads.end() || view->second.grant != grant) return false;
+    const auto file = view->second.files.find(name);
+    return file != view->second.files.end() && CloudStorage::ShaToHex(file->second.sha) == sha;
+}
 #endif
 
 static std::mutex g_conflictMutex;
 static std::unordered_set<uint32_t> g_conflictKeepLocal;
 
 void RecordConflictResolution(uint32_t appId, bool choseLocal) {
+#ifdef __linux__
+    if (ShortcutSaveKey::IsShortcut(appId)) ShortcutReconcile::Forget(appId);
+#endif
     std::lock_guard<std::mutex> lock(g_conflictMutex);
     if (choseLocal) {
         g_conflictKeepLocal.insert(appId);
@@ -673,9 +692,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     const auto shortcutPath = ShortcutAccess::GetSteamPath(accountId, appId);
     if (shortcut && !shortcutPath) return {PB::Writer(), kEResultFail};
 #ifdef __linux__
+    uint64_t downloadRequest = 0;
     if (shortcut) {
+        // Invalidate earlier links without holding a lock across the live fetch.
         std::lock_guard lock(g_downloadMutex);
-        g_shortcutDownloads.erase(appKey);
+        downloadRequest = ++g_downloadRequest;
+        g_shortcutDownloads.insert_or_assign(appKey, ShortcutDownloads{
+            ShortcutAccess::Capture(accountId, appId), downloadRequest, {}});
     }
 #endif
     if (shortcut && !CloudStorage::IsCloudActive()) return RpcResult(PB::Writer(), kEResultFail);
@@ -766,6 +789,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             cloudCN = state.cn;
             appBuildIdHwm = state.appBuildId;
             for (const auto& [name, fe] : state.files) {
+                if (shortcut && fe.persistState != 0) continue;
                 CloudStorage::ManifestEntry me;
                 me.sha = fe.sha;
                 me.timestamp = fe.timestamp;
@@ -1325,11 +1349,15 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     body.WriteVarint(6, appBuildIdHwm);
 
 #ifdef __linux__
-    if (shortcut && !cloudFileEntries.empty()) {
+    if (shortcut) {
         const auto grant = ShortcutAccess::Capture(accountId, appId);
         if (!ShortcutAccess::Valid(grant)) return {PB::Writer(), kEResultFail};
         std::lock_guard lock(g_downloadMutex);
-        g_shortcutDownloads.insert_or_assign(appKey, ShortcutDownloads{grant, std::move(cloudFileEntries)});
+        const auto view = g_shortcutDownloads.find(appKey);
+        // A newer changelist or commit superseded this response during I/O.
+        if (view == g_shortcutDownloads.end() || view->second.request != downloadRequest || view->second.grant != grant)
+            return {PB::Writer(), kEResultFail};
+        if (!responseIsDelta) view->second.files = std::move(cloudFileEntries);
     }
 #endif
     LOG("[NS-CL] Response: %zu files, %zu prefixes, CN=%llu",
@@ -1359,6 +1387,9 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
 // Also pre-restores cloud files to game folders so Steam's sync finds them on disk.
 RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBody) {
     LOG("[NS] SignalAppLaunchIntent app=%u", appId);
+#ifdef __linux__
+    if (ShortcutSaveKey::IsShortcut(appId)) ShortcutReconcile::Forget(appId);
+#endif
 
     uint32_t accountId = 0;
     if (!RequireAccountId("SignalAppLaunchIntent", appId, accountId)) {
@@ -1482,6 +1513,10 @@ RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBo
     auto pending = PendingOpsJournal::RecordLaunchIntent(
         accountId, appId, currentSession, ignorePendingOperations);
 
+#ifdef __linux__
+    if (shortcut && !ignorePendingOperations && pending.empty() && !BatchTracker_ActiveId(accountId, appId))
+        ShortcutReconcile::ObserveLaunch(accountId, appId, stateResult.state);
+#endif
     // Launch intent clears pending-upload state.
     if (!shortcut) PendingOpsJournal::ClearUploadPending(accountId, appId);
 
@@ -1609,6 +1644,7 @@ void HandleShortcutExitSync(uint32_t accountId, uint32_t appId, const std::vecto
     const auto clientId = client ? client->varintVal : 0;
     const auto session = PendingOpsJournal::LoadCurrentSession(accountId, appId);
     if (session && session->clientId && session->clientId != clientId) return;
+    ShortcutReconcile::Forget(appId);
     const bool pending = PendingOpsJournal::HasPendingUpload(accountId, appId) ||
                          BatchTracker_ActiveId(accountId, appId) != 0;
     PendingOpsJournal::RecordExitSyncState(accountId, appId, !pending && completed && completed->varintVal,
@@ -1653,6 +1689,8 @@ static RpcResult BeginShortcutBatch(uint32_t account, uint32_t app, uint64_t id,
     batch.assignedCN = cn + 1;
     batch.shortcutBase = std::make_shared<CloudStorage::StateFetchResult>(std::move(base));
     const auto grant = batch.grant;
+    if (BatchTracker_UsesShortcutSlot(account, cloudApp) || !PendingOpsJournal::LoadPending(account, app).empty())
+        ShortcutReconcile::Forget(app);
     PendingOpsJournal::RecordUploadBatchStart(account, app);
     BatchTracker_BeginShortcut(std::move(batch));
     if (!ShortcutAccess::Valid(grant)) {
@@ -2175,18 +2213,34 @@ static bool CommitShortcutBatch(const UploadBatchState& batch) {
     }
     state.cn = batch.assignedCN;
     state.appBuildId = batch.appBuildId;
-    if (!CloudStorage::VerifyShortcutCache(batch) ||
-        !CloudStorage::PublishCloudState(account, app, state, false, batch.shortcutBase.get()) ||
+    if (!CloudStorage::VerifyShortcutCache(batch)) return false;
+    const auto missing = ShortcutReconcile::Missing(batch, state);
+    for (const auto& name : missing) state.files.erase(name);
+    if (!CloudStorage::PublishCloudState(account, app, state, false, batch.shortcutBase.get()) ||
         !ShortcutAccess::Valid(grant)) return false;
 
-    CloudStorage::Manifest manifest;
-    for (const auto& [name, file] : state.files)
-        manifest.emplace(name, CloudStorage::ManifestEntry{file.sha, file.timestamp, file.size});
+    {
+        std::lock_guard lock(g_downloadMutex);
+        std::erase_if(g_shortcutDownloads, [&](const auto& view) {
+            return view.second.grant.account == account && view.second.grant.CloudApp() == cloudApp;
+        });
+    }
+    const auto manifest = CloudStorage::ActiveShortcutManifest(state);
+    // A second PC may have downloaded the base via Steam, without a local
+    // snapshot. Keep the exact verified pre-commit manifest for cleanup retries.
+    const auto& base = batch.shortcutBase->state;
+    if (base.cn && (!batch.deletes.empty() || !missing.empty()))
+        CloudStorage::SaveManifestSnapshot(account, cloudApp, base.cn, CloudStorage::ActiveShortcutManifest(base));
     for (const auto& name : batch.deletes) {
         if (!ShortcutAccess::Valid(grant) || !CloudStorage::DeleteBlobStaged(account, cloudApp, name)) return false;
     }
+    for (const auto& name : missing) {
+        const auto cached = LocalStorage::GetFileEntry(account, cloudApp, name);
+        if (cached && cached->sha == base.files.at(name).sha && ShortcutAccess::Valid(grant))
+            CloudStorage::DeleteBlobStaged(account, cloudApp, name);
+    }
     if (!ShortcutAccess::Valid(grant) || !CloudStorage::SaveManifestLocal(account, cloudApp, manifest)) return false;
-    CloudStorage::SaveManifestSnapshot(account, cloudApp, state.cn);
+    CloudStorage::SaveManifestSnapshot(account, cloudApp, state.cn, manifest);
     if (!CloudStorage::ManifestSnapshotExists(account, cloudApp, state.cn) || !ShortcutAccess::Valid(grant)) return false;
     LocalStorage::SetChangeNumber(account, cloudApp, state.cn);
     return LocalStorage::GetChangeNumber(account, cloudApp) == state.cn && ShortcutAccess::Valid(grant);
@@ -2221,8 +2275,11 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
             LOG("[NS] Shortcut commit threw for app=%u batch=%llu", appId, batch.batchId);
         }
         if (!ShortcutAccess::Valid(batch.grant)) return {PB::Writer(), kEResultFail};
-        if (ok) PendingOpsJournal::RecordUploadBatchEnd(account, appId);
-        else PendingOpsJournal::RecordUploadBatchInterrupted(account, appId);
+        if (ok) {
+            PendingOpsJournal::RecordUploadBatchEnd(account, appId);
+            if (!batch.shortcutBase->state.hasActiveSession())
+                CloudStorage::ScheduleShortcutCleanup(account, appId, batch.assignedCN);
+        } else PendingOpsJournal::RecordUploadBatchInterrupted(account, appId);
         LOG("[NS] CompleteBatch shortcut app=%u batch=%llu ok=%d", appId, batch.batchId, ok);
         return {PB::Writer(), ok && ShortcutAccess::Valid(batch.grant) ? kEResultOK : kEResultFail};
     }

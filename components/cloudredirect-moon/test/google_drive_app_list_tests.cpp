@@ -3,6 +3,7 @@
 #include "json.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,13 +41,16 @@ public:
     HttpResp Request(const char* method, const char*, const std::string& path,
                      const std::string& body, const std::vector<std::string>&) override {
         if (handle) return handle(method, path, body);
-        if (allowUpload && std::strcmp(method, "POST") == 0) {
+        if (allowTrash && std::strcmp(method, "PATCH") == 0) {
+            CHECK(path.starts_with("/drive/v3/files/") && path.ends_with("?fields=id,trashed") &&
+                  body == R"({"trashed":true})", "retirement only moves an exact Drive ID to trash");
+        } else if (allowUpload && std::strcmp(method, "POST") == 0) {
             CHECK(path.starts_with("/upload/drive/v3/files?uploadType=multipart"), "only CAS uploads expected");
             ++uploads;
         } else {
             CHECK(std::strcmp(method, "GET") == 0, "catalog requests must be read-only");
-            CHECK(path.starts_with("/drive/v3/files?") || path == "/drive/v3/files/state?alt=media",
-                  "only lists Drive folders or fetches the synthetic state");
+            CHECK(path.starts_with("/drive/v3/files?") || path == "/drive/v3/files/root?fields=id" ||
+                  path == "/drive/v3/files/state?alt=media", "only reads Drive metadata or the synthetic state");
         }
         size_t next = urls.size();
         urls.push_back(path);
@@ -68,7 +72,7 @@ public:
     }
 
     std::function<HttpResp(const char*, const std::string&, const std::string&)> handle, handleUrl;
-    bool allowUpload = false;
+    bool allowUpload = false, allowTrash = false;
     int uploads = 0;
     std::vector<std::string> urls;
 
@@ -266,6 +270,15 @@ static void TestStateReads() {
     }
 }
 
+static std::string DriveEntry(std::string id, std::string name, std::string parent, bool dir = true) {
+    return "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"parents\":[\"" + parent +
+        "\"],\"mimeType\":\"" + (dir ? "application/vnd.google-apps.folder\"}" : "application/octet-stream\",\"size\":\"3\"}");
+}
+
+static HttpResp DrivePage(const std::string& items, const std::string& next = {}) {
+    return HttpResp{200, "{\"files\":[" + items + "]" + (next.empty() ? "" : ",\"nextPageToken\":\"" + next + "\"") + "}"};
+}
+
 static void TestShortcutBlobs() {
     const std::string prefix = "77/4026531841/blobs/";
     const std::string alias = ".stm-shortcut-cloud/77/4026531841/";
@@ -273,33 +286,28 @@ static void TestShortcutBlobs() {
     const auto folder = [](const std::string& id) {
         return HttpResp{200, "{\"files\":[{\"id\":\"" + id + "\"}]}"};
     };
-    const auto entry = [](std::string id, std::string name, std::string parent, bool dir = true) {
-        return "{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"parents\":[\"" + parent +
-            "\"],\"mimeType\":\"" + (dir ? "application/vnd.google-apps.folder\"}" : "application/octet-stream\",\"size\":\"3\"}");
-    };
-    const auto page = [](const std::string& items) { return HttpResp{200, "{\"files\":[" + items + "]}"}; };
-    const auto root = entry("alias", ".stm-shortcut-cloud", "blobs");
-    const auto uid = entry("uid", "77", "alias");
-    const auto game = entry("game", "4026531841", "uid");
+    const auto root = DriveEntry("alias", ".stm-shortcut-cloud", "blobs");
+    const auto uid = DriveEntry("uid", "77", "alias");
+    const auto game = DriveEntry("game", "4026531841", "uid");
     std::string profiles, files, leaves;
     for (int i = 0; i < 5; ++i) {
         const auto profile = "profile" + std::to_string(i);
         if (i) profiles += ',';
-        profiles += entry(profile, profile, "game");
+        profiles += DriveEntry(profile, profile, "game");
         for (int j = 0; j < 4; ++j) {
             const auto file = "file" + std::to_string(i * 4 + j);
             if (i || j) { files += ','; leaves += ','; }
-            files += entry(file, std::to_string(j), profile);
-            leaves += entry("blob" + file, sha, file, false);
+            files += DriveEntry(file, std::to_string(j), profile);
+            leaves += DriveEntry("blob" + file, sha, file, false);
         }
     }
     const auto tree = root + ',' + uid + ',' + game + ',' + profiles + ',' + files + ',' + leaves;
     DriveTestProvider drive({folder("root"), folder("account"), folder("app"), folder("blobs"),
-        page(root), page(uid), page(game), page(profiles), page(files), page(leaves),
-        folder("blobs"), page(tree), folder("blobs"), page(files + ',' + leaves),
-        folder("blobs"), page(entry("bad", sha, "unrelated", false)),
-        folder("existing"), page(""), HttpResp{201, R"({"id":"new"})"},
-        page(""), HttpResp{403, R"({"error":{"errors":[{"reason":"userRateLimitExceeded"}]}})"}});
+        DrivePage(root), DrivePage(uid), DrivePage(game), DrivePage(profiles), DrivePage(files), DrivePage(leaves),
+        folder("blobs"), DrivePage(tree), folder("blobs"), DrivePage(files + ',' + leaves),
+        folder("blobs"), DrivePage(DriveEntry("bad", sha, "unrelated", false)),
+        folder("existing"), DrivePage(""), HttpResp{201, R"({"id":"new"})"},
+        DrivePage(""), HttpResp{403, R"({"error":{"errors":[{"reason":"userRateLimitExceeded"}]}})"}});
     std::vector<ICloudProvider::FileInfo> result;
     bool complete = false;
     const auto verify = [&] {
@@ -390,6 +398,114 @@ static void TestShortcutCandidateListing() {
           "an error in a required branch cannot authorize publication");
 }
 
+static void TestShortcutRetirement() {
+    using File = ICloudProvider::FileInfo;
+    constexpr uint32_t app = 2147484000u;
+    const std::string prefix = "42/2147484000/blobs/", sha(40, 'a');
+    const File compact{prefix + "v81/x.dat/" + sha, 3};
+    const File legacy{prefix + ".stm-shortcut-cloud/42/2147484000/v81/x.dat/" + sha, 3};
+    const File direct{prefix + "x.dat/" + sha, 3};
+    const auto myDrive = HttpResp{200, R"({"id":"my-drive"})"};
+    const auto root = DriveEntry("cloud", "CloudRedirect", "my-drive");
+    const auto version = DriveEntry("version", "v81", "blobs");
+    const auto slot = DriveEntry("slot", "x.dat", "version");
+    const auto top = DriveEntry("slot", "x.dat", "blobs");
+    const auto leaf = DriveEntry("old", sha, "slot", false);
+    const auto twoSlots = DrivePage(top + ',' + DriveEntry("y", "y.dat", "blobs"));
+    const auto twoLeaves = DrivePage(leaf + ',' + DriveEntry("second", sha, "y", false));
+    const auto script = [&](const std::vector<HttpResp>& pages) {
+        std::vector<HttpResp> responses{myDrive, DrivePage(root), DrivePage(DriveEntry("account", "42", "cloud")),
+            DrivePage(DriveEntry("app", "2147484000", "account")), DrivePage(DriveEntry("blobs", "blobs", "app"))};
+        responses.insert(responses.end(), pages.begin(), pages.end());
+        return responses;
+    };
+    const auto trashed = [](const std::string& id) {
+        return HttpResp{200, "{\"id\":\"" + id + "\",\"trashed\":true}"};
+    };
+    {
+        const auto state = DrivePage(DriveEntry("state", "state.cloudredirect", "app", false));
+        const HttpResp current{200, "ok"};
+        DriveTestProvider drive(script({
+            DrivePage(version + ',' + DriveEntry("alias", ".stm-shortcut-cloud", "blobs") + ',' +
+                      DriveEntry("newer", "v82", "blobs")),
+            DrivePage(slot + ',' + DriveEntry("uid", "42", "alias")),
+            DrivePage(leaf + ',' + DriveEntry("game", "2147484000", "uid"), "more"),
+            DrivePage(DriveEntry("backup", "x.dat.bak", "slot", false) + ',' + DriveEntry("other", "notes", "slot") + ',' +
+                      DriveEntry("active", std::string(40, 'b'), "slot", false)),
+            DrivePage(DriveEntry("v", "v81", "game")), DrivePage(DriveEntry("x", "x.dat", "v")),
+            DrivePage(DriveEntry("old-legacy", sha, "x", false)),
+            state, current, trashed("alias"), state, current, trashed("old")}));
+        drive.Transport().allowTrash = true;
+        const auto authorized = [&] {
+            std::vector<uint8_t> bytes;
+            return drive.ReadAppState("42/2147484000/state.cloudredirect", bytes) == ICloudProvider::StateRead::Downloaded;
+        };
+        const auto& urls = drive.Urls();
+        CHECK(drive.RetireShortcutBlobs(42, app, {compact, legacy}, authorized) && urls.size() == 18 &&
+              urls[1].find(HttpUtil::UrlEncode("'my-drive' in parents")) != std::string::npos &&
+              urls[8].find("pageToken=more") != std::string::npos &&
+              urls[14] == "/drive/v3/files/alias?fields=id,trashed" && urls[17] == "/drive/v3/files/old?fields=id,trashed",
+              "recheck state before each PATCH; collapse the verified legacy tree but keep unknown siblings on page two");
+        for (const auto& url : urls) {
+            if (!url.starts_with("/drive/v3/files?q=")) continue;
+            CHECK(url.find(HttpUtil::UrlEncode("trashed=false")) != url.npos &&
+                  url.find(HttpUtil::UrlEncode("mimeType=")) == url.npos &&
+                  url.find(HttpUtil::UrlEncode("'newer' in parents")) == url.npos,
+                  "look for all live child types without descending into unrelated versions");
+        }
+    }
+    {
+        auto responses = script({DrivePage(version), DrivePage(slot), DrivePage(leaf)});
+        responses.erase(responses.begin()); // ordinary listing uses the root alias
+        const auto retry = script({DrivePage(version + ',' + slot), trashed("version")});
+        const auto absent = script({DrivePage("")});
+        responses.insert(responses.end(), retry.begin(), retry.end());
+        responses.insert(responses.end(), absent.begin(), absent.end());
+        DriveTestProvider drive(std::move(responses));
+        std::vector<File> files;
+        CHECK(drive.ListCheckedPaths(prefix, {compact.path}, files) && files.size() == 1, "warm the old path IDs");
+        drive.Transport().allowTrash = true;
+        CHECK(drive.RetireShortcutBlobs(42, app, {compact}, [] { return true; }) &&
+              drive.Urls().back() == "/drive/v3/files/version?fields=id,trashed",
+              "a missing leaf still permits retiring its verified empty ancestors, never blobs itself");
+        CHECK(drive.RetireShortcutBlobs(42, app, {compact}, [] { return false; }) &&
+              drive.Urls().back().find(HttpUtil::UrlEncode("'version' in parents")) == std::string::npos,
+              "a verified absent path succeeds without a mutation or stale prefetch");
+    }
+    const auto reject = [&](std::vector<HttpResp> responses, const std::vector<File>& keys) {
+        const auto count = responses.size();
+        DriveTestProvider drive(std::move(responses));
+        bool checked = false;
+        CHECK(!drive.RetireShortcutBlobs(42, app, keys, [&] { checked = true; return true; }) &&
+              !checked && drive.Urls().size() == count, "reject uncertain retirement before any mutation or repair");
+    };
+    reject({}, {compact, {prefix + "v81/", 3}});
+    reject({}, {{prefix + "x.dat/" + std::string(40, 'A'), 3}});
+    reject({}, {compact, compact});
+    reject({}, {{"42/2147484001/blobs/x.dat/" + sha, 3}});
+    reject({myDrive, DrivePage(root, "next"), DrivePage(DriveEntry("dup", "CloudRedirect", "my-drive"))}, {direct});
+    reject(script({DrivePage(top), DrivePage(leaf, "next"), DrivePage(DriveEntry("dup", sha, "slot", false))}), {direct});
+    reject(script({twoSlots, twoLeaves}), {direct, {prefix + "y.dat/" + sha, 4}});
+    reject(script({DrivePage(top), DrivePage(DriveEntry("bad", sha, "detached", false))}), {direct});
+    reject(script({DrivePage(top), DrivePage(DriveEntry("app", sha, "slot", false))}), {direct});
+    reject(script({DrivePage(R"({"id":"s","name":"x.dat","parents":["blobs"],"mimeType":"application/vnd.google-apps.shortcut"})")}), {direct});
+    reject(script({DrivePage(top), DrivePage(leaf, "more"), HttpResp{200, R"({"files":[],"incompleteSearch":true})"}}), {direct});
+    reject({myDrive, DrivePage("", "a"), DrivePage("", "b"), DrivePage("", "a")}, {direct});
+    {
+        DriveTestProvider drive(script({twoSlots, twoLeaves, trashed("slot")}));
+        drive.Transport().allowTrash = true;
+        int checks = 0;
+        CHECK(!drive.RetireShortcutBlobs(42, app, {direct, {prefix + "y.dat/" + sha, 3}}, [&] { return ++checks == 1; }) &&
+              checks == 2 && drive.Urls().size() == 8, "revoked authorization stops the next independent PATCH");
+    }
+    for (const auto& failure : {HttpResp{0}, trashed("wrong-id")}) {
+        DriveTestProvider drive(script({DrivePage(top), DrivePage(leaf), failure}));
+        drive.Transport().allowTrash = true;
+        CHECK(!drive.RetireShortcutBlobs(42, app, {direct}, [] { return true; }) && drive.Urls().size() == 8,
+              "never replay or accept an unconfirmed trash operation");
+    }
+}
+
 static void TestColdShortcutUpload() {
     const std::string prefix = "77/4026531841/blobs/profiles/";
     const std::string sha(40, 'a');
@@ -400,6 +516,9 @@ static void TestColdShortcutUpload() {
         DriveTestProvider drive({});
         std::atomic<int> appReads{0}, childReads{0}, creates{0}, puts{0}, successes{0};
         std::mutex timing;
+        std::condition_variable siblingStarted;
+        int slotCreates = 0;
+        bool siblingsOverlapped = false;
         auto previous = std::chrono::steady_clock::time_point::min();
         int bursts = 0;
         const auto query = [](const std::string& path, const std::string& q) {
@@ -430,6 +549,16 @@ static void TestColdShortcutUpload() {
             }
             if (std::strcmp(method, "POST") == 0 && path == "/drive/v3/files?fields=id") {
                 if (body.find("application/vnd.google-apps.folder") == body.npos) return HttpResp{400};
+                if (Json::Parse(body)["name"].str().starts_with("slot")) {
+                    std::unique_lock lock(timing);
+                    // Hold the first sibling POST open: a provider-wide lock would stall every other slot.
+                    if (++slotCreates == 1 && workers > 1) {
+                        siblingsOverlapped = siblingStarted.wait_for(lock, std::chrono::seconds(5),
+                                                                    [&] { return slotCreates > 1; });
+                    } else if (slotCreates == 2) {
+                        siblingStarted.notify_one();
+                    }
+                }
                 return HttpResp{201, "{\"id\":\"created-" + std::to_string(++creates) + "\"}"};
             }
             if (std::strcmp(method, "POST") == 0 && path.starts_with("/upload/drive/v3/files?")) {
@@ -450,8 +579,9 @@ static void TestColdShortcutUpload() {
         for (auto& thread : pending) thread.join();
         CHECK(successes == workers && puts == workers, "first upload can recreate a deleted app folder");
         CHECK(bursts == 0, "parallel Steam PUTs pace the mixed metadata GETs and upload POSTs below the simulated limit");
-        CHECK(appReads == 1 && creates == 3 + workers,
+        CHECK(appReads == 1 && slotCreates == workers && creates == 3 + workers,
               "parallel PUTs share a cold lookup and create only app, blobs and exact save folders");
+        CHECK(workers == 1 || siblingsOverlapped, "independent Drive subfolders can be created concurrently");
         if (workers == 1) CHECK(childReads == 0, "do not spend quota on GETs under a folder just created by this PUT");
     }
 }
@@ -569,6 +699,7 @@ int main() {
     TestStateReads();
     TestShortcutBlobs();
     TestShortcutCandidateListing();
+    TestShortcutRetirement();
     TestColdShortcutUpload();
     TestResumableQuota();
     fs::remove_all(cacheRoot, ec);

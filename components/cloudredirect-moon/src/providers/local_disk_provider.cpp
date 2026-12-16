@@ -4,6 +4,11 @@
 #include "shortcut_save_key.h"
 #include <filesystem>
 #include <fstream>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 bool LocalDiskProvider::Init(const std::string& rootPath) {
     // UTF-8; every fs call routes through FileUtil::Utf8ToPath.
@@ -135,6 +140,47 @@ bool LocalDiskProvider::Remove(const std::string& path) {
     // success if removed or never existed
     return !ec;
 }
+
+#ifdef __linux__
+// Walk relative to open directory handles. A link under the provider root must
+// never redirect a deletion, even to another save inside the same provider.
+static bool RetireAt(int parent, std::string_view path, unsigned depth, uint64_t size,
+                     const std::function<bool()>& stillCurrent) {
+    const auto slash = path.find('/');
+    const std::string name(path.substr(0, slash));
+    if (slash == path.npos) {
+        struct stat st{};
+        if (fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+        if (!S_ISREG(st.st_mode) || static_cast<uint64_t>(st.st_size) != size || !stillCurrent()) return false;
+        return unlinkat(parent, name.c_str(), 0) == 0 || errno == ENOENT;
+    }
+    const int child = openat(parent, name.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+    if (child < 0) return errno == ENOENT;
+    struct Close { int fd; ~Close() { close(fd); } } closeChild{child};
+    if (!RetireAt(child, path.substr(slash + 1), depth + 1, size, stillCurrent)) return false;
+    // Preserve account/app/blobs. AT_REMOVEDIR can only remove an empty directory.
+    if (depth < 3) return true;
+    if (!stillCurrent()) return false;
+    return unlinkat(parent, name.c_str(), AT_REMOVEDIR) == 0 || errno == ENOTEMPTY || errno == ENOENT;
+}
+
+bool LocalDiskProvider::RetireShortcutBlobs(uint32_t accountId, uint32_t appId,
+                                            const std::vector<FileInfo>& obsolete,
+                                            const std::function<bool()>& stillCurrent) {
+    if (!stillCurrent) return false;
+    for (const auto& file : obsolete) {
+        if (!ShortcutSaveKey::IsBlobPath(accountId, appId, file.path) ||
+            std::count(file.path.begin(), file.path.end(), '/') > 64) return false;
+    }
+    const int root = open(m_root.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+    if (root < 0) return false;
+    struct Close { int fd; ~Close() { close(fd); } } closeRoot{root};
+    for (const auto& file : obsolete) {
+        if (!RetireAt(root, file.path, 0, file.size, stillCurrent)) return false;
+    }
+    return true;
+}
+#endif
 
 ICloudProvider::ExistsStatus LocalDiskProvider::CheckExists(const std::string& path) {
     std::string full = ToFullPath(path);

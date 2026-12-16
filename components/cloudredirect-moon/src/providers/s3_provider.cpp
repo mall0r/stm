@@ -1,5 +1,7 @@
 #include "s3_provider.h"
 #include "sigv4.h"
+#include "shortcut_save_key.h"
+#include <unordered_map>
 #include "sha256_hmac.h"
 #include "http_util.h"
 
@@ -166,7 +168,7 @@ std::string S3Provider::CanonicalUri(const std::string& objectKey) const {
 HttpUtil::HttpResp S3Provider::SignedRequest(
         const char* method, const std::string& objectKey,
         const std::string& canonicalQuery, const std::string& body,
-        const std::vector<std::pair<std::string, std::string>>& extraHeaders) {
+        const std::vector<std::pair<std::string, std::string>>& extraHeaders, bool retry) {
     HttpUtil::HttpResp resp;
     if (!m_ready || !m_transport) return resp;
 
@@ -234,6 +236,7 @@ HttpUtil::HttpResp S3Provider::SignedRequest(
 
         if (resp.status == 429)
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+        if (!retry) return resp;
     }
 
     return resp;
@@ -273,6 +276,31 @@ bool S3Provider::Download(const std::string& path, std::vector<uint8_t>& outData
 bool S3Provider::Remove(const std::string& path) {
     HttpUtil::HttpResp r = SignedRequest("DELETE", ToObjectKey(path), "", "");
     return r.status == 204 || r.status == 200 || r.status == 404;
+}
+
+bool S3Provider::RetireShortcutBlobs(uint32_t accountId, uint32_t appId,
+                                     const std::vector<FileInfo>& obsolete,
+                                     const std::function<bool()>& stillCurrent) {
+    std::unordered_map<std::string, uint64_t> wanted;
+    for (const auto& file : obsolete) {
+        if (!ShortcutSaveKey::IsBlobPath(accountId, appId, file.path) ||
+            !wanted.emplace(file.path, file.size).second) return false;
+    }
+    if (wanted.empty()) return true;
+    std::vector<FileInfo> listing;
+    bool complete = false;
+    const auto prefix = std::to_string(accountId) + '/' + std::to_string(appId) + "/blobs/";
+    if (!stillCurrent || !ListChecked(prefix, listing, &complete) || !complete) return false;
+    // S3/R2 directories are implicit. Never purge bucket version history.
+    for (const auto& file : listing) {
+        const auto it = wanted.find(file.path);
+        if (it == wanted.end()) continue;
+        if (file.size != it->second || !stillCurrent()) return false;
+        // A retry after a timeout needs a fresh state/authorization check.
+        const auto r = SignedRequest("DELETE", ToObjectKey(file.path), "", "", {}, false);
+        if (r.status != 204 && r.status != 200 && r.status != 404) return false;
+    }
+    return true;
 }
 
 ICloudProvider::ExistsStatus S3Provider::CheckExists(const std::string& path) {

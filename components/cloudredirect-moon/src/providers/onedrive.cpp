@@ -2,10 +2,13 @@
 #include "http_util.h"
 #include "json.h"
 #include "log.h"
+#include "shortcut_save_key.h"
 
+#include <algorithm>
 #include <thread>
 #include <chrono>
 #include <ctime>
+#include <unordered_set>
 
 using HttpUtil::UrlEncode;
 using HttpUtil::UrlDecode;
@@ -596,6 +599,112 @@ bool OneDriveProvider::Remove(const std::string& path) {
     bool ok = DoOneDriveDelete(accountId, appId, relFilename);
     if (ok)
         LOG("[OneDriveProvider] Removed %s", path.c_str());
+    return ok;
+}
+
+// If-Match must contain one strong entity tag, never a wildcard or a list.
+static bool IsGraphETag(std::string_view tag) {
+    return tag.size() > 2 && tag.front() == '"' && tag.back() == '"' &&
+           std::none_of(tag.begin() + 1, tag.end() - 1, [](unsigned char c) {
+               return c <= ' ' || c >= 127 || c == '"';
+           });
+}
+
+bool OneDriveProvider::RetireShortcutBlobs(uint32_t accountId, uint32_t appId,
+                                           const std::vector<FileInfo>& obsolete,
+                                           const std::function<bool()>& stillCurrent) {
+    if (!accountId || appId == kNoAppId || !ShortcutSaveKey::IsShortcut(appId) || !stillCurrent) return false;
+    if (obsolete.empty()) return true;
+
+    // An unset size denotes a required directory. Reject conflicting roles up front.
+    std::unordered_map<std::string, std::optional<uint64_t>> wanted;
+    for (const auto& file : obsolete) {
+        if (!ShortcutSaveKey::IsBlobPath(accountId, appId, file.path) ||
+            !file.isLatest || file.isDeleteMarker || !file.versionId.empty() ||
+            std::count(file.path.begin(), file.path.end(), '/') > MAX_RECURSION_DEPTH ||
+            file.size >= (uint64_t{1} << 53)) return false; // Json::Value stores numbers as doubles
+        const auto path = "CloudRedirect/" + file.path;
+        if (!wanted.emplace(path, file.size).second) return false;
+        for (auto slash = path.find('/'); slash != path.npos; slash = path.find('/', slash + 1)) {
+            if (wanted.try_emplace(path.substr(0, slash)).first->second) return false;
+        }
+    }
+
+    // Path lookups ignore case and ListChildrenById decodes names. Walk only
+    // requested branches by ID, comparing Graph's original names byte for byte.
+    struct Folder { std::string id, prefix; };
+    std::vector<Folder> folders(1); // drive root
+    std::unordered_set<std::string> ids;
+    std::unordered_map<std::string, std::string> files; // id -> eTag
+    const auto origin = std::string("https://") + ApiHost();
+    std::string driveId;
+    for (size_t i = 0; i < folders.size(); ++i) {
+        const auto folder = folders[i];
+        const std::string children = folder.id.empty() ? "/v1.0/me/drive/root/children?" :
+            "/v1.0/me/drive/items/" + folder.id + "/children?";
+        auto url = children + "$select=id,name,parentReference,folder,file,size,eTag,remoteItem,shared,package,deleted,pendingOperations";
+        std::unordered_set<std::string> pages, names;
+        for (;;) {
+            if (!pages.insert(url).second) return false;
+            const auto r = ApiGet(url);
+            Json::Value page;
+            if (r.status != 200 || !Json::ParseStrict(r.body, page) || page.has("error") ||
+                page["value"].type != Json::Type::Array) return false;
+            for (const auto& item : page["value"].arrVal) {
+                const auto& name = item["name"].str();
+                const auto& id = item["id"].str();
+                if (name.empty() || name.find_first_of("/\\") != name.npos ||
+                    id.empty() || !ids.insert(id).second) return false;
+                // Fold ASCII only to reject conflicting siblings, never to select a target.
+                auto folded = name;
+                for (char& c : folded) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (!names.insert(std::move(folded)).second) return false;
+                const auto path = folder.prefix + name;
+                const auto it = wanted.find(path);
+                if (it == wanted.end()) continue;
+
+                const auto& parent = item["parentReference"];
+                if (folder.id.empty()) {
+                    driveId = parent["driveId"].str();
+                    if (driveId.empty() || parent["id"].str().empty() || !ids.insert(parent["id"].str()).second) return false;
+                } else if (parent["driveId"].str() != driveId || parent["id"].str() != folder.id) return false;
+                if (id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!_-") != id.npos ||
+                    item.has("remoteItem") || item.has("shared") || item.has("package") || item.has("shortcut") ||
+                    item.has("deleted") || item.has("pendingOperations")) return false;
+                if (!it->second) {
+                    if (item["folder"].type != Json::Type::Object || item.has("file")) return false;
+                    folders.push_back({id, path + '/'});
+                } else {
+                    const auto& tag = item["eTag"].str();
+                    if (item["file"].type != Json::Type::Object || item.has("folder") || !IsGraphETag(tag) ||
+                        item["size"].type != Json::Type::Number || item["size"].number() != *it->second) return false;
+                    files.emplace(id, tag);
+                }
+            }
+            if (!page.has("@odata.nextLink")) break;
+            const auto& next = page["@odata.nextLink"].str();
+            if (!next.starts_with(origin + children) || next.size() == origin.size() + children.size() ||
+                next.find_first_of("#\r\n\0", 0, 4) != next.npos) return false;
+            url = next.substr(origin.size());
+        }
+    }
+
+    // Graph deletes folders recursively and their eTags don't guard child
+    // membership. Only recycle files. ApiRequest would replay a timed-out DELETE.
+    bool ok = true;
+    for (const auto& [id, tag] : files) {
+        const auto token = GetAccessToken();
+        if (token.empty() || !stillCurrent() || !StartApiCall()) { ok = false; break; }
+        const auto r = Request("DELETE", ApiHost(), "/v1.0/me/drive/items/" + id, {},
+                               {"Authorization: Bearer " + token, "If-Match: " + tag});
+        if (NoteRateLimit("DELETE", 1, r) || r.status != 204) { ok = false; break; }
+    }
+
+    // Include absent keys, cached aliases and deletions with an uncertain outcome.
+    std::lock_guard lock(m_itemIdCacheMtx);
+    for (const auto& file : obsolete)
+        m_itemIdCache.erase("/v1.0/me/drive/root:/CloudRedirect/" + EncodePath(file.path) + ':');
+    std::erase_if(m_itemIdCache, [&](const auto& entry) { return files.contains(entry.second); });
     return ok;
 }
 

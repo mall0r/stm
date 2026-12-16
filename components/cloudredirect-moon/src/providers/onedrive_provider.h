@@ -17,6 +17,8 @@ public:
     bool UploadBatch(const std::vector<UploadItem>& items) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
     bool Remove(const std::string& path) override;
+    bool RetireShortcutBlobs(uint32_t accountId, uint32_t appId, const std::vector<FileInfo>& obsolete,
+                             const std::function<bool()>& stillCurrent) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
     std::vector<std::string> ListSubfolders(const std::string& prefix) override;

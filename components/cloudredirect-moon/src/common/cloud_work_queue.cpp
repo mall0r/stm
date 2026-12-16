@@ -354,6 +354,18 @@ static void WorkerLoop(int threadId) {
         try {
             switch (item.type) {
 #ifdef __linux__
+            case WorkItem::ShortcutCleanup: {
+                const auto& grant = item.shortcut.grant;
+                ShortcutAccess::Scope scope(grant, item.shortcut.check, {},
+                                            item.shortcut.cloudKey, item.shortcut.cloudName);
+                // Don't retry stale deletions as ordinary queue work. The next
+                // commit or session release can recompute them from history.
+                if (!g_shuttingDown.load() && ShortcutAccess::Valid(grant) &&
+                    !CloudStorage::CleanupShortcutHistory(grant.account, grant.app, item.shortcutCN))
+                    LOG("[CloudStorage] Shortcut cleanup deferred for app %u CN=%llu", grant.app, item.shortcutCN);
+                success = true;
+                break;
+            }
             case WorkItem::ShortcutMirrors: {
                 const auto& grant = item.shortcut.grant;
                 ShortcutAccess::Scope scope(grant, item.shortcut.check, {},
@@ -505,9 +517,9 @@ void EnqueueWork(WorkItem item) {
         if (item.type == WorkItem::Delete) {
             ClearRecentUploadForDeleteLocked(item.cloudPath);
 #ifdef __linux__
-        } else if (item.type == WorkItem::ShortcutMirrors) {
+        } else if (item.type == WorkItem::ShortcutMirrors || item.type == WorkItem::ShortcutCleanup) {
             g_workQueue.remove_if([&](const WorkItem& queued) {
-                return queued.type == WorkItem::ShortcutMirrors && queued.cloudPath == item.cloudPath;
+                return queued.type == item.type && queued.cloudPath == item.cloudPath;
             });
 #endif
         } else if (item.type == WorkItem::Upload) {

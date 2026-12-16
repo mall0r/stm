@@ -407,12 +407,14 @@ static bool DeserializeShortcutState(const std::string& json, uint32_t account, 
         const auto relative = ShortcutSaveKey::Relative(account, app, key);
         if (relative.empty() || IsReservedBlobFilename(relative) || file.type != Json::Type::Object ||
             file["ts"].type != Json::Type::Number || file["size"].type != Json::Type::Number ||
+            (file.has("ps") && (file["ps"].type != Json::Type::Number || file["ps"].number() > 2)) ||
             file["size"].number() > UINT32_MAX || sha.size() != 40 ||
             sha.find_first_not_of("0123456789abcdef") != sha.npos) return false;
         files.objVal.emplace(key, std::move(file));
     }
     root.objVal["files"] = std::move(files);
     if (!DeserializeStateObject(root, state)) return false;
+    if (root.has("session") && !state.hasActiveSession()) return false;
     state.shortcutKey = std::move(shortcutKey);
     state.shortcutName = std::move(shortcutName);
     return true;
@@ -767,8 +769,8 @@ bool RepairShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t minCN, s
 
     std::vector<std::string_view> paths;
     paths.reserve(current.state.files.size());
-    for (const auto& entry : current.state.files)
-        paths.push_back(ShortcutSaveKey::Relative(accountId, cloudApp, entry.first));
+    for (const auto& [name, file] : current.state.files)
+        if (!file.persistState) paths.push_back(ShortcutSaveKey::Relative(accountId, cloudApp, name));
     std::sort(paths.begin(), paths.end());
     std::string fileTokens;
     for (const auto path : paths) {
@@ -900,8 +902,8 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
     if (shortcutBase && !lockOnly && authorized()) {
         const std::string token(ShortcutMirrorToken(accountId, appId));
         std::unordered_map<std::string, std::string> tokens;
-        for (const auto& entry : verified.files)
-            tokens.emplace(ShortcutSaveKey::Relative(accountId, cloudApp, entry.first), token);
+        for (const auto& [name, file] : verified.files)
+            if (!file.persistState) tokens.emplace(ShortcutSaveKey::Relative(accountId, cloudApp, name), token);
         LocalMetadataStore::SaveRootTokens(accountId, cloudApp, {token});
         LocalMetadataStore::SaveFileTokens(accountId, cloudApp, tokens, {token});
         // The native deadline covers the state commit, not its compatibility copies.
@@ -941,8 +943,11 @@ void ReleaseCloudSession(uint32_t accountId, uint32_t appId, uint64_t clientId) 
         if (base.status != StateFetchStatus::Ok || base.state.session.clientId != clientId) return;
         auto state = base.state;
         state.session = {};
-        if (!ShortcutAccess::Valid(grant) || !PublishCloudState(accountId, appId, state, true, &base))
+        if (!ShortcutAccess::Valid(grant) || !PublishCloudState(accountId, appId, state, true, &base)) {
             LOG("[AppState] Shortcut app %u (cloud %u): session release refused or failed", appId, grant.CloudApp());
+        } else {
+            ScheduleShortcutCleanup(accountId, appId, state.cn);
+        }
         return;
     }
 #endif

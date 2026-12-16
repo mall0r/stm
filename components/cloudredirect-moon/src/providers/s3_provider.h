@@ -19,6 +19,8 @@ public:
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
     bool Remove(const std::string& path) override;
+    bool RetireShortcutBlobs(uint32_t accountId, uint32_t appId, const std::vector<FileInfo>& obsolete,
+                             const std::function<bool()>& stillCurrent) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
     bool ListChecked(const std::string& prefix, std::vector<FileInfo>& outFiles,
@@ -69,7 +71,7 @@ private:
                                      const std::string& canonicalQuery,
                                      const std::string& body,
                                      const std::vector<std::pair<std::string, std::string>>&
-                                         extraHeaders = {});
+                                         extraHeaders = {}, bool retry = true);
 
     bool ListPage(const std::string& prefix, const std::string& continuationToken,
                   std::vector<FileInfo>& outFiles, bool& outTruncated,

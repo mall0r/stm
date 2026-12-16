@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <functional>
 
 // Cloud storage provider interface.
 // Paths are relative with forward slashes: "{accountId}/{appId}/blobs/{filename}"
@@ -64,6 +65,13 @@ public:
         bool        isLatest = true;  // this is the current version of the key
         bool        isDeleteMarker = false; // a versioning tombstone, not data
     };
+
+    // Exact, formerly committed shortcut CAS keys only. Missing keys are OK.
+    // Revalidate the grant and live state just before each mutation. Never
+    // fall back to a provider's potentially recursive path deletion.
+    virtual bool RetireShortcutBlobs(uint32_t, uint32_t, const std::vector<FileInfo>&,
+                                     const std::function<bool()>&) { return false; }
+
 
     virtual std::vector<FileInfo> List(const std::string& prefix) = 0;
 

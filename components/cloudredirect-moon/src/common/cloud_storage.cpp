@@ -13,6 +13,8 @@
 #include "log.h"
 #include "common.h"
 #include "json.h"
+#include "pending_ops_journal.h"
+#include "shortcut_identity.h"
 #include "shortcut_save_key.h"
 #ifdef __linux__
 #include "batch_tracker.h"
@@ -1057,6 +1059,7 @@ static void PruneStaleCloudStaging(uint32_t accountId) {
     auto stale = ClassifyStaleStagingBlobs(accountId, files, now, STAGING_TTL_SECONDS);
     size_t removed = 0;
     for (const auto& path : stale) {
+        if (ShortcutSaveKey::IsShortcutPath(path)) continue;
         if (g_provider->Remove(path)) {
             ++removed;
         } else {
@@ -1698,12 +1701,101 @@ bool DeleteBlobStaged(uint32_t accountId, uint32_t appId,
     return true;
 }
 
+#ifdef __linux__
+Manifest ActiveShortcutManifest(const CloudAppState& state) {
+    Manifest result;
+    for (const auto& [name, file] : state.files) {
+        if (!file.persistState) result.emplace(name, ManifestEntry{file.sha, file.timestamp, file.size});
+    }
+    return result;
+}
+
+void ScheduleShortcutCleanup(uint32_t accountId, uint32_t appId, uint64_t cn) {
+    if (cn < 2 || !ShortcutSaveKey::IsShortcut(appId) || IsShuttingDown()) return;
+    CloudWorkQueue::WorkItem work{};
+    work.shortcut = ShortcutAccess::CaptureContext(accountId, appId);
+    if (!work.shortcut.grant.token) return;
+    work.type = CloudWorkQueue::WorkItem::ShortcutCleanup;
+    work.bestEffort = true;
+    work.shortcutCN = cn;
+    // Serialize with compatibility repairs for this portable slot.
+    work.cloudPath = CloudMetadataPath(accountId, work.shortcut.grant.CloudApp(), kStateFilename);
+    CloudWorkQueue::EnqueueWork(std::move(work));
+}
+
+bool CleanupShortcutHistory(uint32_t accountId, uint32_t appId, uint64_t cn) {
+    InflightSyncScope guard;
+    const auto grant = ShortcutAccess::Capture(accountId, appId);
+    const auto slot = grant.CloudApp();
+    const auto idle = [&] {
+        const auto session = PendingOpsJournal::LoadCurrentSession(accountId, appId);
+        return (!session || !session->clientId) && !IsShuttingDown() && ShortcutAccess::Valid(grant) &&
+               LocalStorage::GetChangeNumber(accountId, slot) == cn &&
+               !CloudIntercept::BatchTracker_UsesShortcutSlot(accountId, slot) &&
+               PendingOpsJournal::LoadPending(accountId, appId).empty() &&
+               (slot == appId || PendingOpsJournal::LoadPending(accountId, slot).empty());
+    };
+    if (!guard || !ShortcutIdentity::IsValidCloudId(slot) || cn < 2 || !idle()) return false;
+    Manifest committed;
+    if (!LoadShortcutSnapshot(accountId, slot, cn, committed)) return false;
+
+    // An arbitrary orphan can be an interrupted PUT or an unrelated backup.
+    // Only previously committed names that disappeared qualify; retain older
+    // revisions of names still in use. Equal hashes under other names are distinct.
+    std::unordered_map<std::string, uint64_t> candidates;
+    for (uint64_t age = 1; age < kManifestSnapshotRetention && age < cn; ++age) {
+        Manifest previous;
+        if (!LoadShortcutSnapshot(accountId, slot, cn - age, previous)) continue;
+        for (const auto& [name, entry] : previous) {
+            if (committed.contains(name)) continue;
+            const auto key = name + '/' + ShaToHex(entry.sha);
+            const auto [it, added] = candidates.emplace(key, entry.size);
+            if ((!added && it->second != entry.size) || candidates.size() > 100000) return false;
+        }
+        if (IsShuttingDown()) return false;
+    }
+    if (candidates.empty()) return true;
+    ProviderDeadline deadline(std::chrono::seconds(30));
+    auto live = FetchCloudStateForServe(accountId, appId);
+    if (live.status != StateFetchStatus::Ok || live.state.cn != cn || live.state.session != SessionLock{} ||
+        ActiveShortcutManifest(live.state) != committed || !idle()) return false;
+    std::vector<ICloudProvider::FileInfo> obsolete;
+    const auto prefix = CloudBlobPath(accountId, slot, "");
+    for (const auto& [key, size] : candidates) {
+        const auto name = key.substr(0, key.rfind('/'));
+        const auto found = live.state.files.find(name);
+        if (found != live.state.files.end() && found->second.persistState != 2) continue;
+        const auto relative = ShortcutSaveKey::Relative(accountId, slot, key);
+        if (relative.empty()) return false;
+        obsolete.push_back({prefix + std::string(relative), size});
+        obsolete.push_back({prefix + key, size});
+    }
+    if (obsolete.empty()) return true;
+    if (!VerifyAndHealManifestForPublish(accountId, slot, live.state)) return false;
+
+    auto mutex = AcquireAppSyncMutex(accountId, slot);
+    std::unique_lock mutation(*mutex, std::defer_lock);
+    const auto stillCurrent = [&] {
+        // Never hold the app lock during discovery or remote state probes.
+        // Serialize just one mutation with BeginBatch, then yield to foreground work.
+        if (mutation.owns_lock()) mutation.unlock();
+        if (!idle() || ProviderDeadline::Limit(std::chrono::seconds(1)).count() == 0) return false;
+        const auto latest = FetchCloudStateForServe(accountId, appId);
+        return latest.status == StateFetchStatus::Ok && latest.state == live.state && mutation.try_lock() && idle();
+    };
+    if (!idle()) return false;
+    const bool ok = g_provider->RetireShortcutBlobs(accountId, slot, obsolete, stillCurrent);
+    InvalidateBlobListingCache(accountId, slot);
+    if (ok) LOG("[CloudStorage] Shortcut app %u (cloud %u): checked %zu obsolete CAS paths at CN=%llu",
+                appId, slot, obsolete.size(), cn);
+    return ok;
+}
+#endif
+
 // Verify blobs are durable before publishing; heals from cache or drops phantoms.
 // Returns false only when blob listing is unavailable.
 bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
                                      CloudAppState& state) {
-    if (state.files.empty()) return true;
-
     InflightSyncScope guard;
 #ifdef __linux__
     if (ShortcutSaveKey::IsShortcut(appId)) {
@@ -1714,6 +1806,7 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
         std::vector<std::string> paths;
         paths.reserve(state.files.size() * 2);
         for (const auto& [name, file] : state.files) {
+            if (file.persistState != 0) continue;
             const auto relative = ShortcutSaveKey::Relative(accountId, appId, name);
             if (relative.empty() || file.sha.size() != 20) return false;
             const auto sha = ShaToHex(file.sha);
@@ -1726,6 +1819,7 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
         for (auto& blob : listing) sizes.emplace(std::move(blob.path), blob.size);
         size_t index = 0;
         for (const auto& [name, file] : state.files) {
+            if (file.persistState != 0) continue;
             auto it = sizes.find(paths[index]);
             if (it == sizes.end()) it = sizes.find(paths[index + 1]);
             if (it == sizes.end() || it->second != file.size) {
@@ -1737,7 +1831,7 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
         return true;
     }
 #endif
-    if (!guard) return true;                 // shutting down: leave state untouched
+    if (state.files.empty() || !guard) return true; // shutting down: leave state untouched
     if (!g_provider || !g_provider->IsAuthenticated())
         return true;                         // local-only: nothing to verify against
 
@@ -3225,7 +3319,121 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
     return hadNewer;
 }
 
-// isSweep enables in-app gate-park; foreground signature stays unchanged.
+// Shortcut CAS objects outlive renames and deletes. Only committed state can
+// name a save; the previous local manifest is evidence for cache updates only.
+static bool SyncShortcutFromCloud(uint32_t accountId, uint32_t appId, bool isSweep) {
+    if (!accountId || !ShortcutIdentity::IsValidCloudId(appId)) return false;
+#ifdef __linux__
+    // Generic restore addresses a storage slot, not a remapped Steam AppID.
+    if (ShortcutAccess::CloudApp(accountId, appId) != appId) return false;
+#endif
+    const auto fetched = FetchCloudState(accountId, appId);
+    if (fetched.status != StateFetchStatus::Ok || fetched.state.hasActiveSession()) return false;
+    const auto& state = fetched.state;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto storage = fs::canonical(FileUtil::Utf8ToPath(g_localRoot + "storage"), ec);
+    if (ec) return false;
+    const auto root = storage / std::to_string(accountId) / std::to_string(appId);
+    if (fs::weakly_canonical(root, ec) != root || ec) return false;
+    const auto cacheType = [&](const std::string& name) {
+        const auto path = root / FileUtil::Utf8ToPath(name);
+        std::error_code err;
+        if (fs::weakly_canonical(path, err) != path || err) return fs::file_type::none;
+        return fs::symlink_status(path, err).type();
+    };
+    const auto idle = [&] {
+#ifdef __linux__
+        if (CloudIntercept::BatchTracker_UsesShortcutSlot(accountId, appId)) return false;
+#endif
+        return !IsShuttingDown() && PendingOpsJournal::LoadPending(accountId, appId).empty() &&
+               !PendingOpsJournal::LoadCurrentSession(accountId, appId);
+    };
+    const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
+    if (state.cn < localCN || !idle()) return false;
+    const bool canRetire = localCN != 0 && state.cn > localCN;
+    Manifest previous, current;
+    bool changed = !TryLoadLocalManifest(accountId, appId, previous) || state.cn != localCN;
+
+    enum class Slot { Missing, Current, Replaceable, Conflict };
+    const auto inspect = [&](const std::string& name, const FileEntry& target) {
+        const auto type = cacheType(name);
+        if (type == fs::file_type::not_found) return Slot::Missing;
+        if (type != fs::file_type::regular) return Slot::Conflict;
+        const auto local = LocalStorage::GetFileEntry(accountId, appId, name);
+        if (!local || local->sha.size() != 20) return Slot::Conflict;
+        if (local->sha == target.sha && local->rawSize == target.size) return Slot::Current;
+        const auto old = previous.find(name);
+        if (canRetire && old != previous.end() && local->sha == old->second.sha &&
+            local->rawSize == old->second.size) return Slot::Replaceable;
+        return Slot::Conflict;
+    };
+
+    struct Download { std::string name; Slot before; std::vector<uint8_t> bytes; };
+    std::vector<Download> staged;
+    for (const auto& [name, file] : state.files) {
+        if (file.persistState != 0) continue;
+        if (!SweepShouldYield(isSweep, "SyncShortcutFromCloud") || IsShuttingDown()) return false;
+        current.emplace(name, ManifestEntry{file.sha, file.timestamp, file.size});
+        const auto old = previous.find(name);
+        if (old == previous.end() || old->second.sha != file.sha || old->second.size != file.size ||
+            old->second.timestamp != file.timestamp) changed = true;
+        const auto before = inspect(name, file);
+        if (before == Slot::Current) continue;
+        if (before == Slot::Conflict) return false;
+        bool found = false;
+        auto bytes = RetrieveBlob(accountId, appId, name, &found, ShaToHex(file.sha));
+        if (!found || bytes.size() != file.size) return false;
+        staged.push_back({name, before, std::move(bytes)});
+    }
+    if (!changed && staged.empty() && previous.size() == current.size()) return false;
+
+    // A concurrent writer can change the inventory even at the same CN.
+    const auto latest = FetchCloudState(accountId, appId);
+    if (latest.status != StateFetchStatus::Ok || latest.state != state || !idle() ||
+        LocalStorage::GetChangeNumber(accountId, appId) != localCN) return false;
+    for (const auto& item : staged) {
+        const auto& file = state.files.at(item.name);
+        // The atomic writer's temporary sibling can itself be a user's file.
+        if (cacheType(item.name + ".tmp") != fs::file_type::not_found) return false;
+        if (item.before == Slot::Replaceable) {
+            const auto path = LocalBlobPath(accountId, appId, item.name);
+            if (path.empty() || cacheType(item.name) != fs::file_type::regular ||
+                !PreserveLocalConflictCopy(accountId, appId, item.name, path)) return false;
+        }
+        if (inspect(item.name, file) != item.before) return false;
+        if (!LocalStorage::WriteFileNoIncrement(accountId, appId, item.name, item.bytes.data(), item.bytes.size()))
+            return false;
+        if (file.timestamp) LocalStorage::SetFileTimestamp(accountId, appId, item.name, file.timestamp);
+    }
+    if (!idle() || LocalStorage::GetChangeNumber(accountId, appId) != localCN ||
+        !SaveManifestLocal(accountId, appId, current)) return false;
+    if (state.cn > localCN) {
+        LocalStorage::SetChangeNumber(accountId, appId, state.cn);
+        if (LocalStorage::GetChangeNumber(accountId, appId) != state.cn) return false;
+    }
+
+    // Even an empty inventory is authoritative. Never sweep untracked files,
+    // historical CAS directories, or edits made since the previous manifest.
+    if (canRetire && idle()) {
+        for (const auto& [name, old] : previous) {
+            const auto relative = ShortcutSaveKey::Relative(accountId, appId, name);
+            if (relative.empty() || CloudIntercept::IsReservedBlobFilename(relative) || current.contains(name) ||
+                old.sha.size() != 20 || cacheType(name) != fs::file_type::regular) continue;
+            const auto path = LocalBlobPath(accountId, appId, name);
+            std::vector<uint8_t> bytes;
+            if (path.empty() || !TryReadCachedBlob(path, name, bytes) || bytes.size() != old.size ||
+                FileUtil::SHA1(bytes.data(), bytes.size()) != old.sha ||
+                !PreserveLocalConflictCopy(accountId, appId, name, path) ||
+                !LocalStorage::RestoreFileIfUnchanged(accountId, appId, name, bytes, {}, false)) continue;
+            LocalStorage::CleanupEmptyCacheDirs(accountId, appId,
+                {FileUtil::PathToUtf8(FileUtil::Utf8ToPath(path).parent_path())});
+        }
+    }
+    return true;
+}
+
 static bool SyncFromCloudWithFlag(uint32_t accountId, uint32_t appId, bool isSweep) {
     if (appId == CloudIntercept::kAccountScopeAppId) return false;
     if (g_shuttingDown.load(std::memory_order_seq_cst)) return false;
@@ -3260,6 +3468,7 @@ static bool SyncFromCloudWithFlag(uint32_t accountId, uint32_t appId, bool isSwe
         }
     }
     if (g_shuttingDown.load(std::memory_order_seq_cst)) return false;
+    if (ShortcutSaveKey::IsShortcut(appId)) return SyncShortcutFromCloud(accountId, appId, isSweep);
     bool hadNewer = SyncFromCloudInner(accountId, appId, isSweep);
     
     if (hadNewer && !g_shuttingDown.load(std::memory_order_seq_cst)) {

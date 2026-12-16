@@ -1,5 +1,6 @@
 #pragma once
 #include "cloud_provider_base.h"
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <chrono>
@@ -22,6 +23,8 @@ public:
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
     StateRead ReadAppState(const std::string& path, std::vector<uint8_t>& data) override;
     bool Remove(const std::string& path) override;
+    bool RetireShortcutBlobs(uint32_t accountId, uint32_t appId, const std::vector<FileInfo>& obsolete,
+                             const std::function<bool()>& stillCurrent) override;
     ExistsStatus CheckExists(const std::string& path) override;
     std::vector<FileInfo> List(const std::string& prefix) override;
     std::vector<std::string> ListSubfolders(const std::string& prefix) override;
@@ -65,7 +68,9 @@ private:
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_missingFolders; // negative cache with TTL
     std::unordered_map<std::string, std::string> m_files;
     std::recursive_mutex m_folderMtx;
-    std::recursive_mutex m_folderCreateMtx;  // serializes find-or-create to prevent duplicate folders
+    std::recursive_mutex m_folderCreateMtx;  // root, account and app folders
+    // Bound lock storage independently of save history. A hash collision only queues unrelated folders.
+    std::array<std::mutex, 256> m_subfolderCreateLocks;
 
     enum class LookupStatus { Missing, Exists, Error };
     enum class UploadStatus { Success, MissingTarget, Error };
@@ -84,7 +89,7 @@ private:
     void InvalidateFolderById(const std::string& folderId);
     LookupStatus FindDriveFolderStatus(const std::string& name, const std::string& parentId,
                                        std::string* outId = nullptr, bool repairDuplicates = true);
-    LookupStatus LookupRootFolder(std::string* outId = nullptr);
+    LookupStatus LookupRootFolder(std::string* outId = nullptr, bool repairDuplicates = true);
     LookupStatus LookupAccountFolder(uint32_t accountId, std::string* outId = nullptr,
                                      bool recheckMissing = false);
     LookupStatus LookupAppFolder(uint32_t accountId, uint32_t appId,
@@ -106,6 +111,7 @@ private:
         int64_t modifiedTime = 0;
         int64_t size = 0;
         bool isFolder = false;
+        bool isBlob = false;
     };
 
     struct RemoteFile {
@@ -120,10 +126,12 @@ private:
         bool ok = false;
     };
 
+    struct BlobRetirement;
     bool ListChildren(const std::vector<std::string>& parents, bool foldersOnly,
-                      std::vector<DriveFileInfo>& result);
+                      std::vector<DriveFileInfo>& result, BlobRetirement* retirement = nullptr,
+                      const std::string& exactName = {});
     bool ListShortcutBlobs(const std::string& root, std::vector<RemoteFile>& out,
-                           const std::unordered_set<std::string>* wanted);
+                           const std::unordered_set<std::string>* wanted, BlobRetirement* retirement = nullptr);
     bool ListCheckedImpl(const std::string& prefix, std::vector<FileInfo>& result, bool* complete,
                          const std::unordered_set<std::string>* wanted);
     std::vector<DriveFileInfo> ListFolder(const std::string& folderId, bool* ok = nullptr,

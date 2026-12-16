@@ -45,6 +45,14 @@ void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, ui
 }
 
 #ifdef __linux__
+bool BatchTracker_UsesShortcutSlot(uint32_t accountId, uint32_t cloudApp) {
+    std::lock_guard lock(g_uploadBatchMutex);
+    for (const auto& [key, batch] : g_activeUploadBatches) {
+        if (batch.grant.account == accountId && batch.grant.CloudApp() == cloudApp) return true;
+    }
+    return false;
+}
+
 void BatchTracker_BeginShortcut(UploadBatchState batch) {
     const auto key = MakeAppAccountKey(batch.grant.account, batch.grant.app);
     std::lock_guard lock(g_uploadBatchMutex);

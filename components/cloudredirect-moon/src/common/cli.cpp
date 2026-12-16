@@ -907,15 +907,18 @@ std::string CmdPruneLocalLegacyMetadata(const std::string& cloudRootArg) {
 
 std::string CmdPublishFullManifest(const std::string& provider, const std::string& accountId, const std::string& appId,
                                    const std::string& cloudRootArg) {
-    auto [configJson, tokenPath] = ReadProviderConfig(provider);
-    if (tokenPath.empty()) {
-        return JsonError("Cannot determine config directory");
-    }
-
     uint32_t parsedAccountId = static_cast<uint32_t>(std::strtoul(accountId.c_str(), nullptr, 10));
     uint32_t parsedAppId = static_cast<uint32_t>(std::strtoul(appId.c_str(), nullptr, 10));
     if (parsedAccountId == 0 || parsedAppId == 0) {
         return JsonError("Invalid account_id or app_id");
+    }
+    if (ShortcutSaveKey::IsShortcut(parsedAppId)) {
+        return JsonError("publish-full-manifest cannot rebuild shortcut state from the local cache");
+    }
+
+    auto [configJson, tokenPath] = ReadProviderConfig(provider);
+    if (tokenPath.empty()) {
+        return JsonError("Cannot determine config directory");
     }
 
     auto prov = CreateCloudProvider(provider, configJson);

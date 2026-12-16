@@ -65,6 +65,9 @@ bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
 bool UploadShortcutBlob(const CloudIntercept::ShortcutFile& file, const std::string& name,
                         std::vector<uint8_t>& bytes);
 bool VerifyShortcutCache(const CloudIntercept::UploadBatchState& batch);
+Manifest ActiveShortcutManifest(const CloudAppState& state);
+void ScheduleShortcutCleanup(uint32_t accountId, uint32_t appId, uint64_t cn);
+bool CleanupShortcutHistory(uint32_t accountId, uint32_t appId, uint64_t cn);
 #endif
 
 // Verify CAS blobs are durable before publishing; heals or drops phantoms.

@@ -15,6 +15,7 @@ struct ManifestEntry {
     std::vector<uint8_t> sha;  // 20-byte SHA1
     uint64_t timestamp = 0;
     uint64_t size = 0;
+    bool operator==(const ManifestEntry&) const = default;
 };
 
 // Full manifest: filename -> metadata
@@ -100,7 +101,10 @@ struct ManifestDelta {
 
 // Save a point-in-time snapshot of the current manifest at the given CN.
 // Prunes snapshots older than the most recent 100.
+inline constexpr uint64_t kManifestSnapshotRetention = 100;
 void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn);
+void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn, const Manifest& manifest);
+bool LoadShortcutSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn, Manifest& out);
 
 // Check whether a manifest snapshot exists for the given CN.
 bool ManifestSnapshotExists(uint32_t accountId, uint32_t appId, uint64_t cn);

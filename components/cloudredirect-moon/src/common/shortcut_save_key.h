@@ -37,11 +37,7 @@ inline std::string Alias(uint32_t account, uint32_t app) {
     return std::string(AliasRoot) + '/' + std::to_string(account) + '/' + std::to_string(app);
 }
 
-// This is the decoded root-relative name, not a URL or a name with a root token.
-inline std::string_view Relative(uint32_t account, uint32_t app, std::string_view name) noexcept {
-    if (!account || !IsShortcut(app) || !name.starts_with(AliasRoot) ||
-        name.size() <= sizeof(AliasRoot) || name[sizeof(AliasRoot) - 1] != '/') return {};
-    name.remove_prefix(sizeof(AliasRoot));
+inline bool TakeSlot(uint32_t account, uint32_t app, std::string_view& name) noexcept {
     const auto takeId = [&name](uint32_t expected) {
         const auto slash = name.find('/');
         if (slash == name.npos || slash == 0 || name.front() == '0') return false;
@@ -52,7 +48,10 @@ inline std::string_view Relative(uint32_t account, uint32_t app, std::string_vie
         name.remove_prefix(slash + 1);
         return true;
     };
-    if (!takeId(account) || !takeId(app)) return {};
+    return account && IsShortcut(app) && app != UINT32_MAX && takeId(account) && takeId(app);
+}
+
+inline std::string_view ValidRelative(std::string_view name) noexcept {
     const auto relative = name;
     // This top-level name is reserved for older copies in the blob tree.
     if (name.substr(0, name.find('/')) == AliasRoot) return {};
@@ -68,6 +67,24 @@ inline std::string_view Relative(uint32_t account, uint32_t app, std::string_vie
         name.remove_prefix(slash + 1);
     }
     return {};
+}
+
+// This is the decoded root-relative name, not a URL or a name with a root token.
+inline std::string_view Relative(uint32_t account, uint32_t app, std::string_view name) noexcept {
+    if (!name.starts_with(AliasRoot) || name.size() <= sizeof(AliasRoot) ||
+        name[sizeof(AliasRoot) - 1] != '/') return {};
+    name.remove_prefix(sizeof(AliasRoot));
+    return TakeSlot(account, app, name) ? ValidRelative(name) : std::string_view{};
+}
+
+inline bool IsBlobPath(uint32_t account, uint32_t app, std::string_view path) noexcept {
+    if (!TakeSlot(account, app, path) || !path.starts_with("blobs/")) return false;
+    path.remove_prefix(6);
+    const auto slash = path.rfind('/');
+    if (slash == path.npos || path.size() - slash != 41 ||
+        path.find_first_not_of("0123456789abcdef", slash + 1) != path.npos) return false;
+    const auto name = path.substr(0, slash);
+    return !ValidRelative(name).empty() || !Relative(account, app, name).empty();
 }
 
 inline bool Contains(uint32_t account, uint32_t app, std::string_view name) noexcept {

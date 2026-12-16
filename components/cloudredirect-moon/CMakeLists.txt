@@ -122,6 +122,7 @@ else()
         src/platform/linux/native_shortcut_cloud.cpp
         src/platform/linux/native_shortcut_launch.cpp
         src/platform/linux/native_shortcut_paths.cpp
+        src/platform/linux/shortcut_reconcile.cpp
         src/platform/linux/native_shortcut_ufs.cpp
         src/platform/linux/cloud_intercept.cpp
         src/platform/linux/stats_hooks.cpp

@@ -55,6 +55,8 @@ RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBo
 RpcResult HandleDeleteFile(uint32_t appId, const std::vector<PB::Field>& reqBody);
 
 #ifdef __linux__
+bool ShortcutDownloadMatches(uint32_t accountId, uint32_t appId, const std::string& name,
+                             const std::string& sha);
 // Handle shortcut ExitSyncDone inline, while the dispatch grant is still in scope.
 void HandleShortcutExitSync(uint32_t accountId, uint32_t appId, const std::vector<PB::Field>& fields);
 #endif

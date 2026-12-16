@@ -14,7 +14,7 @@ namespace CloudWorkQueue {
 struct WorkItem {
     enum Type { Upload, Delete,
 #ifdef __linux__
-        ShortcutMirrors,
+        ShortcutMirrors, ShortcutCleanup,
 #endif
     };
     Type        type;

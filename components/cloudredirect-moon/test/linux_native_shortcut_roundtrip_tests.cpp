@@ -37,6 +37,12 @@ struct TestProvider final : LocalDiskProvider {
     const std::thread::id rpcThread = std::this_thread::get_id();
     std::atomic<bool> failState{false}, failBlob{false}, revokeAfterUpload{false}, incomplete{false};
     std::atomic<int> uploadCalls{0}, stateOrBlobUploads{0};
+    std::function<void()> beforeRetire;
+    bool RetireShortcutBlobs(uint32_t accountId, uint32_t appId, const std::vector<FileInfo>& obsolete,
+                             const std::function<bool()>& stillCurrent) override {
+        if (beforeRetire) beforeRetire();
+        return LocalDiskProvider::RetireShortcutBlobs(accountId, appId, obsolete, stillCurrent);
+    }
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override {
         const bool isState = path.ends_with(kStateFilename);
         if (isState || path.find("/blobs/") != std::string::npos) ++stateOrBlobUploads;
@@ -135,10 +141,11 @@ int main() {
     };
 
     const auto parse = [](const PB::Writer& body) { return PB::Parse(body.Data().data(), body.Size()); };
-    const auto begin = [&](const std::string& name, bool deleting = false) -> uint64_t {
+    const auto begin = [&](const std::string& name, bool deleting = false, const std::string& old = {}) -> uint64_t {
         PB::Writer request;
         request.WriteVarint(1, app);
         request.WriteString(deleting ? 4 : 3, wireName(name));
+        if (!old.empty()) request.WriteString(4, wireName(old));
         const auto reply = HandleBeginBatch(app, parse(request));
         const auto result = parse(reply.body);
         const auto* id = PB::FindField(result, 1);
@@ -152,8 +159,13 @@ int main() {
         request.WriteVarint(3, result);
         return HandleCompleteBatch(app, parse(request)).eresult;
     };
-    const auto stage = [&](const std::string& name) {
-        const auto id = begin(name);
+    const auto stage = [&](const std::string& name, const std::string& old = {}) {
+        const auto id = begin(name, false, old);
+        if (!old.empty()) {
+            PB::Writer erase;
+            erase.WriteString(2, wireName(old));
+            check(HandleDeleteFile(app, parse(erase)).eresult == kEResultOK, "stage old name in a rename");
+        }
         PB::Writer request;
         request.WriteVarint(1, app);
         request.WriteVarint(2, bytes.size());
@@ -349,14 +361,68 @@ int main() {
     concurrent.cn = change + 1;
     check(PublishCloudState(account, app, concurrent, true) && complete(stale) == kEResultFail &&
           LocalStorage::GetChangeNumber(account, app) == change, "equal target CN from another writer is not our commit");
+    check(HandleGetChangelist(app, {}).eresult == kEResultOK && ShortcutDownloadMatches(account, app, key, digest),
+          "old download is advertised before deletion");
+    CloudWorkQueue::DrainQueue();
     const auto deletion = begin(key, true);
     PB::Writer erase;
     erase.WriteString(2, wireName(key));
     check(HandleDeleteFile(app, parse(erase)).eresult == kEResultOK && HasLocalBlob(account, app, key),
           "delete remains staged before completion");
     check(complete(deletion) == kEResultOK && FetchCloudState(account, app).state.files.empty() &&
-          !HasLocalBlob(account, app, key) && content(remoteBlob) == bytes, "explicit delete commits, no shortcut GC");
+          !HasLocalBlob(account, app, key) && HandleFileDownload(app, parse(download)).eresult == kEResultFail &&
+          !ShortcutDownloadMatches(account, app, key, digest), "explicit delete commits and revokes stale GETs");
     CloudWorkQueue::DrainQueue();
+    check(!fs::exists(blockingFile / "profiles") && !fs::exists(providerRoot / legacyKey) &&
+          content(blockingFile / "other.sav" / digest) == bytes,
+          "empty inventory retires both exact CAS layouts, but not an interrupted PUT with the same hash");
+
+    const auto v1 = alias + "/v1/slot.dat", v2 = alias + "/v2/slot.dat";
+    const auto oldPath = blockingFile / "v1/slot.dat" / digest;
+    const auto newPath = blockingFile / "v2/slot.dat" / digest;
+    check(complete(stage(v1)) == kEResultOK, "commit initial version");
+    CloudWorkQueue::DrainQueue();
+    remote->failState = true;
+    check(complete(stage(v2, v1)) == kEResultFail, "rename with failed publication");
+    CloudWorkQueue::DrainQueue();
+    check(content(oldPath) == bytes && HasLocalBlob(account, app, v1), "failed rename retains the old save");
+    remote->failState = false;
+    const auto backup = blockingFile / "v1/manual.backup";
+    std::ofstream(backup) << "unmanaged";
+    remote->beforeRetire = [] { authorized = false; };
+    check(complete(stage(v2, v1)) == kEResultOK, "commit same-hash rename");
+    CloudWorkQueue::DrainQueue();
+    check(!authorized && content(oldPath) == bytes, "revocation prevents delayed deletion");
+    authorized = true;
+    remote->beforeRetire = {};
+    auto current = FetchCloudState(account, app).state;
+    check(current.files.size() == 1 && current.files.contains(v2), "only the new name is active");
+    remote->incomplete = true;
+    check(!CleanupShortcutHistory(account, app, current.cn) && content(oldPath) == bytes,
+          "incomplete CAS listing forbids cleanup");
+    remote->incomplete = false;
+    auto changedState = current;
+    ++changedState.cn;
+    remote->beforeRetire = [&] { check(PublishCloudState(account, app, changedState, true), "seed newer CN"); };
+    check(!CleanupShortcutHistory(account, app, current.cn) && content(oldPath) == bytes,
+          "recheck live state immediately before mutation");
+    remote->beforeRetire = {};
+    check(complete(stage(v2)) == kEResultOK, "later batch can retry previous cleanup");
+    CloudWorkQueue::DrainQueue();
+    check(!fs::exists(oldPath.parent_path()) && content(newPath) == bytes && fs::exists(backup),
+          "history catches up old version, preserving unknown siblings and renamed data");
+    fs::remove(backup);
+    check(CleanupShortcutHistory(account, app, LocalStorage::GetChangeNumber(account, app)) &&
+          !fs::exists(blockingFile / "v1"), "retry removes empty remnants without deleting blobs root");
+    auto inactive = Json::Parse(text(kStateFilename));
+    inactive.objVal["files"].objVal["v2/slot.dat"].objVal["ps"] = Json::Number(2);
+    check(putState(inactive), "seed deleted record");
+    const auto deletedView = HandleGetChangelist(app, {});
+    check(deletedView.eresult == kEResultOK && !PB::FindField(parse(deletedView.body), 2) &&
+          !ShortcutDownloadMatches(account, app, v2, digest), "inactive saves are not offered for download");
+    CloudWorkQueue::DrainQueue();
+    inactive.objVal["files"].objVal["v2/slot.dat"].objVal.erase("ps");
+    check(putState(inactive), "restore active save");
     auto foreign = FetchCloudState(account, app).state;
     foreign.session = {100, "other machine", 12345, "active"};
     check(PublishCloudState(account, app, foreign, true), "seed foreign session");
@@ -384,6 +450,44 @@ int main() {
     exit.WriteVarint(4, 1);
     HandleShortcutExitSync(account, app, parse(exit));
     check(!FetchCloudState(account, app).state.hasActiveSession(), "authorized inline ExitSync releases the lock");
+    CloudWorkQueue::DrainQueue();
+
+    // A game can rename a whole subtree while Steam announces only the upload.
+    const auto saves = home / ".local/share" / steamPath.directory;
+    fs::create_directories(saves / "v2");
+    fs::copy_file(newPath, saves / "v2/slot.dat");
+    std::ofstream(saves / "steam_autocloud.vdf") << "fixture";
+    std::ofstream(config / "app-sync.json") << "{\"shortcuts\":{\"" << account << "\":{\"" << app
+        << "\":{\"enabled\":true,\"path\":\"" << saves.string() << "\"}}}}";
+    PB::Writer play;
+    play.WriteVarint(2, 200);
+    check(HandleLaunchIntent(app, parse(play)).eresult == kEResultOK, "observe verified game root at launch");
+    fs::rename(saves / "v2", saves / "v3");
+    const auto v3 = alias + "/v3/slot.dat";
+    check(complete(stage(v3)) == kEResultOK, "upload version without native deletion");
+    CloudWorkQueue::DrainQueue();
+    const auto renamed = FetchCloudState(account, app).state;
+    check(renamed.files.size() == 1 && renamed.files.contains(v3) && content(newPath) == bytes,
+          "confirmed rename removes unreported old path from inventory, but session protects the remote copy");
+    HandleShortcutExitSync(account, app, parse(exit));
+    CloudWorkQueue::DrainQueue();
+    check(!fs::exists(blockingFile / "v2") && content(blockingFile / "v3/slot.dat" / digest) == bytes &&
+          content(saves / "v3/slot.dat") == bytes, "session release retires the old folder, preserving game bytes");
+
+    check(HandleLaunchIntent(app, parse(play)).eresult == kEResultOK, "observe root before an unsafe scan");
+    fs::rename(saves / "v3", saves / "v4");
+    fs::create_directory_symlink(fixture.root, saves / "link");
+    check(complete(stage(alias + "/v4/slot.dat")) == kEResultOK && FetchCloudState(account, app).state.files.contains(v3),
+          "an unexpected symlink disables inference, not the declared upload");
+    HandleShortcutExitSync(account, app, parse(exit));
+    CloudWorkQueue::DrainQueue();
+    fs::remove(saves / "link");
+    check(HandleLaunchIntent(app, parse(play)).eresult == kEResultOK, "launch on an incomplete client");
+    fs::rename(saves / "v4", saves / "v5");
+    check(complete(stage(alias + "/v5/slot.dat")) == kEResultOK && FetchCloudState(account, app).state.files.size() == 3,
+          "a partial launch inventory cannot retire saves from another PC");
+    HandleShortcutExitSync(account, app, parse(exit));
+    CloudWorkQueue::DrainQueue();
     const auto oldInventory = SerializeState(CloudAppState{});
     std::ofstream(manifest, std::ios::binary | std::ios::trunc) << oldInventory;
     check(HandleGetChangelist(app, {}).eresult == kEResultFail, "legacy state returns an RPC error, not an empty inventory");
@@ -517,6 +621,26 @@ int main() {
             ShortcutAccess::Scope scopeC(grantC, checkAuthorized, pathPcB, "different game", "Different Game");
             check(HandleGetChangelist(localPcC, {}).eresult == kEResultFail,
                   "mismatched shortcut_key fails closed instead of mixing saves");
+        }
+
+        {
+            ShortcutAccess::Scope scopeB(grantB, checkAuthorized, pathPcB, normKey, "Hollow Knight");
+            const auto wire = std::string(pathPcB.token) + std::string(pathPcB.directory) + '/' + relFile;
+            PB::Writer req;
+            req.WriteString(4, wire);
+            const auto start = HandleBeginBatch(localPcB, parse(req));
+            const auto begun = parse(start.body);
+            const auto* id = PB::FindField(begun, 1);
+            PB::Writer del, done;
+            del.WriteString(2, wire);
+            done.WriteVarint(2, id ? id->varintVal : 0);
+            done.WriteVarint(3, kEResultOK);
+            check(start.eresult == kEResultOK && id && HandleDeleteFile(localPcB, parse(del)).eresult == kEResultOK &&
+                  HandleCompleteBatch(localPcB, parse(done)).eresult == kEResultOK, "PC B commits deletion in portable slot");
+            CloudWorkQueue::DrainQueue();
+            check(!fs::exists(portableBlobPath.parent_path().parent_path()) &&
+                  FetchCloudState(account, localPcB).state.files.empty(),
+                  "portable slot uses confirmed remote base even without a previous snapshot on PC B");
         }
 
         // Explicit legacy link (empty cloudKey) on PC D reads a pre-existing legacy slot without shortcut_key.

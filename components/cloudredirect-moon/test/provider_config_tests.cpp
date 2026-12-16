@@ -1,5 +1,6 @@
 #include "cloud_provider.h"
 #include "cloud_provider_base.h"
+#include "onedrive_provider.h"
 #include <thread>
 #include "app_sync_settings.h"
 
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -42,6 +44,143 @@ public:
         return true;
     }
 };
+
+using HttpUtil::HttpResp;
+
+class GraphTransport final : public IHttpTransport {
+public:
+    std::unordered_map<std::string, HttpResp> pages;
+    std::vector<std::string> deletes;
+    int reads = 0, deleteStatus = 204;
+
+    bool Init() override { return true; }
+    void Shutdown() override {}
+    bool IsReady() const override { return true; }
+    HttpResp Request(const char* method, const char* host, const std::string& path, const std::string& body,
+                     const std::vector<std::string>& headers) override {
+        CHECK(std::string_view(host) == "graph.microsoft.com" && body.empty() &&
+              std::find(headers.begin(), headers.end(), "Authorization: Bearer fixture") != headers.end(),
+              "only authenticated Graph metadata requests or recycling");
+        if (std::string_view(method) == "GET") {
+            ++reads;
+            const auto it = pages.find(path.substr(0, path.find("?$select=")));
+            CHECK(it != pages.end(), "unexpected Graph lookup or traversal");
+            return it == pages.end() ? HttpResp{500} : it->second;
+        }
+        deletes.push_back(path);
+        CHECK(std::string_view(method) == "DELETE" &&
+              std::find(headers.begin(), headers.end(), "If-Match: \"{version},2\"") != headers.end(),
+              "recycle with the exact quoted Graph eTag");
+        return {deleteStatus};
+    }
+    HttpResp RequestUrl(const char*, const std::string&, const std::string&,
+                        const std::vector<std::string>&) override {
+        CHECK(false, "no direct URLs");
+        return {500};
+    }
+    HttpResp AuthenticatedGetWithRedirect(const std::string&, const std::string&, const std::string&) override {
+        CHECK(false, "no blob downloads");
+        return {500};
+    }
+};
+
+class TestOneDrive final : public OneDriveProvider {
+public:
+    TestOneDrive() {
+        m_transport = std::make_unique<GraphTransport>();
+        m_initialized = true;
+        m_tok.access = "fixture";
+        m_tok.expiresAt = INT64_MAX;
+    }
+    uint64_t ApiSpacingMs() const noexcept override { return 0; }
+    GraphTransport& Graph() { return static_cast<GraphTransport&>(*m_transport); }
+};
+
+static void TestOneDriveRetirement() {
+    using File = ICloudProvider::FileInfo;
+    constexpr uint32_t app = 2147484000u;
+    const std::string prefix = "42/2147484000/blobs/", sha(40, 'a');
+    const File compact{prefix + "Slot 1/" + sha, 3};
+    const File legacy{prefix + ".stm-shortcut-cloud/42/2147484000/Slot 1/" + sha, 3};
+    const std::string items = "/v1.0/me/drive/items/";
+    const auto children = [&](const std::string& id) { return items + id + "/children"; };
+    const auto entry = [](const std::string& parent, const std::string& id, const std::string& name,
+                          const std::string& facets = R"("folder":{})") {
+        return "{\"parentReference\":{\"driveId\":\"d\",\"id\":\"" + parent + "\"},\"id\":\"" + id +
+               "\",\"name\":\"" + name + "\"," + facets + "}";
+    };
+    const auto page = [](const std::string& entries, const std::string& next = {}) {
+        return HttpResp{200, "{\"value\":[" + entries + "]" + (next.empty() ? std::string{} :
+            ",\"@odata.nextLink\":\"https://graph.microsoft.com" + next + "\"") + "}"};
+    };
+    const std::string file = R"("file":{},"size":3,"eTag":"\"{version},2\"")";
+    const auto leaf = entry("slot", "old!1", sha, file);
+    TestOneDrive drive;
+    auto& graph = drive.Graph();
+    auto& get = graph.pages;
+    int checks = 0;
+    const auto allow = [&] { ++checks; return true; };
+    CHECK(!drive.RetireShortcutBlobs(42, app, {compact, {"Slot 1/" + sha, 3}}, allow) &&
+          !drive.RetireShortcutBlobs(42, app, {compact, compact}, allow) &&
+          !drive.RetireShortcutBlobs(43, app, {legacy}, allow) && graph.reads == 0,
+          "validate all full shortcut keys before looking up any IDs");
+
+    get["/v1.0/me/drive/root/children"] = page(entry("root", "cloud", "CloudRedirect"));
+    get[children("cloud")] = page(entry("cloud", "account", "42"));
+    get[children("account")] = page(entry("account", "app", "2147484000"));
+    get[children("app")] = page(entry("app", "blobs", "blobs"));
+    auto& blobs = get[children("blobs")];
+    blobs = page(entry("blobs", "other", "slot 1") + ',' + entry("blobs", "escaped", "Slot%201"));
+    CHECK(drive.RetireShortcutBlobs(42, app, {compact, legacy}, allow) && checks == 0 && graph.deletes.empty(),
+          "different spelling, percent escapes and a missing legacy tree are not matches");
+    blobs = page(entry("blobs", "slot", "Slot 1", R"("folder":{},"remoteItem":{})"));
+    CHECK(!drive.RetireShortcutBlobs(42, app, {compact}, allow), "never follow a remote shortcut");
+    blobs = page(entry("blobs", "slot", "Slot 1"));
+    auto& slot = get[children("slot")];
+    for (const auto& bad : {entry("slot", "old", sha), entry("slot", "old", sha, file + ",\"shared\":{}"),
+                            entry("slot", "old", sha, R"("file":{},"size":3,"eTag":"*")"),
+                            entry("wrong", "old", sha, file)}) {
+        slot = page(bad);
+        CHECK(!drive.RetireShortcutBlobs(42, app, {compact}, allow), "reject ambiguous OneDrive items");
+    }
+    const auto more = children("slot") + "?$skiptoken=more";
+    slot = page(leaf, more);
+    for (const auto& spelling : {sha, std::string(40, 'A')}) {
+        get[more] = page(entry("slot", "duplicate", spelling, file));
+        CHECK(!drive.RetireShortcutBlobs(42, app, {compact}, allow), "detect ambiguous names across pages");
+    }
+    get[more] = page("", more);
+    CHECK(!drive.RetireShortcutBlobs(42, app, {compact}, allow) && checks == 0 && graph.deletes.empty(),
+          "never mutate from an incomplete listing");
+
+    get[more] = page(entry("slot", "live", std::string(40, 'b'), file));
+    blobs = page(entry("blobs", "slot", "Slot 1") + ',' + entry("blobs", "alias", ".stm-shortcut-cloud"));
+    get[children("alias")] = page(entry("alias", "uid", "42"));
+    get[children("uid")] = page(entry("uid", "game", "2147484000"));
+    get[children("game")] = page(entry("game", "oldslot", "Slot 1"));
+    auto& oldSlot = get[children("oldslot")];
+    oldSlot = page(entry("oldslot", "old!2", sha, file));
+    CHECK(!drive.RetireShortcutBlobs(42, app, {compact, {legacy.path, 4}}, allow) && checks == 0 && graph.deletes.empty(),
+          "a wrong size late in the walk blocks the entire plan");
+    CHECK(!drive.RetireShortcutBlobs(42, app, {compact, legacy}, [&] { return ++checks == 1; }) &&
+          checks == 2 && graph.deletes.size() == 1, "revalidate before each independent DELETE");
+    oldSlot = page("");
+    graph.deletes.clear();
+    auto& probe = get["/v1.0/me/drive/root:/CloudRedirect/" + HttpUtil::UrlEncode(compact.path, true) + ':'];
+    probe = {200, R"({"id":"stale"})"};
+    CHECK(drive.CheckExists(compact.path) == ICloudProvider::ExistsStatus::Exists, "warm an outdated path ID");
+    probe = {404};
+    CHECK(drive.RetireShortcutBlobs(42, app, {compact, legacy}, allow) && checks == 3 &&
+          graph.deletes == std::vector<std::string>{items + "old!1"} &&
+          drive.CheckExists(compact.path) == ICloudProvider::ExistsStatus::Missing,
+          "recycle only the live ID, invalidate the cache and leave even empty legacy folders alone");
+    for (int status : {0, 412}) {
+        graph.deleteStatus = status;
+        graph.deletes.clear();
+        CHECK(!drive.RetireShortcutBlobs(42, app, {compact}, allow) && graph.deletes.size() == 1,
+              "do not replay a timed out or failed conditional delete");
+    }
+}
 
 static thread_local unsigned waitPulses = 0;
 static thread_local int listener = -1, peer = -1;
@@ -123,6 +262,7 @@ int main() {
     CHECK(ProviderDeadline::Limit(30s) == 30s && !ProviderDeadline::HasWaitPump(),
           "normal Steam requests retain their original timeout and no pump");
     TestPumpedCurl();
+    TestOneDriveRetirement();
 
     CHECK(ResolveProviderTokenPath(
               dir,

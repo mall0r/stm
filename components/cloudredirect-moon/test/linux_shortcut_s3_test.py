@@ -74,6 +74,9 @@ class S3(BaseHTTPRequestHandler):
         if self.command == "PUT":
             objects[path] = payload
             return 200, b""
+        if self.command == "DELETE":
+            del objects[path]
+            return 204, b""
         if path == "/bucket?versioning=":
             return 200, b"<VersioningConfiguration/>"
         if path == f"/bucket?list-type=2&prefix={APP}/blobs/":
@@ -105,7 +108,7 @@ class S3(BaseHTTPRequestHandler):
             if not delayed:
                 raise  # Only the intentionally delayed response may hit a closed connection.
 
-    do_HEAD = do_GET = do_PUT = handle_request
+    do_HEAD = do_GET = do_PUT = do_DELETE = handle_request
 
 
 def exercise(work, library, compiler):
@@ -154,6 +157,7 @@ def exercise(work, library, compiler):
     assert unique_connections < len(connections), f"no S3 TCP connection reused: {server.calls}"
     meta = f"/bucket/{APP}/"
     assert set(server.objects) == {BLOB, STATE, *MIRRORS}, server.objects.keys()
+    assert [path for method, path, _ in server.calls if method == "DELETE"] == [f"/bucket/{APP}/blobs/old/{NAME}/{SHA}"]
     assert server.objects[BLOB] == DATA
     assert server.objects[meta + "cn.cloudredirect"] == b"1"
     assert server.objects[meta + "root_token.cloudredirect"] == b"%LinuxHome%\n"

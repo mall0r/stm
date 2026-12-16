@@ -55,6 +55,7 @@ void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, ui
 
 #ifdef __linux__
 void BatchTracker_BeginShortcut(UploadBatchState batch);
+bool BatchTracker_UsesShortcutSlot(uint32_t accountId, uint32_t cloudApp);
 
 // Snapshot a declared operation without copying the whole batch. For a PUT,
 // require the URL's batchId and an announced SHA, then validate the grant outside the lock.

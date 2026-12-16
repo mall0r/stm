@@ -9,6 +9,7 @@
 #include "log.h"
 #include "miniz.h"
 #include "shortcut_save_key.h"
+#include "rpc_handlers.h"
 
 #include <sys/socket.h>
 #include <sys/file.h>
@@ -555,14 +556,18 @@ static void HandleConnection(int clientFd) {
         if (param == std::string_view::npos) { deny(); return; }
         expectedSha = rawFilename.substr(param + 5, 40);
         if (expectedSha.size() != 40 || expectedSha.find_first_not_of("0123456789abcdef") != expectedSha.npos ||
-            rawFilename.substr(param + 45) != ShortcutAccess::VersionQuery(grant)) {
+            rawFilename.substr(param + 45) != ShortcutAccess::VersionQuery(grant) ||
+            !CloudIntercept::ShortcutDownloadMatches(accountId, appId, filename, expectedSha)) {
             deny();
             return;
         }
     }
     bool found = false;
     std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found, expectedSha);
-    if (shortcut && !permitted()) { deny(); return; }
+    if (shortcut && (!permitted() || !CloudIntercept::ShortcutDownloadMatches(accountId, appId, filename, expectedSha))) {
+        deny();
+        return;
+    }
     
     if (!found) {
         LOG("[HttpServer] File not found (local or cloud): %s", filename.c_str());

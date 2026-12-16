@@ -43,7 +43,7 @@ static void check_transport(const char* host) {
           "parallel requests on one transport must have independent handles and buffers");
 }
 
-static void roundtrip() {
+static void roundtrip(S3Provider& provider) {
     constexpr uint32_t account = 77, app = 0xf0000001u;
     const ShortcutAccess::Grant grant{1, account, app};
     ShortcutAccess::Scope scope(grant, [](const ShortcutAccess::Grant&) noexcept { return true; });
@@ -58,6 +58,11 @@ static void roundtrip() {
     CloudAppState state;
     state.cn = 1;
     state.files[name] = {sha, file.expected.timestamp, bytes.size()};
+    const auto old = std::to_string(account) + '/' + std::to_string(app) + "/blobs/old/slot 1.sav/" + ShaToHex(sha);
+    check(provider.Upload(old, bytes.data(), bytes.size()), "seed a retired key with identical bytes");
+    const std::vector<ICloudProvider::FileInfo> obsolete{{old, bytes.size()}};
+    check(!provider.RetireShortcutBlobs(account, app, obsolete, [] { return false; }), "respect revoked grant");
+    check(provider.RetireShortcutBlobs(account, app, obsolete, [] { return true; }), "retire exact S3 key");
     check(PublishCloudState(account, app, state, false, &base), "verify blob and publish state");
     CloudWorkQueue::DrainQueue();
 
@@ -87,8 +92,9 @@ int main(int argc, char** argv) {
         check_transport(argv[2]);
         auto provider = std::make_unique<S3Provider>();
         check(provider->Init(std::string(argv[1]) + "/s3.json"), "initialize S3 provider");
+        auto* active = provider.get();
         CloudStorage::Init(argv[1], std::move(provider));
-        roundtrip();
+        roundtrip(*active);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         CloudStorage::Shutdown();
