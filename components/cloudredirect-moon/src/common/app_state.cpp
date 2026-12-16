@@ -728,15 +728,15 @@ static std::string_view ShortcutMirrorToken(uint32_t accountId, uint32_t appId) 
     return path && path.token == ShortcutSaveKey::DataToken ? ShortcutSaveKey::DataToken : ShortcutSaveKey::NativeToken;
 }
 
-void ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn) {
-    if (!cn || !ShortcutSaveKey::IsShortcut(appId) || IsShuttingDown()) return;
+bool ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn) {
+    if (!cn || !ShortcutSaveKey::IsShortcut(appId) || IsShuttingDown()) return false;
     const auto context = ShortcutAccess::CaptureContext(accountId, appId);
-    if (!context.grant.token) return;
+    if (!context.grant.token) return false;
 
     std::lock_guard lock(g_mirrorCheckMutex);
     auto& last = g_mirrorChecks[ServeCacheKey(accountId, appId)];
     const auto now = NowMs();
-    if (last.grant == context.grant && last.cn == cn && now < last.checkAfterMs) return;
+    if (last.grant == context.grant && last.cn == cn && now < last.checkAfterMs) return false;
     CloudWorkQueue::WorkItem work{};
     work.type = CloudWorkQueue::WorkItem::ShortcutMirrors;
     work.cloudPath = CloudMetadataPath(accountId, context.grant.CloudApp(), kStateFilename);
@@ -746,6 +746,7 @@ void ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn) {
     work.shortcutRootToken = ShortcutMirrorToken(accountId, appId);
     CloudWorkQueue::EnqueueWork(std::move(work));
     last = {context.grant, cn, now + 180000};
+    return true;
 }
 
 bool RepairShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t minCN, std::string_view token) {

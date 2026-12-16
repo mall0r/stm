@@ -49,8 +49,8 @@ public:
             ++uploads;
         } else {
             CHECK(std::strcmp(method, "GET") == 0, "catalog requests must be read-only");
-            CHECK(path.starts_with("/drive/v3/files?") || path == "/drive/v3/files/root?fields=id" ||
-                  path == "/drive/v3/files/state?alt=media", "only reads Drive metadata or the synthetic state");
+            CHECK(path.starts_with("/drive/v3/files?") || path == "/drive/v3/files/state?alt=media",
+                  "drive.file allows listing app files, not a direct read of My Drive");
         }
         size_t next = urls.size();
         urls.push_back(path);
@@ -405,7 +405,8 @@ static void TestShortcutRetirement() {
     const File compact{prefix + "v81/x.dat/" + sha, 3};
     const File legacy{prefix + ".stm-shortcut-cloud/42/2147484000/v81/x.dat/" + sha, 3};
     const File direct{prefix + "x.dat/" + sha, 3};
-    const auto myDrive = HttpResp{200, R"({"id":"my-drive"})"};
+    // files.get(root) returns 404 with drive.file. The list query accepts
+    // 'root' but the returned folder has the actual My Drive ID as its parent.
     const auto root = DriveEntry("cloud", "CloudRedirect", "my-drive");
     const auto version = DriveEntry("version", "v81", "blobs");
     const auto slot = DriveEntry("slot", "x.dat", "version");
@@ -414,7 +415,7 @@ static void TestShortcutRetirement() {
     const auto twoSlots = DrivePage(top + ',' + DriveEntry("y", "y.dat", "blobs"));
     const auto twoLeaves = DrivePage(leaf + ',' + DriveEntry("second", sha, "y", false));
     const auto script = [&](const std::vector<HttpResp>& pages) {
-        std::vector<HttpResp> responses{myDrive, DrivePage(root), DrivePage(DriveEntry("account", "42", "cloud")),
+        std::vector<HttpResp> responses{DrivePage(root), DrivePage(DriveEntry("account", "42", "cloud")),
             DrivePage(DriveEntry("app", "2147484000", "account")), DrivePage(DriveEntry("blobs", "blobs", "app"))};
         responses.insert(responses.end(), pages.begin(), pages.end());
         return responses;
@@ -441,10 +442,12 @@ static void TestShortcutRetirement() {
             return drive.ReadAppState("42/2147484000/state.cloudredirect", bytes) == ICloudProvider::StateRead::Downloaded;
         };
         const auto& urls = drive.Urls();
-        CHECK(drive.RetireShortcutBlobs(42, app, {compact, legacy}, authorized) && urls.size() == 18 &&
-              urls[1].find(HttpUtil::UrlEncode("'my-drive' in parents")) != std::string::npos &&
-              urls[8].find("pageToken=more") != std::string::npos &&
-              urls[14] == "/drive/v3/files/alias?fields=id,trashed" && urls[17] == "/drive/v3/files/old?fields=id,trashed",
+        CHECK(drive.RetireShortcutBlobs(42, app, {compact, legacy}, authorized) && urls.size() == 17 &&
+              urls[0].find(HttpUtil::UrlEncode("'root' in parents")) != std::string::npos &&
+              urls[0].find(HttpUtil::UrlEncode("name='CloudRedirect'")) != std::string::npos &&
+              urls[1].find(HttpUtil::UrlEncode("'cloud' in parents")) != std::string::npos &&
+              urls[7].find("pageToken=more") != std::string::npos &&
+              urls[13] == "/drive/v3/files/alias?fields=id,trashed" && urls[16] == "/drive/v3/files/old?fields=id,trashed",
               "recheck state before each PATCH; collapse the verified legacy tree but keep unknown siblings on page two");
         for (const auto& url : urls) {
             if (!url.starts_with("/drive/v3/files?q=")) continue;
@@ -456,7 +459,7 @@ static void TestShortcutRetirement() {
     }
     {
         auto responses = script({DrivePage(version), DrivePage(slot), DrivePage(leaf)});
-        responses.erase(responses.begin()); // ordinary listing uses the root alias
+
         const auto retry = script({DrivePage(version + ',' + slot), trashed("version")});
         const auto absent = script({DrivePage("")});
         responses.insert(responses.end(), retry.begin(), retry.end());
@@ -472,6 +475,35 @@ static void TestShortcutRetirement() {
               drive.Urls().back().find(HttpUtil::UrlEncode("'version' in parents")) == std::string::npos,
               "a verified absent path succeeds without a mutation or stale prefetch");
     }
+    {
+        // A rotating save tree: six live versions and 17 retired versions with
+        // three CAS leaves each. The second batch crosses the 32-parent limit.
+        std::vector<File> old;
+        std::string versions, slots, first, second;
+        const auto append = [](std::string& page, const std::string& entry) {
+            if (!page.empty()) page += ',';
+            page += entry;
+        };
+        for (int i = 1; i <= 23; ++i) {
+            const auto v = "v" + std::to_string(i);
+            append(versions, DriveEntry(v, v, "profile"));
+            if (i > 17) continue;
+            for (const auto name : {"0", "1", "manifest"}) {
+                const auto id = v + '-' + name;
+                append(slots, DriveEntry(id, name, v));
+                append(old.size() < 32 ? first : second, DriveEntry("blob-" + id, sha, id, false));
+                old.push_back({prefix + "profile/" + v + '/' + name + '/' + sha, 3});
+            }
+        }
+        auto responses = script({DrivePage(DriveEntry("profile", "profile", "blobs")), DrivePage(versions),
+                                 DrivePage(slots), DrivePage(first), DrivePage(second)});
+        for (int i = 1; i <= 17; ++i) responses.push_back(trashed("v" + std::to_string(i)));
+        DriveTestProvider drive(std::move(responses));
+        drive.Transport().allowTrash = true;
+        int checks = 0;
+        CHECK(drive.RetireShortcutBlobs(42, app, old, [&] { ++checks; return true; }) && checks == 17,
+              "move exactly 17 verified old versions to trash, not the shared profile or its six live versions");
+    }
     const auto reject = [&](std::vector<HttpResp> responses, const std::vector<File>& keys) {
         const auto count = responses.size();
         DriveTestProvider drive(std::move(responses));
@@ -483,25 +515,31 @@ static void TestShortcutRetirement() {
     reject({}, {{prefix + "x.dat/" + std::string(40, 'A'), 3}});
     reject({}, {compact, compact});
     reject({}, {{"42/2147484001/blobs/x.dat/" + sha, 3}});
-    reject({myDrive, DrivePage(root, "next"), DrivePage(DriveEntry("dup", "CloudRedirect", "my-drive"))}, {direct});
+    reject({HttpResp{404}}, {direct});
+    reject({DrivePage(root, "next"), DrivePage(DriveEntry("dup", "CloudRedirect", "my-drive"))}, {direct});
+    reject({DrivePage(DriveEntry("cloud", "CloudRedirect", "cloud"))}, {direct});
+    reject({DrivePage(DriveEntry("cloud", "CloudRedirect", "bad/id"))}, {direct});
+    reject({DrivePage(R"({"id":"cloud","name":"CloudRedirect","mimeType":"application/vnd.google-apps.folder"})")}, {direct});
+    reject({DrivePage(root), DrivePage(DriveEntry("account", "42", "detached"))}, {direct});
+    reject({DrivePage(root), DrivePage(DriveEntry("my-drive", "42", "cloud"))}, {direct});
     reject(script({DrivePage(top), DrivePage(leaf, "next"), DrivePage(DriveEntry("dup", sha, "slot", false))}), {direct});
     reject(script({twoSlots, twoLeaves}), {direct, {prefix + "y.dat/" + sha, 4}});
     reject(script({DrivePage(top), DrivePage(DriveEntry("bad", sha, "detached", false))}), {direct});
     reject(script({DrivePage(top), DrivePage(DriveEntry("app", sha, "slot", false))}), {direct});
     reject(script({DrivePage(R"({"id":"s","name":"x.dat","parents":["blobs"],"mimeType":"application/vnd.google-apps.shortcut"})")}), {direct});
     reject(script({DrivePage(top), DrivePage(leaf, "more"), HttpResp{200, R"({"files":[],"incompleteSearch":true})"}}), {direct});
-    reject({myDrive, DrivePage("", "a"), DrivePage("", "b"), DrivePage("", "a")}, {direct});
+    reject({DrivePage("", "a"), DrivePage("", "b"), DrivePage("", "a")}, {direct});
     {
         DriveTestProvider drive(script({twoSlots, twoLeaves, trashed("slot")}));
         drive.Transport().allowTrash = true;
         int checks = 0;
         CHECK(!drive.RetireShortcutBlobs(42, app, {direct, {prefix + "y.dat/" + sha, 3}}, [&] { return ++checks == 1; }) &&
-              checks == 2 && drive.Urls().size() == 8, "revoked authorization stops the next independent PATCH");
+              checks == 2 && drive.Urls().size() == 7, "revoked authorization stops the next independent PATCH");
     }
     for (const auto& failure : {HttpResp{0}, trashed("wrong-id")}) {
         DriveTestProvider drive(script({DrivePage(top), DrivePage(leaf), failure}));
         drive.Transport().allowTrash = true;
-        CHECK(!drive.RetireShortcutBlobs(42, app, {direct}, [] { return true; }) && drive.Urls().size() == 8,
+        CHECK(!drive.RetireShortcutBlobs(42, app, {direct}, [] { return true; }) && drive.Urls().size() == 7,
               "never replay or accept an unconfirmed trash operation");
     }
 }

@@ -801,7 +801,13 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             fetchedState = state;
             haveFetchedState = true;
 #ifdef __linux__
-            if (shortcut) CloudStorage::ScheduleShortcutMirrors(accountId, appId, cloudCN);
+            if (shortcut) {
+                // Steam may have quit before the previous cleanup finished. Share
+                // the mirror check's grant/CN gate, not a scan on every native read.
+                const bool freshCheck = CloudStorage::ScheduleShortcutMirrors(accountId, appId, cloudCN);
+                if (freshCheck && state.session == CloudStorage::SessionLock{})
+                    CloudStorage::ScheduleShortcutCleanup(accountId, appId, cloudCN);
+            }
 #endif
 
             // Read-only: serve cloud state, don't advance localCN. Adopting it before

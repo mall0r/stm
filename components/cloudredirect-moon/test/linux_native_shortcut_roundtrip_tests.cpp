@@ -37,9 +37,11 @@ struct TestProvider final : LocalDiskProvider {
     const std::thread::id rpcThread = std::this_thread::get_id();
     std::atomic<bool> failState{false}, failBlob{false}, revokeAfterUpload{false}, incomplete{false};
     std::atomic<int> uploadCalls{0}, stateOrBlobUploads{0};
+    std::atomic<int> retireCalls{0}, failRetireThrough{0};
     std::function<void()> beforeRetire;
     bool RetireShortcutBlobs(uint32_t accountId, uint32_t appId, const std::vector<FileInfo>& obsolete,
                              const std::function<bool()>& stillCurrent) override {
+        if (++retireCalls <= failRetireThrough) return false;
         if (beforeRetire) beforeRetire();
         return LocalDiskProvider::RetireShortcutBlobs(accountId, appId, obsolete, stillCurrent);
     }
@@ -469,10 +471,13 @@ int main() {
     const auto renamed = FetchCloudState(account, app).state;
     check(renamed.files.size() == 1 && renamed.files.contains(v3) && content(newPath) == bytes,
           "confirmed rename removes unreported old path from inventory, but session protects the remote copy");
+    const auto beforeRelease = remote->retireCalls.load();
+    remote->failRetireThrough = beforeRelease + 1;
     HandleShortcutExitSync(account, app, parse(exit));
     CloudWorkQueue::DrainQueue();
-    check(!fs::exists(blockingFile / "v2") && content(blockingFile / "v3/slot.dat" / digest) == bytes &&
-          content(saves / "v3/slot.dat") == bytes, "session release retires the old folder, preserving game bytes");
+    check(remote->retireCalls == beforeRelease + 2 && !fs::exists(blockingFile / "v2") &&
+          content(blockingFile / "v3/slot.dat" / digest) == bytes && content(saves / "v3/slot.dat") == bytes,
+          "session release retries a transient cleanup failure, preserving the current folder and game bytes");
 
     check(HandleLaunchIntent(app, parse(play)).eresult == kEResultOK, "observe root before an unsafe scan");
     fs::rename(saves / "v3", saves / "v4");
@@ -635,12 +640,29 @@ int main() {
             del.WriteString(2, wire);
             done.WriteVarint(2, id ? id->varintVal : 0);
             done.WriteVarint(3, kEResultOK);
+            const auto beforeDelete = remote->retireCalls.load();
+            remote->failRetireThrough = beforeDelete + 3;
             check(start.eresult == kEResultOK && id && HandleDeleteFile(localPcB, parse(del)).eresult == kEResultOK &&
                   HandleCompleteBatch(localPcB, parse(done)).eresult == kEResultOK, "PC B commits deletion in portable slot");
             CloudWorkQueue::DrainQueue();
-            check(!fs::exists(portableBlobPath.parent_path().parent_path()) &&
+            check(remote->retireCalls == beforeDelete + 2 && content(portableBlobPath) == pcABytes &&
                   FetchCloudState(account, localPcB).state.files.empty(),
-                  "portable slot uses confirmed remote base even without a previous snapshot on PC B");
+                  "a persistent cleanup failure stops after one retry without undoing the commit");
+            remote->failRetireThrough = 0;
+        }
+        {
+            auto reconnected = grantB;
+            reconnected.token += 1ull << 32;
+            ShortcutAccess::Scope scopeB(reconnected, checkAuthorized, pathPcB, normKey, "Hollow Knight");
+            const auto beforeRead = remote->retireCalls.load();
+            const auto stateBefore = content(portableStatePath);
+            check(HandleGetChangelist(localPcB, {}).eresult == kEResultOK, "reconnect reads the unlocked portable slot");
+            CloudWorkQueue::DrainQueue();
+            check(!fs::exists(portableBlobPath.parent_path().parent_path()) && content(portableStatePath) == stateBefore,
+                  "a fresh read resumes cleanup from the confirmed portable base without another commit");
+            check(HandleGetChangelist(localPcB, {}).eresult == kEResultOK, "repeat the same changelist");
+            CloudWorkQueue::DrainQueue();
+            check(remote->retireCalls == beforeRead + 1, "repeated reads do not rescan history for the same grant and CN");
         }
 
         // Explicit legacy link (empty cloudKey) on PC D reads a pre-existing legacy slot without shortcut_key.

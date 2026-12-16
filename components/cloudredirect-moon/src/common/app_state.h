@@ -115,7 +115,8 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
 
 #ifdef __linux__
 // Compatibility files follow committed shortcut state, never the reverse.
-void ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn);
+// Returns true only when a fresh check was queued for this grant and CN.
+bool ScheduleShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t cn);
 // Queue worker only, with the scope captured from the native RPC restored.
 bool RepairShortcutMirrors(uint32_t accountId, uint32_t appId, uint64_t minCN, std::string_view token);
 #endif

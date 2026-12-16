@@ -358,11 +358,17 @@ static void WorkerLoop(int threadId) {
                 const auto& grant = item.shortcut.grant;
                 ShortcutAccess::Scope scope(grant, item.shortcut.check, {},
                                             item.shortcut.cloudKey, item.shortcut.cloudName);
-                // Don't retry stale deletions as ordinary queue work. The next
-                // commit or session release can recompute them from history.
                 if (!g_shuttingDown.load() && ShortcutAccess::Valid(grant) &&
-                    !CloudStorage::CleanupShortcutHistory(grant.account, grant.app, item.shortcutCN))
+                    !CloudStorage::CleanupShortcutHistory(grant.account, grant.app, item.shortcutCN)) {
                     LOG("[CloudStorage] Shortcut cleanup deferred for app %u CN=%llu", grant.app, item.shortcutCN);
+                    // A large backlog can outlive one provider budget. Retry the
+                    // entire authorization and discovery once, never a saved delete.
+                    if (!g_shuttingDown.load() && item.transferRetries++ == 0 && ShortcutAccess::Valid(grant) &&
+                        LocalStorage::GetChangeNumber(grant.account, grant.CloudApp()) == item.shortcutCN) {
+                        item.notBefore = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_retryBackoffUnitMs.load());
+                        requeued = RequeueFromWorker(std::move(item));
+                    }
+                }
                 success = true;
                 break;
             }
@@ -567,9 +573,9 @@ void EnqueueWork(WorkItem item) {
 static bool RequeueFromWorker(WorkItem item) {
     std::lock_guard<std::mutex> lock(g_queueMutex);
 #ifdef __linux__
-    if (item.type == WorkItem::ShortcutMirrors &&
+    if ((item.type == WorkItem::ShortcutMirrors || item.type == WorkItem::ShortcutCleanup) &&
         std::any_of(g_workQueue.begin(), g_workQueue.end(), [&](const WorkItem& queued) {
-            return queued.type == WorkItem::ShortcutMirrors && queued.cloudPath == item.cloudPath;
+            return queued.type == item.type && queued.cloudPath == item.cloudPath;
         })) return false;
 #endif
     if (item.type == WorkItem::Upload) {

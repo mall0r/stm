@@ -561,6 +561,7 @@ bool GoogleDriveProvider::ListChildren(const std::vector<std::string>& parents, 
                                        std::vector<DriveFileInfo>& result, BlobRetirement* retirement,
                                        const std::string& exactName) {
     if (parents.empty()) return false;
+    const bool rootLookup = retirement && parents.size() == 1 && parents.front() == "root" && exactName == "CloudRedirect";
     std::string q;
     for (const auto& parent : parents) {
         if (!q.empty()) q += " or ";
@@ -581,37 +582,52 @@ bool GoogleDriveProvider::ListChildren(const std::vector<std::string>& parents, 
             url += "&pageToken=" + UrlEncode(pageToken);
         auto r = ApiGet(url);
         if (r.status == 404 && parents.size() == 1) InvalidateFolderById(parents.front());
+        const auto reject = [&](const char* reason) {
+            if (retirement) LOG("[GDrive] Shortcut cleanup: %s refused (HTTP %d): %s",
+                                rootLookup ? "root lookup" : exactName.empty() ? "blob listing" : "folder lookup",
+                                r.status, reason);
+            return false;
+        };
         Json::Value j;
-        if (r.status != 200 || !Json::ParseStrict(r.body, j) || j["files"].type != Json::Type::Array ||
+        if (r.status != 200) return reject("request failed");
+        if (!Json::ParseStrict(r.body, j) || j["files"].type != Json::Type::Array ||
             (j.has("incompleteSearch") && (j["incompleteSearch"].type != Json::Type::Bool || j["incompleteSearch"].boolean())) ||
-            (j.has("nextPageToken") && j["nextPageToken"].type != Json::Type::String)) return false;
+            (j.has("nextPageToken") && j["nextPageToken"].type != Json::Type::String)) return reject("invalid or incomplete page");
         const auto& files = j["files"];
         for (const auto& file : files.arrVal) {
             DriveFileInfo df;
             df.id = file["id"].str();
             df.name = file["name"].str();
             const auto& mime = file["mimeType"].str();
-            if (df.id.empty() || df.name.empty() || mime.empty()) return false;
+            if (df.id.empty() || df.name.empty() || mime.empty()) return reject("missing metadata");
             if (retirement) {
                 if (!IsUrlSafeId(df.id) || !retirement->ids.insert(df.id).second ||
                     (!exactName.empty() && df.name != exactName) || mime == "application/vnd.google-apps.shortcut" ||
-                    file.has("shortcutDetails")) return false;
-                if (file.has("trashed") && (file["trashed"].type != Json::Type::Bool || file["trashed"].boolean())) return false;
+                    file.has("shortcutDetails")) return reject("invalid, repeated or unexpected item");
+                if (file.has("trashed") && (file["trashed"].type != Json::Type::Bool || file["trashed"].boolean()))
+                    return reject("invalid trash state");
             }
             if (parents.size() == 1 && !retirement) df.parent = parents.front();
             else {
                 const auto& ids = file["parents"];
-                if (ids.type != Json::Type::Array || ids.size() != 1) return false;
+                if (ids.type != Json::Type::Array || ids.size() != 1) return reject("missing or ambiguous parent");
                 df.parent = ids[size_t{0}].str();
-                if (std::find(parents.begin(), parents.end(), df.parent) == parents.end()) return false;
+                if (rootLookup) {
+                    // The root-scoped query establishes membership. Drive returns the
+                    // real root ID in parents; reserve it against cycles below this point.
+                    if (!IsUrlSafeId(df.parent) || !retirement->ids.insert(df.parent).second)
+                        return reject("invalid or repeated root ID");
+                } else if (std::find(parents.begin(), parents.end(), df.parent) == parents.end()) {
+                    return reject("unexpected parent");
+                }
             }
             if (!retirement) df.modifiedTime = Iso8601ToUnix(file["modifiedTime"].str());
             const auto& sizeStr = file["size"].str();
-            if (retirement && file.has("size") && (sizeStr.empty() || sizeStr.front() == '-')) return false;
+            if (retirement && file.has("size") && (sizeStr.empty() || sizeStr.front() == '-')) return reject("invalid size");
             if (!sizeStr.empty()) {
                 const auto end = sizeStr.data() + sizeStr.size();
                 const auto [ptr, ec] = std::from_chars(sizeStr.data(), end, df.size);
-                if (ec != std::errc{} || ptr != end || df.size < 0) return false;
+                if (ec != std::errc{} || ptr != end || df.size < 0) return reject("invalid size");
             } else if (!foldersOnly) {
                 df.size = -1;
             }
@@ -621,7 +637,7 @@ bool GoogleDriveProvider::ListChildren(const std::vector<std::string>& parents, 
         }
 
         pageToken = j["nextPageToken"].str();
-        if (!pageToken.empty() && !pages.insert(pageToken).second) return false;
+        if (!pageToken.empty() && !pages.insert(pageToken).second) return reject("repeated page token");
     } while (!pageToken.empty());
     return true;
 }
@@ -754,18 +770,18 @@ bool GoogleDriveProvider::RetireShortcutBlobs(uint32_t accountId, uint32_t appId
         AddShortcutBlobPath(wanted, relative);
     }
 
-    // Drive returns the actual parent ID, not the 'root' alias. Never use the
-    // normal find-or-repair helpers or filter out same-name non-folders here.
-    const auto root = ApiGet("/drive/v3/files/root?fields=id");
-    Json::Value drive;
-    if (root.status != 200 || !Json::ParseStrict(root.body, drive) || !IsUrlSafeId(drive["id"].str())) return false;
-    auto parent = drive["id"].str();
+    // With drive.file, files.get(root) can return 404 even though files.list
+    // permits 'root' in parents. Never repair or hide same-name items here.
+    std::string parent = "root";
     BlobRetirement plan;
-    plan.ids = {"root", parent};
+    plan.ids.insert(parent);
     const auto descend = [&](const std::string& name, const std::string& cacheKey) {
         std::vector<DriveFileInfo> matches;
-        if (!parent.empty() && (!ListChildren({parent}, false, matches, &plan, name) || matches.size() > 1 ||
-            (!matches.empty() && !matches.front().isFolder))) return false;
+        if (!parent.empty() && !ListChildren({parent}, false, matches, &plan, name)) return false;
+        if (matches.size() > 1 || (!matches.empty() && !matches.front().isFolder)) {
+            LOG("[GDrive] Shortcut cleanup: ambiguous path or non-folder ancestor");
+            return false;
+        }
         parent = matches.empty() ? std::string{} : std::move(matches.front().id);
         // A reentrant ReadAppState must see the same app we just resolved.
         std::lock_guard lock(m_folderMtx);
@@ -780,9 +796,16 @@ bool GoogleDriveProvider::RetireShortcutBlobs(uint32_t accountId, uint32_t appId
     if (parent.empty()) return true;
 
     std::vector<RemoteFile> files;
-    if (!ListShortcutBlobs(parent, files, &wanted, &plan)) return false;
-    for (const auto& file : files)
-        if (static_cast<uint64_t>(file.size) != sizes.at(file.relativePath)) return false;
+    if (!ListShortcutBlobs(parent, files, &wanted, &plan)) {
+        LOG("[GDrive] Shortcut cleanup: incomplete or ambiguous blob tree");
+        return false;
+    }
+    for (const auto& file : files) {
+        if (static_cast<uint64_t>(file.size) != sizes.at(file.relativePath)) {
+            LOG("[GDrive] Shortcut cleanup: historical blob size mismatch");
+            return false;
+        }
+    }
 
     // Any unrequested child protects its entire ancestry. Trash only the
     // highest fully verified subtree, including empty remnants of a retry.
@@ -794,18 +817,29 @@ bool GoogleDriveProvider::RetireShortcutBlobs(uint32_t accountId, uint32_t appId
         // ApiRequest retries timeouts without reauthorizing. An ambiguous
         // PATCH needs a new live walk, not a replay against a possibly moved ID.
         const auto token = GetAccessToken();
-        if (token.empty() || !stillCurrent() || !StartApiCall()) return false;
+        if (token.empty() || !stillCurrent() || !StartApiCall()) {
+            LOG("[GDrive] Shortcut cleanup: trash not authorized or request budget exhausted");
+            return false;
+        }
         const auto r = Request("PATCH", ApiHost(), "/drive/v3/files/" + id + "?fields=id,trashed",
                                R"({"trashed":true})", {"Authorization: Bearer " + token, "Content-Type: application/json"});
         Json::Value updated;
-        return !NoteRateLimit("PATCH", 1, r) && r.status == 200 && Json::ParseStrict(r.body, updated) &&
-               updated["id"].str() == id && updated["trashed"].boolean();
+        if (NoteRateLimit("PATCH", 1, r) || r.status != 200 || !Json::ParseStrict(r.body, updated) ||
+            updated["id"].str() != id || !updated["trashed"].boolean()) {
+            LOG("[GDrive] Shortcut cleanup: trash not confirmed (HTTP %d)", r.status);
+            return false;
+        }
+        return true;
     };
     bool ok = true;
+    size_t trashed = 0;
     for (const auto& [folder, id] : plan.edges) {
         if (!plan.keep.contains(folder) || plan.keep.contains(id)) continue;
         if (!trash(id)) { ok = false; break; }
+        ++trashed;
     }
+    LOG("[GDrive] Shortcut cleanup: %zu obsolete blobs found, %zu files or subtrees moved to trash",
+        files.size(), trashed);
 
     // Drop stale children even on absence or partial failure, in one pass.
     const auto stale = [&](const auto& entry) {
