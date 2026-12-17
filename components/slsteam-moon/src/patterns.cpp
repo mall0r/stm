@@ -826,27 +826,27 @@ namespace Patterns
 			&g_modSteamUI,
 			"Patterns::SteamUI::GetAppByID"
 		};
-		// (source, appid, change_flags) at 0x1b1b100, the function that walks
-		// the "AppChangeNotification" listeners; it skips appid 7 and looks
-		// the app up through GetAppByID first, as on i386.
+		// (source, appid, change_flags) at 0x1c33240 (Dec 16 2026 steamui.so),
+		// the function that walks the "AppChangeNotification" listeners; it
+		// skips appid 7 and looks the app up through GetAppByID first.
 		Pattern_t MarkAppChange
 		{
 			"CUpdateManager::MarkAppChange",
-			"41 57 41 89 F7 41 56 41 55 41 54 55 48 89 FD 53 48 83 EC 28 48 8B 05 ? ? ? ? 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 18 89 D3 8B 10 85 DB 0F 94 C0 85 F6 0F 94 C1",
+			"41 57 41 56 41 55 41 54 55 53 48 83 EC 48 85 F6 48 89 7C 24 20 89 D7 89 54 24 14 89 74 24 18 64 48 8B 04 25 28 00 00 00",
 			SigFollowMode::None,
 			&g_modSteamUI,
 			"Patterns::SteamUI::MarkAppChange"
 		};
 		// FillInAppOverview's inlined OwnershipFlags read right before it
-		// emits "eAppOwnershipFlags": `mov edx,[r14+0x1c]` (0x19c1fde), then
-		// rdi=sink, rsi=name and the emitter call. The 0x1c displacement
+		// emits "eAppOwnershipFlags": `mov edx,[r14+0x1c]` (0x1ad32b1), then
+		// rsi=name, rdi=sink and the emitter call. The 0x1c displacement
 		// stays pinned for the same reason as on i386 (the neighbouring
 		// fields share the shape); the modrm byte is the wildcard and
 		// LibraryRemovalPolicy::deriveOwnershipOffset checks it.
 		Pattern_t OwnershipFlagsReference
 		{
 			"CSteamApp::OwnershipFlagsReference",
-			"41 8B ? 1C 48 8B BD ? ? ? ? 48 8D 35 ? ? ? ? E8",
+			"41 8B ? 1C 48 8D 35 ? ? ? ? 4C 89 FF E8",
 			SigFollowMode::None,
 			&g_modSteamUI,
 			"Patterns::SteamUI::OwnershipFlagsReference"
@@ -893,12 +893,13 @@ namespace Patterns
 
 	namespace CUser
 	{
+		// x86-64 (Dec 16 2026 steamclient.so 0x1a305c0): direct entry match
+		// for CUser::CheckAppOwnership ("CheckAppOwnership" VProf scope).
 		Pattern_t CheckAppOwnership
 		{
 			"CUser::CheckAppOwnership",
-			"48 89 E8 31 ED",
-			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xD6, 0x89, 0x49, 0x56, 0x41, 0x57, 0x41 }
+			"41 57 41 56 41 55 41 54 55 48 89 D5 53 48 81 EC ? ? 00 00 48 8B 05 ? ? ? ? 48 89 7C 24 ? 89 74 24 ? 64 48 8B 1C 25 28 00 00 00",
+			SigFollowMode::None
 		};
 		Pattern_t GetSubscribedApps
 		{
@@ -907,10 +908,13 @@ namespace Patterns
 			SigFollowMode::PrologueUpwards,
 			std::vector<int16_t> { 0x55, 0x41, 0x56, 0x41, 0x57, 0x41 }
 		};
+		// Extended past the trailing `mov r13,[r14+disp32]; cmp byte [r14+...]`
+		// so the call site converges uniquely on client-pipe PostCallback
+		// (0x11b7a40) rather than also matching the all-pipes overload.
 		Pattern_t PostCallback
 		{
 			"CUser::PostCallback",
-			"E8 ? ? ? ? 4D 8B AE",
+			"E8 ? ? ? ? 4D 8B AE ? ? 00 00 41 80 BE",
 			SigFollowMode::Relative,
 			nullptr,
 			"Patterns::CUser::PostCallback"
@@ -922,10 +926,12 @@ namespace Patterns
 			SigFollowMode::PrologueUpwards,
 			std::vector<int16_t> { 0x55, 0x41, 0x56, 0x41, 0x57, 0x41 }
 		};
+		// GameID type decode (`xor eax,eax; movzx eax,byte [r8+3]; ...; and eax,3;
+		// cmp al,2`) near the top of CUser::SpawnGameId (0x1a63ec0).
 		Pattern_t SpawnGameId
 		{
 			"CUser::SpawnGameId",
-			"31 C0 41 80 78",
+			"31 C0 41 0F B6 40 03 48 C7 85 ? ? FF FF 00 00 00 00 83 E0 03 3C 02",
 			SigFollowMode::PrologueUpwards,
 			std::vector<int16_t> { 0xE5, 0x89, 0x48, 0x55 }
 		};
@@ -958,14 +964,14 @@ namespace Patterns
 			"41 54 49 89 FC 55 53 8B 9F ? ? 00 00 83 EB 01 78 ? 48 63 C3 48 8D 2C 80 48 C1 E5 04 EB ? 90 83 EB 01 48 83 ED 50 83 FB FF 74 ? 49 8B 84 24 ? ? 00 00 48 01 E8 83 78 14 50",
 			SigFollowMode::None
 		};
-		// x86-64 (0x18e5180): (CUser*). Tests the changed-license count at
-		// this+0x23c4 (CUser::BUpdateLicenses, named by its assert string,
-		// reads the same field), then posts callback 0x7d with the
-		// "17LicensesUpdated_t" type name, like the i386 function.
+		// x86-64 (0x1a2bb00): (CUser*). Tests the changed-license count at
+		// this+0x251c (previously +0x23c4; CUser::BUpdateLicenses reads the
+		// same field), then posts callback 0x7d with the "17LicensesUpdated_t"
+		// type name. Wildcards the count register (r9d/r10d) and spill offset.
 		Pattern_t NotifyLicensesUpdated
 		{
 			"CUser::NotifyLicensesUpdated",
-			"41 57 41 56 41 55 41 54 55 53 48 81 EC ? ? 00 00 44 8B 8F ? ? 00 00 48 89 7C 24 28 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? 00 00 31 C0 45 85 C9 0F 8E",
+			"41 57 41 56 41 55 41 54 55 53 48 81 EC ? ? 00 00 44 8B ? ? ? 00 00 48 89 7C 24 ? 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? 00 00 31 C0 45 85 ? 0F 8E",
 			SigFollowMode::None
 		};
 	}
@@ -993,34 +999,32 @@ namespace Patterns
 			"E8 ? ? ? ? E8 ? ? ? ? 48 8B 14 24 48 89 44 24 08",
 			SigFollowMode::Relative
 		};
-		// CUser's license loop (0x18ec250) reads the CAppData that
-		// GetOrAddAppData returns: `movzx eax,byte [rax+0x14]` (the skip
-		// flag) after comparing the 20-byte SHA at +0x20 with
-		// `cmp [rax+0x20],rsi` / +0x28 / +0x30. AppDataLayout decodes both
-		// displacements in place. Both sites match once on the betas; the
-		// 2026-10-21 x86-64 build allocates other registers and stays off.
+		// CUser's license loop reads the CAppData that GetOrAddAppData returns:
+		// `cmp byte [rax+0x14], 0` (the skip flag, 0x1a36f5d) right after
+		// comparing the 20-byte SHA at +0x20 (`cmp [rax+0x20],rsi` / +0x28 /
+		// +0x30, 0x1a36f45). AppDataLayout decodes both displacements in place.
 		Pattern_t SkipFlagReference
 		{
 			"CAppInfoCache::SkipFlagReference",
-			"0F B6 40 ? 48 83 C3 01 20 44 24 ? 39 5D ?",
+			"80 78 ? 00 75 ? 8B 44 24 ? 83 44 24 ? 01 83 F8 FF",
 			SigFollowMode::None
 		};
 		Pattern_t ShaReference
 		{
 			"CAppInfoCache::ShaReference",
-			"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B 7A 10 39 78 ?",
+			"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B ? 10 39 ? ?",
 			SigFollowMode::None
 		};
 	}
 
 	namespace CUserAppManager
 	{
+		// x86-64 (Dec 16 2026 steamclient.so 0x1198a40): direct entry match.
 		Pattern_t BuildDepotDependency
 		{
 			"CUserAppManager::BuildDepotDependency",
-			"4D 85 FF 88 44 24",
-			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xCF, 0x89, 0x4D, 0x57, 0x41 }
+			"41 57 41 56 49 89 FE 41 55 41 54 55 53 48 89 D3 48 81 EC ? ? 00 00 48 8B 84 24 ? ? 00 00 89 74 24 ? 48 89 4C 24 ? 4C 89 44 24 ? 4C 89 0C 24",
+			SigFollowMode::None
 		};
 	}
 

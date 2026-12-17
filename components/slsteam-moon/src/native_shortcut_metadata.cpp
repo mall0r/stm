@@ -15,15 +15,30 @@ using OriginalUfs = const void* (*)(void*, uint32_t);
 using OriginalQuota = uint64_t (*)(void*, uint32_t, uint32_t, const char*, uint64_t);
 using OriginalFileLimit = int32_t (*)(void*, uint32_t, uint32_t, const char*, int32_t);
 
-constexpr uintptr_t kUfsRva = 0x108a8a0;
-constexpr uintptr_t kQuotaRva = 0x104fde0;
-constexpr uintptr_t kLimitRva = 0x104fd20;
-static_assert((kLimitRva >> 12) == (kQuotaRva >> 12));
+struct Profile {
+    uintptr_t ufsRva;
+    uintptr_t quotaRva;
+    uintptr_t limitRva;
+    unsigned char buildId[20];
+};
+
+constexpr Profile kProfiles[] = {
+    {
+        0x11a9fe0, 0x116ae60, 0x116ada0,
+        {0x59, 0x23, 0x1c, 0x09, 0x66, 0xe5, 0x7d, 0x25, 0xc8, 0x29,
+         0xdc, 0xab, 0xf8, 0x94, 0x50, 0xfc, 0xa5, 0x3f, 0x9b, 0x37},
+    },
+    {
+        0x108a8a0, 0x104fde0, 0x104fd20,
+        {0x92, 0xe5, 0xae, 0xd0, 0x5c, 0x3e, 0x82, 0x89, 0x96, 0xe0,
+         0xc7, 0xc9, 0x7a, 0x9b, 0x2a, 0xad, 0x41, 0x80, 0x2d, 0xf9},
+    },
+};
+static_assert((kProfiles[0].limitRva >> 12) == (kProfiles[0].quotaRva >> 12));
+static_assert((kProfiles[1].limitRva >> 12) == (kProfiles[1].quotaRva >> 12));
 constexpr unsigned char kLimitEntry[] = {0x55, 0x53, 0x44, 0x89, 0xc3, 0x48, 0x83, 0xec, 0x08};
 constexpr unsigned char kUfsEntry[] = {0x55, 0x89, 0xf5, 0x53, 0x48, 0x83, 0xec, 0x08};
 constexpr unsigned char kQuotaEntry[] = {0x55, 0x53, 0x4c, 0x89, 0xc3, 0x48, 0x83, 0xec, 0x08};
-constexpr unsigned char kBuildId[] = {0x92, 0xe5, 0xae, 0xd0, 0x5c, 0x3e, 0x82, 0x89, 0x96, 0xe0,
-                                    0xc7, 0xc9, 0x7a, 0x9b, 0x2a, 0xad, 0x41, 0x80, 0x2d, 0xf9};
 
 constinit std::atomic<uintptr_t> g_base{0};
 constinit std::atomic<BorrowUfs> g_borrow{nullptr};
@@ -64,15 +79,15 @@ int32_t LimitEntry(void* cache, uint32_t app, uint32_t section, const char* key,
     return g_originalLimit(cache, app, section, key, fallback);
 }
 
-// The loader already mapped this ELF. Match the specific image and verify that
+// The loader already mapped this ELF. Match a supported image and verify that
 // every compared instruction is inside a file-backed executable PT_LOAD.
-bool Compatible(uintptr_t base) noexcept {
-    if (!base) return false;
+const Profile* MatchProfile(uintptr_t base) noexcept {
+    if (!base) return nullptr;
     const auto* elf = reinterpret_cast<const ElfW(Ehdr)*>(base);
     if (std::memcmp(elf->e_ident, ELFMAG, SELFMAG) != 0 || elf->e_ident[EI_CLASS] != ELFCLASS64 ||
         elf->e_ident[EI_DATA] != ELFDATA2LSB || elf->e_type != ET_DYN || elf->e_machine != EM_X86_64 ||
         elf->e_phoff != sizeof(ElfW(Ehdr)) || elf->e_phentsize != sizeof(ElfW(Phdr)) ||
-        !elf->e_phnum || elf->e_phnum > 16) return false;
+        !elf->e_phnum || elf->e_phnum > 16) return nullptr;
     const auto* phdr = reinterpret_cast<const ElfW(Phdr)*>(base + elf->e_phoff);
     const auto inLoad = [&](uintptr_t addr, size_t size, unsigned flags) {
         for (size_t i = 0; i < elf->e_phnum; ++i) {
@@ -84,15 +99,27 @@ bool Compatible(uintptr_t base) noexcept {
     };
     constexpr uintptr_t kNote = 0x2a8;
     constexpr unsigned char kNoteHead[] = {4, 0, 0, 0, 20, 0, 0, 0, NT_GNU_BUILD_ID, 0, 0, 0, 'G', 'N', 'U', 0};
-    return inLoad(kNote, sizeof(kNoteHead) + sizeof(kBuildId), PF_R) &&
-           std::memcmp(reinterpret_cast<const void*>(base + kNote), kNoteHead, sizeof(kNoteHead)) == 0 &&
-           std::memcmp(reinterpret_cast<const void*>(base + kNote + sizeof(kNoteHead)), kBuildId, sizeof(kBuildId)) == 0 &&
-           inLoad(kUfsRva, sizeof(kUfsEntry), PF_R | PF_X) &&
-           std::memcmp(reinterpret_cast<const void*>(base + kUfsRva), kUfsEntry, sizeof(kUfsEntry)) == 0 &&
-           inLoad(kLimitRva, sizeof(kLimitEntry), PF_R | PF_X) &&
-           std::memcmp(reinterpret_cast<const void*>(base + kLimitRva), kLimitEntry, sizeof(kLimitEntry)) == 0 &&
-           inLoad(kQuotaRva, sizeof(kQuotaEntry), PF_R | PF_X) &&
-           std::memcmp(reinterpret_cast<const void*>(base + kQuotaRva), kQuotaEntry, sizeof(kQuotaEntry)) == 0;
+    if (!inLoad(kNote, sizeof(kNoteHead) + sizeof(Profile::buildId), PF_R) ||
+        std::memcmp(reinterpret_cast<const void*>(base + kNote), kNoteHead, sizeof(kNoteHead)) != 0)
+        return nullptr;
+    for (const auto& profile : kProfiles) {
+        if (std::memcmp(reinterpret_cast<const void*>(base + kNote + sizeof(kNoteHead)),
+                        profile.buildId, sizeof(profile.buildId)) != 0)
+            continue;
+        if (inLoad(profile.ufsRva, sizeof(kUfsEntry), PF_R | PF_X) &&
+            std::memcmp(reinterpret_cast<const void*>(base + profile.ufsRva), kUfsEntry, sizeof(kUfsEntry)) == 0 &&
+            inLoad(profile.limitRva, sizeof(kLimitEntry), PF_R | PF_X) &&
+            std::memcmp(reinterpret_cast<const void*>(base + profile.limitRva), kLimitEntry, sizeof(kLimitEntry)) == 0 &&
+            inLoad(profile.quotaRva, sizeof(kQuotaEntry), PF_R | PF_X) &&
+            std::memcmp(reinterpret_cast<const void*>(base + profile.quotaRva), kQuotaEntry, sizeof(kQuotaEntry)) == 0)
+            return &profile;
+        return nullptr;
+    }
+    return nullptr;
+}
+
+[[maybe_unused]] bool Compatible(uintptr_t base) noexcept {
+    return MatchProfile(base) != nullptr;
 }
 
 bool Relative(uintptr_t at, uintptr_t target, int32_t& disp) noexcept {
@@ -110,7 +137,7 @@ void AbsoluteJump(unsigned char* where, uintptr_t to) noexcept {
 }
 
 // No MAP_FIXED: an occupied range never replaces a neighboring mapping.
-unsigned char* ReserveNear(uintptr_t base, size_t pageSize) noexcept {
+unsigned char* ReserveNear(uintptr_t base, const Profile& profile, size_t pageSize) noexcept {
     constexpr uintptr_t step = 0x4000000;
     for (uintptr_t i = 1; i <= 16 && base > i * step; ++i) {
         auto* result = mmap(reinterpret_cast<void*>(base - i * step), pageSize,
@@ -118,7 +145,7 @@ unsigned char* ReserveNear(uintptr_t base, size_t pageSize) noexcept {
         if (result == MAP_FAILED) continue;
         int32_t ufs, quota;
         const auto addr = reinterpret_cast<uintptr_t>(result);
-        if (Relative(base + kUfsRva, addr, ufs) && Relative(base + kQuotaRva, addr + 32, quota))
+        if (Relative(base + profile.ufsRva, addr, ufs) && Relative(base + profile.quotaRva, addr + 32, quota))
             return static_cast<unsigned char*>(result);
         munmap(result, pageSize);
     }
@@ -138,32 +165,33 @@ struct Site {
 };
 
 bool Arm(uintptr_t base) noexcept {
-    if (!Compatible(base)) return false;
+    const auto* profile = MatchProfile(base);
+    if (!profile) return false;
     const long page = sysconf(_SC_PAGESIZE);
     if (page != 4096) return false;
-    auto* buffer = ReserveNear(base, page);
+    auto* buffer = ReserveNear(base, *profile, page);
     if (!buffer) return false;
-    Site ufs{reinterpret_cast<unsigned char*>(base + kUfsRva), kUfsEntry, sizeof(kUfsEntry), 0};
-    Site quota{reinterpret_cast<unsigned char*>(base + kQuotaRva), kQuotaEntry, sizeof(kQuotaEntry), 0};
-    Site limit{reinterpret_cast<unsigned char*>(base + kLimitRva), kLimitEntry, sizeof(kLimitEntry), 0};
+    Site ufs{reinterpret_cast<unsigned char*>(base + profile->ufsRva), kUfsEntry, sizeof(kUfsEntry), 0};
+    Site quota{reinterpret_cast<unsigned char*>(base + profile->quotaRva), kQuotaEntry, sizeof(kQuotaEntry), 0};
+    Site limit{reinterpret_cast<unsigned char*>(base + profile->limitRva), kLimitEntry, sizeof(kLimitEntry), 0};
     const auto fail = [&] { munmap(buffer, page); return false; };
-    if (!Relative(base + kUfsRva, reinterpret_cast<uintptr_t>(buffer), ufs.disp) ||
-        !Relative(base + kQuotaRva, reinterpret_cast<uintptr_t>(buffer + 32), quota.disp) ||
-        !Relative(base + kLimitRva, reinterpret_cast<uintptr_t>(buffer + 128), limit.disp)) return fail();
+    if (!Relative(base + profile->ufsRva, reinterpret_cast<uintptr_t>(buffer), ufs.disp) ||
+        !Relative(base + profile->quotaRva, reinterpret_cast<uintptr_t>(buffer + 32), quota.disp) ||
+        !Relative(base + profile->limitRva, reinterpret_cast<uintptr_t>(buffer + 128), limit.disp)) return fail();
     AbsoluteJump(buffer, reinterpret_cast<uintptr_t>(&UfsEntry));
     AbsoluteJump(buffer + 32, reinterpret_cast<uintptr_t>(&QuotaEntry));
     AbsoluteJump(buffer + 128, reinterpret_cast<uintptr_t>(&LimitEntry));
     // Whole position-independent instructions only. Resume before Steam's first
     // RIP-relative access so it still refers to its own original globals.
     std::memcpy(buffer + 64, ufs.original, ufs.length);
-    AbsoluteJump(buffer + 64 + ufs.length, base + kUfsRva + ufs.length);
+    AbsoluteJump(buffer + 64 + ufs.length, base + profile->ufsRva + ufs.length);
     std::memcpy(buffer + 96, quota.original, quota.length);
-    AbsoluteJump(buffer + 96 + quota.length, base + kQuotaRva + quota.length);
+    AbsoluteJump(buffer + 96 + quota.length, base + profile->quotaRva + quota.length);
     std::memcpy(buffer + 160, limit.original, limit.length);
-    AbsoluteJump(buffer + 160 + limit.length, base + kLimitRva + limit.length);
+    AbsoluteJump(buffer + 160 + limit.length, base + profile->limitRva + limit.length);
     if (mprotect(buffer, page, PROT_READ | PROT_EXEC) != 0) return fail();
-    auto* ufsPage = reinterpret_cast<void*>((base + kUfsRva) & ~uintptr_t(page - 1));
-    auto* quotaPage = reinterpret_cast<void*>((base + kQuotaRva) & ~uintptr_t(page - 1));
+    auto* ufsPage = reinterpret_cast<void*>((base + profile->ufsRva) & ~uintptr_t(page - 1));
+    auto* quotaPage = reinterpret_cast<void*>((base + profile->quotaRva) & ~uintptr_t(page - 1));
     // Steam's first mapping is not callable yet. Never do these writes from a
     // late preload or after both Steam libraries have been discovered by polling.
     if (mprotect(ufsPage, page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return fail();

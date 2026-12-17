@@ -100,9 +100,9 @@ namespace ReconcilePin
 		};
 
 		// RE'd offset of the target-vector builder `call rel32`, relative to the
-		// EvaluateConfigChanges entry (x86-64 betas 1792711043 and 1793235415
-		// and the 2026-10-21 stable client; i386 cfe99f0c had +0x183).
-		inline constexpr std::size_t kBuilderCallOff = 0x19e;
+		// EvaluateConfigChanges entry (2026-12-16 x86-64 client; earlier x86-64
+		// builds had +0x19e, within kBuilderCallWindow).
+		inline constexpr std::size_t kBuilderCallOff = 0x1ae;
 		// How far to look on either side of kBuilderCallOff when the function
 		// body was recompiled and the call moved.
 		inline constexpr std::size_t kBuilderCallWindow = 0x40;

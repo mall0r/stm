@@ -102,7 +102,7 @@ int main()
 
 	const std::vector<uint8_t> nop(0x400, 0x90);  // NOP fill, no stray 0xE8
 
-	CHECK(EXP == 0x19e, "the RE'd x86-64 builder call offset is +0x19e");
+	CHECK(EXP == 0x1ae, "the RE'd x86-64 builder call offset is +0x1ae");
 
 	// 1. Exact RE'd offset still holds -> used directly.
 	{

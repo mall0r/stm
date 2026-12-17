@@ -90,8 +90,9 @@ int ProbeStock(const char* path, bool checkHandoff) {
     auto* platforms = entry ? api.find(entry, "platforms", 0, nullptr) : nullptr;
     // ResolveApi already checked the mapped Steam build. Read the two fields
     // the scanner uses through that binary's KeyValues string accessor.
+    const bool isDec2026 = (reinterpret_cast<uintptr_t>(api.allocate) - image->l_addr) == 0x33e43ec;
     using ReadString = const char* (*)(const void*, const char*);
-    const auto readString = reinterpret_cast<ReadString>(image->l_addr + 0x305d080);
+    const auto readString = reinterpret_cast<ReadString>(image->l_addr + (isDec2026 ? 0x33ad620 : 0x305d080));
     const auto* rootKey = entry ? api.find(entry, "root", 0, nullptr) : nullptr;
     const auto* pathKey = entry ? api.find(entry, "path", 0, nullptr) : nullptr;
     bool ok = rootKey && pathKey && readString(rootKey, "") == fixturePath.root &&
@@ -118,10 +119,10 @@ int ProbeStock(const char* path, bool checkHandoff) {
         if (ok) {
             using Lookup = const void* (*)(void*, uint32_t);
             using Config = uint64_t (*)(void*, uint32_t, uint32_t, const char*, uint64_t);
-            const auto lookup = reinterpret_cast<Lookup>(image->l_addr + 0x108a8a0);
-            const auto config = reinterpret_cast<Config>(image->l_addr + 0x104fde0);
+            const auto lookup = reinterpret_cast<Lookup>(image->l_addr + (isDec2026 ? 0x11a9fe0 : 0x108a8a0));
+            const auto config = reinterpret_cast<Config>(image->l_addr + (isDec2026 ? 0x116ae60 : 0x104fde0));
             using FileLimit = int32_t (*)(void*, uint32_t, uint32_t, const char*, int32_t);
-            const auto limit = reinterpret_cast<FileLimit>(image->l_addr + 0x104fd20);
+            const auto limit = reinterpret_cast<FileLimit>(image->l_addr + (isDec2026 ? 0x116ada0 : 0x104fd20));
             // Only the test shortcut enters these paths: stock calls need a
             // fully started Steam engine, which this fixture never starts.
             ok = lookup(nullptr, app) == tree && config(nullptr, app, 10, "quota", 0) == NativeShortcutUfs::kQuota &&

@@ -175,10 +175,11 @@ int main(int argc, char** argv)
 	       "ParentalSignatureCheck: expected the jne the unlock turns into jmp");
 	(void)resolveUnique(client, "ParentalSettingsReceived",
 		"41 57 41 56 45 89 C6 41 55 49 89 F5 41 54 41 89 D4 55 48 89 FD 53 48 89 CB 48 81 EC ? ? 00 00 48 8D 15 ? ? ? ?", source);
-	// Upstream dev-X86_64: the GameID decode near the top of the function.
+	// GameID decode near the top of CUser::SpawnGameId.
 	// PrologueUpwards then walks up to `push rbp; mov rbp, rsp`.
 	const std::size_t spawn = resolveUnique(
-		client, "CUser::SpawnGameId", "31 C0 41 80 78", source);
+		client, "CUser::SpawnGameId",
+		"31 C0 41 0F B6 40 03 48 C7 85 ? ? FF FF 00 00 00 00 83 E0 03 3C 02", source);
 	expect(source.find("std::vector<int16_t> { 0xE5, 0x89, 0x48, 0x55 }") != std::string::npos,
 	       "CUser::SpawnGameId: prologue is not the one compiled in src/patterns.cpp");
 	if (spawn != std::string::npos)
@@ -197,9 +198,9 @@ int main(int argc, char** argv)
 	(void)resolveUnique(ui, "CSteamUIAppController::GetAppByID",
 		"41 57 41 56 49 89 FE 41 55 41 54 55 53 48 83 EC 38 89 74 24 0C 89 54 24 08 64 48 8B 04 25 28 00 00 00 48 89 44 24 28 48 8B 05 ? ? ? ? 8B 00 85 C0 0F 85 ? ? ? ? 48 C7 44 24 10 00 00 00 00 85 F6 89 F5", source);
 	(void)resolveUnique(ui, "CUpdateManager::MarkAppChange",
-		"41 57 41 89 F7 41 56 41 55 41 54 55 48 89 FD 53 48 83 EC 28 48 8B 05 ? ? ? ? 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 18 89 D3 8B 10 85 DB 0F 94 C0 85 F6 0F 94 C1", source);
+		"41 57 41 56 41 55 41 54 55 53 48 83 EC 48 85 F6 48 89 7C 24 20 89 D7 89 54 24 14 89 74 24 18 64 48 8B 04 25 28 00 00 00", source);
 	const std::size_t ownership = resolveUnique(ui, "CSteamApp::OwnershipFlagsReference",
-		"41 8B ? 1C 48 8B BD ? ? ? ? 48 8D 35 ? ? ? ? E8", source);
+		"41 8B ? 1C 48 8D 35 ? ? ? ? 4C 89 FF E8", source);
 	expect(ownership == std::string::npos ||
 	       static_cast<std::uint8_t>(ui[ownership + 2]) == 0x56,
 	       "CSteamApp::OwnershipFlagsReference: expected mov edx,[r14+0x1c]");
@@ -221,9 +222,9 @@ int main(int argc, char** argv)
 	(void)resolveUnique(client, "CAppInfoCache::ThreadedReadFromDisk",
 		"E8 ? ? ? ? E8 ? ? ? ? 48 8B 14 24 48 89 44 24 08", source);
 	(void)resolveUnique(client, "CAppInfoCache::SkipFlagReference",
-		"0F B6 40 ? 48 83 C3 01 20 44 24 ? 39 5D ?", source);
+		"80 78 ? 00 75 ? 8B 44 24 ? 83 44 24 ? 01 83 F8 FF", source);
 	(void)resolveUnique(client, "CAppInfoCache::ShaReference",
-		"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B 7A 10 39 78 ?", source);
+		"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B ? 10 39 ? ?", source);
 	// PackagePatch: LoadPackage's entry and the Grow call inside its AppIdVec
 	// append. Without them added apps own no depots and Steam plans nothing.
 	(void)resolveUnique(
@@ -238,7 +239,7 @@ int main(int argc, char** argv)
 	(void)resolveUnique(client, "CUser::ProcessPendingLicenseUpdates",
 		"41 54 49 89 FC 55 53 8B 9F ? ? 00 00 83 EB 01 78 ? 48 63 C3 48 8D 2C 80 48 C1 E5 04 EB ? 90 83 EB 01 48 83 ED 50 83 FB FF 74 ? 49 8B 84 24 ? ? 00 00 48 01 E8 83 78 14 50", source);
 	(void)resolveUnique(client, "CUser::NotifyLicensesUpdated",
-		"41 57 41 56 41 55 41 54 55 53 48 81 EC ? ? 00 00 44 8B 8F ? ? 00 00 48 89 7C 24 28 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? 00 00 31 C0 45 85 C9 0F 8E", source);
+		"41 57 41 56 41 55 41 54 55 53 48 81 EC ? ? 00 00 44 8B ? ? ? 00 00 48 89 7C 24 ? 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? 00 00 31 C0 45 85 ? 0F 8E", source);
 	// ManifestBind: the depotcache check before a manifest request, and the
 	// download step that calls it with the same arguments.
 	(void)resolveUnique(

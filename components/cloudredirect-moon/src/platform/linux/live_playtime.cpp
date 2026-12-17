@@ -1,6 +1,24 @@
 #include "live_playtime.h"
+#include "mapped_scan.h"
 #include "stats_eligibility.h"
 #include "log.h"
+
+#if defined(__x86_64__) || defined(_M_X64)
+namespace LivePlaytime {
+
+bool Resolve(uintptr_t, size_t, ParseFromArrayFn) {
+    LOG("[Stats] LivePlaytime: 32-bit x86 only; live UI push disabled on x86_64");
+    return false;
+}
+bool InstallUserCapture() { return false; }
+void RemoveUserCapture() {}
+bool Ready() { return false; }
+void Apply(const std::vector<uint8_t>&) {}
+void Queue(const std::vector<uint8_t>&) {}
+void DrainOnNetThread() {}
+
+} // namespace LivePlaytime
+#else
 
 #include <atomic>
 #include <cstring>
@@ -71,16 +89,7 @@ static const uint8_t kDtorB[] = {0x57,0x56,0xE8,0,0,0,0,0x81,0xC6,0,0,0,0,0x53,0
 static const uint8_t kDtorM[] = {1,1,1,0,0,0,0,1,1,0,0,0,0,1,1,1,1,1,1,1,1};
 
 static void* ScanSig(uintptr_t base, size_t size, const uint8_t* b, const uint8_t* m, size_t len) {
-    if (size < len) return nullptr;
-    const uint8_t* s = (const uint8_t*)base;
-    const uint8_t* end = s + size - len;
-    for (; s <= end; ++s) {
-        bool ok = true;
-        for (size_t i = 0; i < len; ++i)
-            if (m[i] && s[i] != b[i]) { ok = false; break; }
-        if (ok) return (void*)s;
-    }
-    return nullptr;
+    return MappedScan::FindMasked(base, size, b, m, len);
 }
 
 // Crash guard: a layout mismatch in the parse/writer calls faults to SIGSEGV;
@@ -188,45 +197,49 @@ static bool BuildTrampoline(uint8_t* hookPoint) {
 // 3. Scan .data.rel.ro for vtable header ({0, typeinfo_ptr}) -> vptr = header + 8
 // 4. Find wrapper function that stores the vptr, extract descriptor from wrapper[1] store
 static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
+    const auto ranges = MappedScan::ReadableRanges(base, size);
+    auto findWord32 = [&](uint32_t needle, uintptr_t skipAddr = 0) -> uintptr_t {
+        for (const auto& r : ranges) {
+            uintptr_t p = (r.start + 3u) & ~uintptr_t(3u);
+            for (; p + 4 <= r.end; p += 4) {
+                if (*(const uint32_t*)p == needle && p != skipAddr)
+                    return p;
+            }
+        }
+        return 0;
+    };
+    auto findVtableHeader = [&](uint32_t tiVal) -> uintptr_t {
+        for (const auto& r : ranges) {
+            uintptr_t p = (r.start + 3u) & ~uintptr_t(3u);
+            for (; p + 8 <= r.end; p += 4) {
+                if (*(const uint32_t*)p == 0 && *(const uint32_t*)(p + 4) == tiVal)
+                    return p + 8; // skip {offset_to_top=0, typeinfo_ptr} -> first vfunc slot
+            }
+        }
+        return 0;
+    };
+
     // Step 1: find the RTTI name string
     static const char kRttiName[] = "12CProtoBufMsgI35CPlayer_GetLastPlayedTimes_ResponseE";
-    const uint8_t* s = (const uint8_t*)base;
-    const uint8_t* end = s + size - sizeof(kRttiName);
-    uintptr_t nameAddr = 0;
-    for (const uint8_t* p = s; p <= end; ++p) {
-        if (memcmp(p, kRttiName, sizeof(kRttiName) - 1) == 0) {
-            nameAddr = (uintptr_t)p;
-            break;
-        }
-    }
+    void* foundName = MappedScan::FindBytes(base, size,
+                                            reinterpret_cast<const uint8_t*>(kRttiName),
+                                            sizeof(kRttiName) - 1);
+    uintptr_t nameAddr = reinterpret_cast<uintptr_t>(foundName);
     if (!nameAddr) {
         LOG("[Stats] LivePlaytime: RTTI name string not found");
         return false;
     }
 
     // Step 2: find typeinfo (scan for 4-byte pointer to nameAddr)
-    uintptr_t tiAddr = 0;
-    uint32_t nameVal = (uint32_t)nameAddr;
-    for (const uint8_t* p = s; p <= end - 3; p += 4) {
-        if (*(const uint32_t*)p == nameVal) {
-            tiAddr = (uintptr_t)p - 4; // typeinfo = { vptr_to_typeinfo_class, name_ptr }
-            break;
-        }
-    }
+    uintptr_t tiField = findWord32((uint32_t)nameAddr);
+    uintptr_t tiAddr = tiField ? (tiField - 4) : 0; // typeinfo = { vptr_to_typeinfo_class, name_ptr }
     if (!tiAddr) {
         LOG("[Stats] LivePlaytime: typeinfo not found for RTTI name at %p", (void*)nameAddr);
         return false;
     }
 
     // Step 3: find vtable header ({offset_to_top=0, typeinfo_ptr=tiAddr})
-    uint32_t tiVal = (uint32_t)tiAddr;
-    uintptr_t vptr = 0;
-    for (const uint8_t* p = s + 4; p <= end - 3; p += 4) {
-        if (*(const uint32_t*)p == tiVal && *(const uint32_t*)(p - 4) == 0) {
-            vptr = (uintptr_t)p + 4; // skip past typeinfo_ptr -> first vfunc slot
-            break;
-        }
-    }
+    uintptr_t vptr = findVtableHeader((uint32_t)tiAddr);
     if (!vptr) {
         LOG("[Stats] LivePlaytime: vtable not found for typeinfo at %p", (void*)tiAddr);
         return false;
@@ -239,13 +252,19 @@ static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
     // vptr from its RTTI, then scan .data.rel.ro for a pointer to it.
     static const char kRawRttiName[] = "35CPlayer_GetLastPlayedTimes_Response";
     uintptr_t rawNameAddr = 0;
-    for (const uint8_t* p = s; p <= end - sizeof(kRawRttiName); ++p) {
-        if (memcmp(p, kRawRttiName, sizeof(kRawRttiName) - 1) == 0) {
-            // Distinguish from the CProtoBufMsg wrapper's RTTI
-            if (p > s && *(p - 1) == 'I') continue; // "...I35CPlayer..." is the wrapper
-            rawNameAddr = (uintptr_t)p;
-            break;
+    for (const auto& r : ranges) {
+        if (r.end - r.start < sizeof(kRawRttiName) - 1) continue;
+        const uint8_t* rs = reinterpret_cast<const uint8_t*>(r.start);
+        const uint8_t* re = reinterpret_cast<const uint8_t*>(r.end) - (sizeof(kRawRttiName) - 1);
+        for (const uint8_t* p = rs; p <= re; ++p) {
+            if (memcmp(p, kRawRttiName, sizeof(kRawRttiName) - 1) == 0) {
+                // Distinguish from the CProtoBufMsg wrapper's RTTI
+                if (p > rs && *(p - 1) == 'I') continue; // "...I35CPlayer..." is the wrapper
+                rawNameAddr = (uintptr_t)p;
+                break;
+            }
         }
+        if (rawNameAddr) break;
     }
     if (!rawNameAddr) {
         LOG("[Stats] LivePlaytime: raw Response RTTI name not found");
@@ -253,43 +272,22 @@ static bool ResolveVtableAndDescriptor(uintptr_t base, size_t size) {
     }
 
     // Find raw typeinfo (pointer to rawNameAddr at offset +4 of typeinfo)
-    uint32_t rawNameVal = (uint32_t)rawNameAddr;
-    uintptr_t rawTiAddr = 0;
-    for (const uint8_t* p = s; p <= end - 3; p += 4) {
-        if (*(const uint32_t*)p == rawNameVal) {
-            rawTiAddr = (uintptr_t)p - 4;
-            break;
-        }
-    }
+    uintptr_t rawTiField = findWord32((uint32_t)rawNameAddr);
+    uintptr_t rawTiAddr = rawTiField ? (rawTiField - 4) : 0;
     if (!rawTiAddr) {
         LOG("[Stats] LivePlaytime: raw Response typeinfo not found");
         return false;
     }
 
     // Find raw vtable header ({0, rawTiAddr}) -> raw vptr = header + 8
-    uint32_t rawTiVal = (uint32_t)rawTiAddr;
-    uintptr_t rawVptr = 0;
-    for (const uint8_t* p = s + 4; p <= end - 3; p += 4) {
-        if (*(const uint32_t*)p == rawTiVal && *(const uint32_t*)(p - 4) == 0) {
-            rawVptr = (uintptr_t)p + 4;
-            break;
-        }
-    }
+    uintptr_t rawVptr = findVtableHeader((uint32_t)rawTiAddr);
     if (!rawVptr) {
         LOG("[Stats] LivePlaytime: raw Response vtable not found");
         return false;
     }
 
     // Descriptor = pointer in .data.rel.ro whose value is rawVptr
-    uint32_t rawVptrVal = (uint32_t)rawVptr;
-    uintptr_t descAddr = 0;
-    for (const uint8_t* p = s; p <= end - 3; p += 4) {
-        if (*(const uint32_t*)p == rawVptrVal && (uintptr_t)p != (rawVptr - 8 + 4)) {
-            // Skip the vtable header itself (which also contains rawVptr-8's neighborhood)
-            descAddr = (uintptr_t)p;
-            break;
-        }
-    }
+    uintptr_t descAddr = findWord32((uint32_t)rawVptr, rawVptr - 8 + 4);
     if (!descAddr) {
         LOG("[Stats] LivePlaytime: descriptor pointer not found for raw vptr %p", (void*)rawVptr);
         return false;
@@ -443,3 +441,4 @@ void DrainOnNetThread() {
 }
 
 } // namespace LivePlaytime
+#endif

@@ -1,5 +1,6 @@
 #include "cloud_hooks.h"
 #include "cloud_intercept.h"
+#include "mapped_scan.h"
 #include "app_sync_settings.h"
 #include "native_shortcut_account.h"
 #include "native_shortcut_cloud.h"
@@ -222,12 +223,7 @@ static const uint8_t kParseArgLoads[] = {
 };
 
 static void* ScanForPattern(void* base, size_t size, const uint8_t* pattern, size_t patLen) {
-    const uint8_t* p = (const uint8_t*)base;
-    const uint8_t* end = p + size - patLen;
-    for (; p <= end; ++p) {
-        if (memcmp(p, pattern, patLen) == 0) return (void*)p;
-    }
-    return nullptr;
+    return MappedScan::FindBytes(reinterpret_cast<uintptr_t>(base), size, pattern, patLen);
 }
 
 bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclientSize) {
@@ -276,17 +272,21 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
         LOG("[Hook] ERROR: steamclient too small (%zu bytes) for signature scan", steamclientSize);
         return false;
     }
-    const uint8_t* p = (const uint8_t*)steamclientBase;
-    const uint8_t* end = p + steamclientSize - 0x30;
     void* parseFound = nullptr;
-    for (; p <= end; ++p) {
-        if (memcmp(p, kParsePrologue, sizeof(kParsePrologue)) != 0) continue;
-        // Check arg loads at offset +0x14 (after PIC thunk: e8 + 4 + add ebx + 4 = 11 bytes after prologue)
-        // Prologue is 9 bytes, PIC fixup is 11 bytes => offset 20 = 0x14
-        if (memcmp(p + 0x14, kParseArgLoads, sizeof(kParseArgLoads)) == 0) {
-            parseFound = (void*)p;
-            break;
+    for (const auto& r : MappedScan::ReadableRanges(reinterpret_cast<uintptr_t>(steamclientBase), steamclientSize)) {
+        if (r.end - r.start < 0x30) continue;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(r.start);
+        const uint8_t* end = reinterpret_cast<const uint8_t*>(r.end) - 0x30;
+        for (; p <= end; ++p) {
+            if (memcmp(p, kParsePrologue, sizeof(kParsePrologue)) != 0) continue;
+            // Check arg loads at offset +0x14 (after PIC thunk: e8 + 4 + add ebx + 4 = 11 bytes after prologue)
+            // Prologue is 9 bytes, PIC fixup is 11 bytes => offset 20 = 0x14
+            if (memcmp(p + 0x14, kParseArgLoads, sizeof(kParseArgLoads)) == 0) {
+                parseFound = const_cast<uint8_t*>(p);
+                break;
+            }
         }
+        if (parseFound) break;
     }
     if (parseFound) {
         g_parseFromArray = (ParseFromArray_t)parseFound;

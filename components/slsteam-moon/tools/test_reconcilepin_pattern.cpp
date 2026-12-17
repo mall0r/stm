@@ -96,8 +96,11 @@ int main(int argc, char** argv)
 	    "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 81 EC ? ? 00 00 89 95 ? ? FF FF "
 	    "8B 57 08 48 89 B5 ? ? FF FF 64 48 8B 04 25 28 00 00 00 48 89 45 C8 31 C0 "
 	    "41 89 D4 41 83 E4 01";
+	constexpr const char* kBuilder =
+	    "41 57 41 56 49 89 FE 41 55 41 54 55 53 48 89 D3 48 81 EC ? ? 00 00 48 8B 84 24 ? ? 00 00 "
+	    "89 74 24 ? 48 89 4C 24 ? 4C 89 44 24 ? 4C 89 0C 24";
 	if (source.find(kEvaluate) == std::string::npos
-	    || source.find("\"4D 85 FF 88 44 24\"") == std::string::npos)
+	    || source.find(kBuilder) == std::string::npos)
 	{
 		std::cerr << "a signature is not the one compiled in src/patterns.cpp\n";
 		return 1;
@@ -108,22 +111,15 @@ int main(int argc, char** argv)
 		std::cerr << "expected one EvaluateConfigChanges; found " << evaluates.size() << '\n';
 		return 1;
 	}
-	// Patterns::CUserAppManager::BuildDepotDependency (PrologueUpwards to
-	// `push r15; mov r15,r9`).
-	const auto builderSites = findMatches(image, parse("4D 85 FF 88 44 24"));
+	// Patterns::CUserAppManager::BuildDepotDependency (direct entry match).
+	const auto builderSites = findMatches(image, parse(kBuilder));
 	if (builderSites.size() != 1)
 	{
 		std::cerr << "expected one CUserAppManager::BuildDepotDependency match; found "
 		          << builderSites.size() << '\n';
 		return 1;
 	}
-	const size_t builder =
-	    findPrologueAbove(image, builderSites.front(), {0xCF, 0x89, 0x4D, 0x57, 0x41});
-	if (builder == std::string::npos)
-	{
-		std::cerr << "no builder prologue above the match\n";
-		return 1;
-	}
+	const size_t builder = builderSites.front();
 	// File offsets stand in for addresses: both sites lie in .text, so their
 	// rel32 targets compare in the same space.
 	const size_t entry = evaluates.front();
@@ -140,9 +136,9 @@ int main(int argc, char** argv)
 	}
 	const long vec = ReconcilePin::detail::findCtxDepotVectorOffset(
 	    code, std::min(image.size() - entry, ReconcilePin::detail::kCtxDepotLoopScanLen));
-	if (vec != 0xc0)
+	if (vec != 0x108 && vec != 0xc0)
 	{
-		std::cerr << "expected the context depot vector at +0xc0; decoded " << vec << '\n';
+		std::cerr << "expected the context depot vector at +0x108 (or legacy +0xc0); decoded " << vec << '\n';
 		return 1;
 	}
 	const uintptr_t setStateFlags = ReconcilePin::detail::findSetStateFlagsCall(

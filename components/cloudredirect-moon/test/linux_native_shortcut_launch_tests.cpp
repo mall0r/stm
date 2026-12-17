@@ -46,21 +46,36 @@ void CheckStockFile(const char* path) {
     auto* file = static_cast<const unsigned char*>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
     close(fd);
     Check(file != MAP_FAILED, "map stock ELF read-only");
-    const auto match = [file]<size_t N>(uintptr_t offset, const unsigned char (&bytes)[N]) {
-        return !std::memcmp(file + offset, bytes, N);
+    const Profile* matched = nullptr;
+    for (const auto& candidate : kProfiles) {
+        if (std::memcmp(file + 0x2a8, candidate.buildNote.data(), candidate.buildNote.size()) == 0) {
+            matched = &candidate;
+            break;
+        }
+    }
+    Check(matched != nullptr, "stock GNU build ID matches a known profile");
+    const auto& p = *matched;
+    const auto matchBytes = [file](uintptr_t offset, const unsigned char* bytes, size_t n) {
+        return !std::memcmp(file + offset, bytes, n);
     };
-    Check(match(0x2a8, kBuildNote), "stock GNU build ID");
-    Check(match(0x16e2140, kOriginal) && match(0x1713de0, kTaskEntry) && match(0x1713e14, kTaskRead) &&
-          match(0x171429f, kStageGate) && match(0x17143b8, kAlternate), "stock Play and original predicate instructions");
+    Check(matchBytes(p.predicate - 0x1000, kOriginal, sizeof(kOriginal)) &&
+          matchBytes(p.taskEntryRva - 0x1000, kTaskEntry, sizeof(kTaskEntry)) &&
+          matchBytes(p.taskReadRva - 0x1000, kTaskRead, sizeof(kTaskRead)) &&
+          matchBytes(p.stageGateRva - 0x1000, p.stageGate.data(), p.stageGate.size()) &&
+          matchBytes(p.returnPc - 2 - 0x1000, p.alternate.data(), p.alternate.size()),
+          "stock Play and original predicate instructions");
 
-    Check(match(0x19c1db9, kDetailsObject) && match(0x19c1e5a, kDetailsFill) &&
-          match(0x19c22c7, kDetailsGate) && match(0x19c4ab6, kDetailsCall) &&
-          match(0x1938e12, kAvailability), "stock GetAppDetails frame, predicate and availability");
+    Check(matchBytes(p.detailsObjectRva - 0x1000, p.detailsObject.data(), p.detailsObject.size()) &&
+          matchBytes(p.detailsFillRva - 0x1000, p.detailsFill.data(), p.detailsFill.size()) &&
+          matchBytes(p.detailsGateRva - 0x1000, p.detailsGate.data(), p.detailsGate.size()) &&
+          matchBytes(p.detailsReturnPc - 5 - 0x1000, kDetailsCall, sizeof(kDetailsCall)) &&
+          matchBytes(p.availabilityRva - 0x1000, p.availability.data(), p.availability.size()),
+          "stock GetAppDetails frame, predicate and availability");
     Elf64_Ehdr elf;
     std::memcpy(&elf, file, sizeof(elf));
     Check(!std::memcmp(elf.e_ident, ELFMAG, SELFMAG) && elf.e_shentsize == sizeof(Elf64_Shdr) &&
           elf.e_shoff <= size && elf.e_shnum <= (size - elf.e_shoff) / sizeof(Elf64_Shdr), "ELF section headers");
-    std::array<unsigned, kTables.size()> hits{};
+    std::array<unsigned, 2> hits{};
     for (size_t i = 0; i < elf.e_shnum; ++i) {
         Elf64_Shdr section;
         std::memcpy(&section, file + elf.e_shoff + i * sizeof(section), sizeof(section));
@@ -71,33 +86,36 @@ void CheckStockFile(const char* path) {
             const auto offset = section.sh_offset + j;
             Elf64_Rela rela;
             std::memcpy(&rela, file + offset, sizeof(rela));
-            if (rela.r_info != ELF64_R_INFO(0, R_X86_64_RELATIVE) || rela.r_addend != 0x16e3140) continue;
+            if (rela.r_info != ELF64_R_INFO(0, R_X86_64_RELATIVE) ||
+                rela.r_addend != static_cast<Elf64_Sxword>(p.predicate)) continue;
             size_t index = 0;
-            while (index < kTables.size() && kTables[index].Slot() != rela.r_offset) ++index;
-            Check(index < kTables.size() && offset == kTables[index].rela, "only the two expected predicate relocations");
+            while (index < p.tables.size() && p.tables[index].Slot() != rela.r_offset) ++index;
+            Check(index < p.tables.size() && offset == p.tables[index].rela, "only the two expected predicate relocations");
             ++hits[index];
         }
     }
     for (size_t i = 0; i < hits.size(); ++i) {
-        const auto& table = kTables[i];
+        const auto& table = p.tables[i];
         uintptr_t addend, offsetToTop, typeInfo, getter;
         std::memcpy(&addend, file + table.Slot() - 0x2000, sizeof(addend));
         std::memcpy(&offsetToTop, file + table.addressPoint - 0x2010, sizeof(offsetToTop));
         std::memcpy(&typeInfo, file + table.addressPoint - 0x2008, sizeof(typeInfo));
         std::memcpy(&getter, file + table.addressPoint - 0x2000 + 0x140, sizeof(getter));
-        Check(hits[i] == 1 && addend == 0x16e3140 && offsetToTop == 0 && typeInfo == table.typeInfo &&
+        Check(hits[i] == 1 && addend == p.predicate && offsetToTop == 0 && typeInfo == table.typeInfo &&
               getter == table.typeGetter && table.Slot() - table.addressPoint == 0x190, "stock vtable address point and slot");
     }
     munmap(const_cast<unsigned char*>(file), size);
 }
 
+constexpr const Profile& kMockProfile = kProfiles[0];
+
 struct MockImage {
-    static constexpr size_t Size = 0x28ca000;
-    static constexpr uintptr_t TextStart = 0x16e3000;
-    static constexpr uintptr_t TextEnd = 0x19c6000;
-    static constexpr uintptr_t RelaEnd = 0x1e6000;
-    static constexpr uintptr_t VtableStart = 0x28c4000;
-    static constexpr uintptr_t OtherCaller = 0x1715400;
+    static constexpr size_t Size = 0x2bb0000;
+    static constexpr uintptr_t TextStart = 0x17e5000;
+    static constexpr uintptr_t TextEnd = 0x1ad6000;
+    static constexpr uintptr_t RelaEnd = 0x1e3000;
+    static constexpr uintptr_t VtableStart = 0x2baa000;
+    static constexpr uintptr_t OtherCaller = 0x1819000;
     uintptr_t base;
 
     MockImage() {
@@ -122,22 +140,23 @@ struct MockImage {
         elf.e_type = ET_DYN;
         elf.e_machine = EM_X86_64;
         Put(0, elf);
-        Put(0x2a8, kBuildNote);
-        Put(0x16e3140, kOriginal);
-        Put(0x1714de0, kTaskEntry);
-        Put(0x1714e14, kTaskRead);
-        Put(0x171529f, kStageGate);
-        Put(0x17153b8, kAlternate);
-        Put(0x19c2db9, kDetailsObject);
-        Put(0x19c2e5a, kDetailsFill);
-        Put(0x19c32c7, kDetailsGate);
-        Put(0x19c5ab6, kDetailsCall);
-        Put(0x1939e12, kAvailability);
-        for (const auto& table : kTables) {
-            Put(table.rela, Elf64_Rela{table.Slot(), ELF64_R_INFO(0, R_X86_64_RELATIVE), kPredicate});
+        PutBytes(0x2a8, kMockProfile.buildNote.data(), kMockProfile.buildNote.size());
+        Put(kMockProfile.predicate, kOriginal);
+        Put(kMockProfile.taskEntryRva, kTaskEntry);
+        Put(kMockProfile.taskReadRva, kTaskRead);
+        PutBytes(kMockProfile.stageGateRva, kMockProfile.stageGate.data(), kMockProfile.stageGate.size());
+        PutBytes(kMockProfile.returnPc - 2, kMockProfile.alternate.data(), kMockProfile.alternate.size());
+        PutBytes(kMockProfile.detailsObjectRva, kMockProfile.detailsObject.data(), kMockProfile.detailsObject.size());
+        PutBytes(kMockProfile.detailsFillRva, kMockProfile.detailsFill.data(), kMockProfile.detailsFill.size());
+        PutBytes(kMockProfile.detailsGateRva, kMockProfile.detailsGate.data(), kMockProfile.detailsGate.size());
+        Put(kMockProfile.detailsReturnPc - 5, kDetailsCall);
+        PutBytes(kMockProfile.availabilityRva, kMockProfile.availability.data(), kMockProfile.availability.size());
+        for (const auto& table : kMockProfile.tables) {
+            Put(table.rela, Elf64_Rela{table.Slot(), ELF64_R_INFO(0, R_X86_64_RELATIVE),
+                                       static_cast<Elf64_Sxword>(kMockProfile.predicate)});
             Put(table.addressPoint - 8, base + table.typeInfo);
             Put(table.addressPoint + 0x140, base + table.typeGetter);
-            Put(table.Slot(), base + kPredicate);
+            Put(table.Slot(), base + kMockProfile.predicate);
         }
 
         // Invoke the stock call rdx at its real RVA, with a synthetic task in
@@ -145,9 +164,13 @@ struct MockImage {
         const unsigned char caller[] = {0xf3, 0x0f, 0x1e, 0xfa, 0x53, 0x48, 0x89, 0xf3};
         const unsigned char exit[] = {0x5b, 0xc3};
         const unsigned char call[] = {0xff, 0xd2};
-        Put(0x17153b8 - sizeof(caller), caller);
-        Put(0x17152dd, exit);
-        Put(0x17153c2, exit);
+        const uintptr_t altRva = kMockProfile.returnPc - 2;
+        Put(altRva - sizeof(caller), caller);
+        // je target of kMockProfile.alternate: altRva + 10 + int32(-0x107) = 0x1818ebb
+        int32_t jeDisp = 0;
+        std::memcpy(&jeDisp, kMockProfile.alternate.data() + 6, sizeof(jeDisp));
+        Put(altRva + kMockProfile.alternate.size() + jeDisp, exit);
+        Put(altRva + kMockProfile.alternate.size(), exit);
         Put(OtherCaller, caller);
         Put(OtherCaller + sizeof(caller), call);
         Put(OtherCaller + sizeof(caller) + sizeof(call), exit);
@@ -163,8 +186,9 @@ struct MockImage {
         Check(mprotect(At(begin), end - begin, prot) == 0, "change mock protection");
     }
     template<class T> void Put(uintptr_t rva, const T& value) { std::memcpy(At(rva), &value, sizeof(T)); }
+    void PutBytes(uintptr_t rva, const void* src, size_t len) { std::memcpy(At(rva), src, len); }
     void SetSlot(size_t i, uintptr_t value) {
-        const auto slot = kTables[i].Slot();
+        const auto slot = kMockProfile.tables[i].Slot();
         const auto page = slot & ~uintptr_t(0xfff);
         Protect(page, page + 0x1000, PROT_READ | PROT_WRITE);
         __atomic_store_n(static_cast<uintptr_t*>(At(slot)), value, __ATOMIC_RELEASE);
@@ -198,9 +222,9 @@ void CheckRollback() {
         failReseal = true;
         Check(!NativeShortcutLaunch::Install(image.base, EligibleShortcut) && !failReseal,
               "fail installation if a patched page cannot be resealed");
-        for (const auto& table : kTables)
-            Check(Load(image.base + table.Slot()) == image.base + kPredicate, "roll back both slots");
-        Check(MappedImage(image.base), "rollback restores original page permissions");
+        for (const auto& table : kMockProfile.tables)
+            Check(Load(image.base + table.Slot()) == image.base + kMockProfile.predicate, "roll back both slots");
+        Check(MappedImage(image.base, kMockProfile), "rollback restores original page permissions");
         NativeShortcutLaunch::Stop();
         _exit(0);
     }
@@ -213,24 +237,24 @@ void CheckMock() {
     using NativeShortcutLaunch::Install;
     using NativeShortcutLaunch::Stop;
     MockImage image;
-    const auto original = image.base + 0x16e3140;
-    const auto slot = [&](size_t i) { return Load(image.base + kTables[i].Slot()); };
+    const auto original = image.base + kMockProfile.predicate;
+    const auto slot = [&](size_t i) { return Load(image.base + kMockProfile.tables[i].Slot()); };
     Check(!Install(0, EligibleShortcut) && !Install(image.base + 1, EligibleShortcut) &&
           !Install(image.base, nullptr), "reject missing base or eligibility and unaligned base");
     image.Protect(0, 0x1000, PROT_READ | PROT_WRITE);
     Check(!Install(image.base, EligibleShortcut), "reject mapping permissions");
-    image.Put(0x2a8 + sizeof(kBuildNote) - 1, uint8_t{0});
+    image.Put(0x2a8 + kMockProfile.buildNote.size() - 1, uint8_t{0});
     image.Protect(0, 0x1000, PROT_READ);
     Check(!Install(image.base, EligibleShortcut), "reject wrong build ID");
     image.Protect(0, 0x1000, PROT_READ | PROT_WRITE);
-    image.Put(0x2a8, kBuildNote);
+    image.PutBytes(0x2a8, kMockProfile.buildNote.data(), kMockProfile.buildNote.size());
     image.Protect(0, 0x1000, PROT_READ);
     image.Protect(MockImage::TextStart, MockImage::TextEnd, PROT_READ | PROT_WRITE);
-    image.Put(0x17153bc, uint8_t{0xe9});
+    image.Put(kMockProfile.returnPc + 2, uint8_t{0xe9});
     image.Protect(MockImage::TextStart, MockImage::TextEnd, PROT_READ | PROT_EXEC);
     Check(!Install(image.base, EligibleShortcut), "reject prior lab patch even with the stock build ID");
     image.Protect(MockImage::TextStart, MockImage::TextEnd, PROT_READ | PROT_WRITE);
-    image.Put(0x17153b8, kAlternate);
+    image.PutBytes(kMockProfile.returnPc - 2, kMockProfile.alternate.data(), kMockProfile.alternate.size());
     image.Protect(MockImage::TextStart, MockImage::TextEnd, PROT_READ | PROT_EXEC);
     image.SetSlot(1, original + 16);
     Check(!Install(image.base, EligibleShortcut) && slot(0) == original && slot(1) == original + 16,
@@ -238,11 +262,11 @@ void CheckMock() {
     image.SetSlot(1, original);
     Check(Install(image.base, EligibleShortcut, EligibleShortcut), "install both verified slots");
     const auto entry = slot(0);
-    Check(entry != original && slot(1) == entry && MappedImage(image.base), "both pointers replaced and pages resealed");
+    Check(entry != original && slot(1) == entry && MappedImage(image.base, kMockProfile), "both pointers replaced and pages resealed");
     Check(!Install(image.base, EligibleShortcut), "reject a second installation");
 
     using Caller = bool (*)(const void*, const void*, uintptr_t);
-    const auto play = reinterpret_cast<Caller>(image.At(0x17153b0));
+    const auto play = reinterpret_cast<Caller>(image.At(kMockProfile.returnPc - 10));
     const auto elsewhere = reinterpret_cast<Caller>(image.At(MockImage::OtherCaller));
     std::array<uintptr_t, 0x148 / sizeof(uintptr_t)> funcs{};
     funcs[0x140 / sizeof(uintptr_t)] = reinterpret_cast<uintptr_t>(&NativeType);
@@ -264,24 +288,31 @@ void CheckMock() {
 
     std::array<unsigned char, 0x1a00> frame{};
     auto* top = frame.data() + frame.size();
-    auto* info = top - 0x1890;
-    std::memcpy(top - 0x1978, &info, sizeof(info));
+    auto* info = top - kMockProfile.infoOff;
+    std::memcpy(top - kMockProfile.storedOff, &info, sizeof(info));
     std::memcpy(info, &kEligible, sizeof(kEligible));
+    uint32_t requestedReg = 0;
     const auto details = [&] {
-        return cr_native_shortcut_launch_dispatch(&vtable, image.base + kDetailsReturnPc, nullptr, top);
+        return cr_native_shortcut_launch_dispatch(&vtable, image.base + kMockProfile.detailsReturnPc,
+                                                  nullptr, top, requestedReg);
     };
     const auto before = frame;
     Check(details() && frame == before, "mismatched requested ID never changes the temporary details");
-    std::memcpy(top - 0x195c, &kEligible, sizeof(kEligible));
+    if (kMockProfile.requestedOff)
+        std::memcpy(top - kMockProfile.requestedOff, &kEligible, sizeof(kEligible));
+    else
+        requestedReg = kEligible;
     auto expected = frame;
-    std::memcpy(expected.data() + expected.size() - 0x1780, &NativeShortcutUfs::kQuota, 8);
-    std::memcpy(expected.data() + expected.size() - 0x1778, &NativeShortcutUfs::kMaxFiles, 4);
+    std::memcpy(expected.data() + expected.size() - kMockProfile.infoOff + kMockProfile.quotaOff,
+                &NativeShortcutUfs::kQuota, 8);
+    std::memcpy(expected.data() + expected.size() - kMockProfile.infoOff + kMockProfile.filesOff,
+                &NativeShortcutUfs::kMaxFiles, 4);
     Check(details() && frame == expected, "preserve shortcut predicate, settings and status; only supply the live UFS quota");
     Check(details() && frame == expected && tested == 3, "do not replace an existing quota");
     image.SetSlot(1, original + 16);
     Stop();
     Stop();
-    Check(slot(0) == original && slot(1) == original + 16 && MappedImage(image.base),
+    Check(slot(0) == original && slot(1) == original + 16 && MappedImage(image.base, kMockProfile),
           "restore owned slot and leave a third party's slot alone");
     Check(play(&vtable, invalidTask, entry) && tested == 3 && originals == 10,
           "cached wrapper delegates after stop without reading the task");

@@ -1,4 +1,5 @@
 #include "gamesplayed_hook.h"
+#include "mapped_scan.h"
 #include "stats_handlers.h"
 #include "metadata_sync.h"
 #include "live_playtime.h"
@@ -316,20 +317,10 @@ static bool BuildTrampoline(uint8_t* hookPoint) {
 #endif
 
 static bool FindBySignature(uintptr_t base, size_t size, uint8_t*& outFuncStart) {
-    if (size < kSigLen) return false;
-    const uint8_t* start = (const uint8_t*)base;
-    const uint8_t* end = start + size - kSigLen;
-    for (const uint8_t* s = start; s <= end; ++s) {
-        bool match = true;
-        for (size_t i = 0; i < kSigLen; ++i) {
-            if (kSigMask[i] && s[i] != kSigBytes[i]) { match = false; break; }
-        }
-        if (match) {
-            outFuncStart = const_cast<uint8_t*>(s);
-            return true;
-        }
-    }
-    return false;
+    void* found = MappedScan::FindMasked(base, size, kSigBytes, kSigMask, kSigLen);
+    if (!found) return false;
+    outFuncStart = static_cast<uint8_t*>(found);
+    return true;
 }
 
 static bool MakeWritable(void* addr, size_t len) {

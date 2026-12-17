@@ -356,6 +356,12 @@ if(NOT WIN32)
     target_include_directories(linux_late_discovery_queue_tests PRIVATE src/platform/linux)
     target_link_libraries(linux_late_discovery_queue_tests PRIVATE pthread)
     add_test(NAME linux_late_discovery_queue_tests COMMAND linux_late_discovery_queue_tests)
+
+    add_executable(linux_mapped_scan_tests
+        test/linux_mapped_scan_tests.cpp
+    )
+    target_include_directories(linux_mapped_scan_tests PRIVATE src/platform/linux)
+    add_test(NAME linux_mapped_scan_tests COMMAND linux_mapped_scan_tests)
 endif()
 
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)

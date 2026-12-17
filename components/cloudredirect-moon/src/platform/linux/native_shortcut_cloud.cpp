@@ -98,13 +98,85 @@ int FindBases(dl_phdr_info* info, size_t, void* opaque) {
     return 0;
 }
 
-constexpr unsigned char kClientBuild[] = {
-    0x92, 0xe5, 0xae, 0xd0, 0x5c, 0x3e, 0x82, 0x89, 0x96, 0xe0,
-    0xc7, 0xc9, 0x7a, 0x9b, 0x2a, 0xad, 0x41, 0x80, 0x2d, 0xf9,
+constexpr size_t kBuildIdLen = 20;
+
+struct ClientProfile {
+    unsigned char clientBuild[kBuildIdLen];
+    unsigned char uiBuild[kBuildIdLen];
+    // Native KeyValues functions in the same image as the UFS borrower, not the
+    // libc allocator and not the KeyValues API of another Steam process/module.
+    uintptr_t allocate;
+    uintptr_t releaseRaw;
+    uintptr_t nameNode;
+    uintptr_t destroy;
+    uintptr_t find;
+    uintptr_t setString;
+    uintptr_t setInt;
+    uintptr_t setU64;
+    bool (*checkText)(const dl_phdr_info&);
 };
-constexpr unsigned char kUiBuild[] = {
-    0xa2, 0x9b, 0x84, 0x66, 0xe7, 0x2f, 0x38, 0x6c, 0x53, 0x5c,
-    0xf9, 0x6e, 0x69, 0x7b, 0x8c, 0xc4, 0x09, 0x56, 0xe9, 0x68,
+
+bool MatchesText(const dl_phdr_info& image, uintptr_t rva, std::initializer_list<unsigned char> bytes) {
+    for (ElfW(Half) i = 0; i < image.dlpi_phnum; ++i) {
+        const auto& phdr = image.dlpi_phdr[i];
+        if (phdr.p_type != PT_LOAD || (phdr.p_flags & (PF_R | PF_X)) != (PF_R | PF_X) ||
+            rva < phdr.p_vaddr) continue;
+        const auto offset = rva - phdr.p_vaddr;
+        if (offset <= phdr.p_filesz && bytes.size() <= phdr.p_filesz - offset)
+            return std::memcmp(reinterpret_cast<const void*>(image.dlpi_addr + rva), bytes.begin(), bytes.size()) == 0;
+    }
+    return false;
+}
+
+bool MatchKvApi59231c09(const dl_phdr_info& image) {
+    return MatchesText(image, 0x19a3580, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb}) &&
+           MatchesText(image, 0x198a290, {0x8b, 0xb7, 0x90, 0x11, 0, 0, 0x85, 0xf6, 0x74, 6, 0xe9, 0x71, 0xaf, 0xff, 0xff, 0x90, 0x31, 0xc0, 0xc3}) &&
+           MatchesText(image, 0x12d2c70, {0x83, 0xbf, 0x30, 0xe1, 0xff, 0xff, 4, 0x0f, 0x94, 0xc0, 0xc3}) &&
+           MatchesText(image, 0x157ee40, {0x48, 0x8b, 0x87, 0xc2, 0xe1, 0xff, 0xff, 0xc3}) &&
+           MatchesText(image, 0x33e43ec, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28}) &&
+           MatchesText(image, 0x33e07b6, {0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7d, 0xf8}) &&
+           MatchesText(image, 0x33aa870, {0x55, 0x48, 0x89, 0xf5, 0x53, 0x48, 0x89, 0xfb}) &&
+           MatchesText(image, 0x33af2e0, {0x41, 0x54, 0x49, 0x89, 0xfc, 0x55, 0x53}) &&
+           MatchesText(image, 0x33b32c0, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x49, 0x89, 0xcd, 0x41}) &&
+           MatchesText(image, 0x33ade50, {0x48, 0x85, 0xff, 0x74, 0x7b, 0x41, 0x54, 0x55, 0x48, 0x89, 0xf5}) &&
+           MatchesText(image, 0x33adfa0, {0x48, 0x85, 0xff, 0x74, 0x2b, 0x55, 0x89, 0xf5, 0x53}) &&
+           MatchesText(image, 0x33adfe0, {0x48, 0x85, 0xff, 0x74, 0x2b, 0x55, 0x48, 0x89, 0xf5, 0x53});
+}
+
+bool MatchKvApi92e5aed0(const dl_phdr_info& image) {
+    return MatchesText(image, 0x185fa90, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb}) &&
+           MatchesText(image, 0x1846f30, {0x8b, 0xb7, 0x20, 0x11, 0, 0, 0x85, 0xf6, 0x74, 6, 0xe9, 0x11, 0xb1, 0xff, 0xff, 0x90, 0x31, 0xc0, 0xc3}) &&
+           MatchesText(image, 0x11a2ef0, {0x83, 0xbf, 0x20, 0xe2, 0xff, 0xff, 4, 0x0f, 0x94, 0xc0, 0xc3}) &&
+           MatchesText(image, 0x1446880, {0x48, 0x8b, 0x87, 0xb2, 0xe2, 0xff, 0xff, 0xc3}) &&
+           MatchesText(image, 0x3090d6c, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28}) &&
+           MatchesText(image, 0x308d136, {0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7d, 0xf8}) &&
+           MatchesText(image, 0x3057cd0, {0x55, 0x48, 0x89, 0xf5, 0x53, 0x48, 0x89, 0xfb}) &&
+           MatchesText(image, 0x305e240, {0x41, 0x54, 0x49, 0x89, 0xfc, 0x55, 0x53}) &&
+           MatchesText(image, 0x3064460, {0x41, 0x57, 0x49, 0x89, 0xf7, 0x41, 0x56, 0x49, 0x89, 0xf6}) &&
+           MatchesText(image, 0x305d8e0, {0x48, 0x85, 0xff, 0x74, 0x7b, 0x41, 0x54, 0x55, 0x48, 0x89, 0xf5}) &&
+           MatchesText(image, 0x305da30, {0x48, 0x85, 0xff, 0x74, 0x2b, 0x55, 0x89, 0xf5, 0x53}) &&
+           MatchesText(image, 0x305da70, {0x48, 0x85, 0xff, 0x74, 0x2b, 0x55, 0x48, 0x89, 0xf5, 0x53});
+}
+
+constexpr ClientProfile kClientProfiles[] = {
+    // SteamRT64 Dec 16, 2026
+    {
+        {0x59, 0x23, 0x1c, 0x09, 0x66, 0xe5, 0x7d, 0x25, 0xc8, 0x29,
+         0xdc, 0xab, 0xf8, 0x94, 0x50, 0xfc, 0xa5, 0x3f, 0x9b, 0x37},
+        {0x64, 0x94, 0x09, 0xcc, 0x06, 0x9f, 0x57, 0xfe, 0xac, 0x08,
+         0x71, 0x2c, 0xb9, 0x60, 0x7a, 0x0c, 0x16, 0xd7, 0xa4, 0xd3},
+        0x33e43ec, 0x33e07b6, 0x33aa870, 0x33af2e0, 0x33b32c0,
+        0x33ade50, 0x33adfa0, 0x33adfe0, MatchKvApi59231c09,
+    },
+    // SteamRT64 previous build
+    {
+        {0x92, 0xe5, 0xae, 0xd0, 0x5c, 0x3e, 0x82, 0x89, 0x96, 0xe0,
+         0xc7, 0xc9, 0x7a, 0x9b, 0x2a, 0xad, 0x41, 0x80, 0x2d, 0xf9},
+        {0xa2, 0x9b, 0x84, 0x66, 0xe7, 0x2f, 0x38, 0x6c, 0x53, 0x5c,
+         0xf9, 0x6e, 0x69, 0x7b, 0x8c, 0xc4, 0x09, 0x56, 0xe9, 0x68},
+        0x3090d6c, 0x308d136, 0x3057cd0, 0x305e240, 0x3064460,
+        0x305d8e0, 0x305da30, 0x305da70, MatchKvApi92e5aed0,
+    },
 };
 
 struct BuildMatch {
@@ -149,8 +221,8 @@ int MatchBuild(dl_phdr_info* info, size_t, void* opaque) {
             const size_t descSize = (size_t(header.n_descsz) + 3) & ~size_t(3);
             if (nameSize > left || descSize > left - nameSize) break;
             if (header.n_type == NT_GNU_BUILD_ID && header.n_namesz == 4 &&
-                header.n_descsz == sizeof(kClientBuild) && std::memcmp(bytes, "GNU", 4) == 0) {
-                match.found = std::memcmp(bytes + nameSize, match.hash, sizeof(kClientBuild)) == 0 &&
+                header.n_descsz == kBuildIdLen && std::memcmp(bytes, "GNU", 4) == 0) {
+                match.found = std::memcmp(bytes + nameSize, match.hash, kBuildIdLen) == 0 &&
                               (!match.checkText || match.checkText(*info));
                 return 1;
             }
@@ -161,41 +233,27 @@ int MatchBuild(dl_phdr_info* info, size_t, void* opaque) {
     return 0;
 }
 
-// These are native functions in the same image as the UFS borrower, not the
-// libc allocator and not the KeyValues API of another Steam process/module.
-constexpr uintptr_t kAllocate = 0x3090d6c;
-constexpr uintptr_t kReleaseRaw = 0x308d136;
-constexpr uintptr_t kNameNode = 0x3057cd0;
-constexpr uintptr_t kDestroy = 0x305e240;
-constexpr uintptr_t kFind = 0x3064460;
-constexpr uintptr_t kSetString = 0x305d8e0;
-constexpr uintptr_t kSetInt = 0x305da30;
-constexpr uintptr_t kSetU64 = 0x305da70;
+const ClientProfile* ResolveClientProfile(uintptr_t base) noexcept {
+    if (base <= kStopped) return nullptr;
+    for (const auto& profile : kClientProfiles) {
+        BuildMatch client{"steamclient.so", base, profile.clientBuild, profile.checkText};
+        dl_iterate_phdr(MatchBuild, &client);
+        if (client.found) return &profile;
+    }
+    return nullptr;
+}
 
-bool MatchKvApi(const dl_phdr_info& image) {
-    const auto matches = [&image](uintptr_t rva, std::initializer_list<unsigned char> bytes) {
-        for (ElfW(Half) i = 0; i < image.dlpi_phnum; ++i) {
-            const auto& phdr = image.dlpi_phdr[i];
-            if (phdr.p_type != PT_LOAD || (phdr.p_flags & (PF_R | PF_X)) != (PF_R | PF_X) ||
-                rva < phdr.p_vaddr) continue;
-            const auto offset = rva - phdr.p_vaddr;
-            if (offset <= phdr.p_filesz && bytes.size() <= phdr.p_filesz - offset)
-                return std::memcmp(reinterpret_cast<const void*>(image.dlpi_addr + rva), bytes.begin(), bytes.size()) == 0;
-        }
-        return false;
-    };
-    return matches(0x185fa90, {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x89, 0xfb}) &&
-           matches(0x1846f30, {0x8b, 0xb7, 0x20, 0x11, 0, 0, 0x85, 0xf6, 0x74, 6, 0xe9, 0x11, 0xb1, 0xff, 0xff, 0x90, 0x31, 0xc0, 0xc3}) &&
-           matches(0x11a2ef0, {0x83, 0xbf, 0x20, 0xe2, 0xff, 0xff, 4, 0x0f, 0x94, 0xc0, 0xc3}) &&
-           matches(0x1446880, {0x48, 0x8b, 0x87, 0xb2, 0xe2, 0xff, 0xff, 0xc3}) &&
-           matches(kAllocate, {0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28}) &&
-           matches(kReleaseRaw, {0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0x89, 0x7d, 0xf8}) &&
-           matches(kNameNode, {0x55, 0x48, 0x89, 0xf5, 0x53, 0x48, 0x89, 0xfb}) &&
-           matches(kDestroy, {0x41, 0x54, 0x49, 0x89, 0xfc, 0x55, 0x53}) &&
-           matches(kFind, {0x41, 0x57, 0x49, 0x89, 0xf7, 0x41, 0x56, 0x49, 0x89, 0xf6}) &&
-           matches(kSetString, {0x48, 0x85, 0xff, 0x74, 0x7b, 0x41, 0x54, 0x55, 0x48, 0x89, 0xf5}) &&
-           matches(kSetInt, {0x48, 0x85, 0xff, 0x74, 0x2b, 0x55, 0x89, 0xf5, 0x53}) &&
-           matches(kSetU64, {0x48, 0x85, 0xff, 0x74, 0x2b, 0x55, 0x48, 0x89, 0xf5, 0x53});
+NativeShortcutUfs::Api BuildKvApi(uintptr_t base, const ClientProfile& profile) noexcept {
+    NativeShortcutUfs::Api api;
+    api.allocate = reinterpret_cast<decltype(api.allocate)>(base + profile.allocate);
+    api.releaseRaw = reinterpret_cast<decltype(api.releaseRaw)>(base + profile.releaseRaw);
+    api.nameNode = reinterpret_cast<decltype(api.nameNode)>(base + profile.nameNode);
+    api.destroy = reinterpret_cast<decltype(api.destroy)>(base + profile.destroy);
+    api.find = reinterpret_cast<decltype(api.find)>(base + profile.find);
+    api.setString = reinterpret_cast<decltype(api.setString)>(base + profile.setString);
+    api.setInt = reinterpret_cast<decltype(api.setInt)>(base + profile.setInt);
+    api.setU64 = reinterpret_cast<decltype(api.setU64)>(base + profile.setU64);
+    return api;
 }
 #endif
 
@@ -324,20 +382,8 @@ bool EligibleForPlay(uint32_t app) noexcept {
 
 static NativeShortcutUfs::Api ResolveKvApi(uintptr_t base) noexcept {
 #if defined(__x86_64__) && UINTPTR_MAX == UINT64_MAX
-    if (base <= kStopped) return {};
-    BuildMatch client{"steamclient.so", base, kClientBuild, MatchKvApi};
-    dl_iterate_phdr(MatchBuild, &client);
-    if (!client.found) return {};
-    NativeShortcutUfs::Api api;
-    api.allocate = reinterpret_cast<decltype(api.allocate)>(base + kAllocate);
-    api.releaseRaw = reinterpret_cast<decltype(api.releaseRaw)>(base + kReleaseRaw);
-    api.nameNode = reinterpret_cast<decltype(api.nameNode)>(base + kNameNode);
-    api.destroy = reinterpret_cast<decltype(api.destroy)>(base + kDestroy);
-    api.find = reinterpret_cast<decltype(api.find)>(base + kFind);
-    api.setString = reinterpret_cast<decltype(api.setString)>(base + kSetString);
-    api.setInt = reinterpret_cast<decltype(api.setInt)>(base + kSetInt);
-    api.setU64 = reinterpret_cast<decltype(api.setU64)>(base + kSetU64);
-    return api;
+    const auto* profile = ResolveClientProfile(base);
+    return profile ? BuildKvApi(base, *profile) : NativeShortcutUfs::Api{};
 #else
     (void)base;
     return {};
@@ -349,9 +395,11 @@ bool PublishHooks(uintptr_t steamclientBase, uintptr_t steamuiBase) noexcept {
     if (steamclientBase <= kStopped || steamuiBase <= kStopped || steamclientBase == steamuiBase) return false;
     const std::lock_guard lock(g_publication);
     if (g_client.load(std::memory_order_acquire) != 0) return false;
-    const auto api = ResolveKvApi(steamclientBase);
+    const auto* profile = ResolveClientProfile(steamclientBase);
+    if (!profile) return false;
+    const auto api = BuildKvApi(steamclientBase, *profile);
     if (!api) return false;
-    BuildMatch ui{"steamui.so", steamuiBase, kUiBuild};
+    BuildMatch ui{"steamui.so", steamuiBase, profile->uiBuild};
     dl_iterate_phdr(MatchBuild, &ui);
     if (!ui.found || !CloudHooks::NativeShortcutTransportReady()) return false;
     const auto bind = MetadataBridge();

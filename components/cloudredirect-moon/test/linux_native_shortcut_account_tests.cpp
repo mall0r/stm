@@ -15,10 +15,11 @@ static void Check(bool pass, const char* name) {
 
 #if defined(__x86_64__) && UINTPTR_MAX == UINT64_MAX
 namespace {
+constexpr const Profile& kTestProfile = kProfiles[0];
 constexpr uint64_t account = 0x011000010000004d;
 uint64_t steamId = account;
 bool loggedOn = true;
-uintptr_t user[kUserInterface / sizeof(uintptr_t) + 1]{};
+uintptr_t user[kTestProfile.userInterface / sizeof(uintptr_t) + 1]{};
 unsigned samples = 0, frames = 0;
 uint32_t prepared = 0;
 
@@ -51,20 +52,30 @@ Session ReadDuringOwnerWait(uintptr_t base, WaitPump pump, uint32_t prepareApp =
     return result;
 }
 
+void CheckSmallMappingRejected() {
+    auto* tiny = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Check(tiny != MAP_FAILED, "map tiny region");
+    Check(MatchProfile(reinterpret_cast<uintptr_t>(tiny)) == nullptr,
+          "MatchProfile safely skips unreadable higher profile RVAs");
+    munmap(tiny, 4096);
+}
+
 void CheckOwnerWait() {
-    constexpr size_t imageSize = kEngineSingleton + sizeof(uintptr_t);
+    CheckSmallMappingRejected();
+    constexpr size_t imageSize = kTestProfile.engineSingleton + sizeof(uintptr_t);
     auto* image = mmap(nullptr, imageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Check(image != MAP_FAILED, "map fake client image");
     const auto base = reinterpret_cast<uintptr_t>(image);
-    uintptr_t engine[0x1120 / sizeof(uintptr_t) + 1]{};
-    engine[0] = base + kEngineTable;
-    engine[0x1120 / sizeof(uintptr_t)] = 2;
-    user[kUserInterface / sizeof(uintptr_t)] = base + kUserTable;
+    uintptr_t engine[kTestProfile.globalUserHandleOff / sizeof(uintptr_t) + 1]{};
+    engine[0] = base + kTestProfile.engineTable;
+    engine[kTestProfile.globalUserHandleOff / sizeof(uintptr_t)] = 2;
+    user[kTestProfile.userInterface / sizeof(uintptr_t)] = base + kTestProfile.userTable;
     const auto singleton = reinterpret_cast<uintptr_t>(engine);
-    std::memcpy(reinterpret_cast<void*>(base + kEngineSingleton), &singleton, sizeof(singleton));
-    BindLeaf(base + kGlobalUser, +[](void*) -> void* { ++samples; return user; });
-    BindLeaf(base + kLoggedOn, +[](const void*) { return loggedOn; });
-    BindLeaf(base + kSteamId, +[](const void*) { return steamId; });
+    std::memcpy(reinterpret_cast<void*>(base + kTestProfile.engineSingleton), &singleton, sizeof(singleton));
+    BindLeaf(base + kTestProfile.globalUser, +[](void*) -> void* { ++samples; return user; });
+    BindLeaf(base + kTestProfile.loggedOn, +[](const void*) { return loggedOn; });
+    BindLeaf(base + kTestProfile.steamId, +[](const void*) { return steamId; });
+    g_profile.store(&kTestProfile);
     g_original.store(+[](void*) { ++frames; return true; });
     g_prepare = +[](uint32_t app) noexcept { prepared = app; };
     g_base.store(base);
@@ -100,7 +111,7 @@ void CheckOwnerWait() {
     const auto reconnect = ReadDuringOwnerWait(base, pump);
     Check(reconnect.Account() == 77 && reconnect.token != first.token && !Current(base, worker),
           "same user reconnect is a new session");
-    engine[0x1120 / sizeof(uintptr_t)] = 3;
+    engine[kTestProfile.globalUserHandleOff / sizeof(uintptr_t)] = 3;
     const auto replacement = ReadDuringOwnerWait(base, pump);
     Check(!Current(base, reconnect) && Current(base, replacement), "new global handle revokes the old one");
     engine[0] = 0;
