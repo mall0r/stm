@@ -58,6 +58,7 @@ test-lumen: build-lumen
 		node $(LUMEN_DIR)/tools/test_library_shortcuts.js && \
 		(cd $(LUMEN_DIR) && node tools/test_gamepad_toasts.js) && \
 		node $(LUMEN_DIR)/tools/test_shortcut_cloud_status.js && \
+		node --experimental-vm-modules $(LUMEN_DIR)/tools/test_shortcut_cloud_status_esm.js && \
 		node $(LUMEN_DIR)/tools/test_manifest_pin_ui.js && \
 		node $(LUMEN_DIR)/tools/test_updates_cache.js; \
 	fi

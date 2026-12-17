@@ -316,6 +316,218 @@
     return true;
   }
 
+  // ---------------------------------------------------------------------------
+  // Vite/ES-module client (steamui `library.js?contenthash=U-QAYmgs`, Dec 16
+  // 2026). There is no webpack loader any more: the Cloud components live as
+  // private bindings of one ~9.5 MB module, so they cannot be re-compiled or
+  // replaced. Instead we wrap React's JSX builder (a mutable CommonJS exports
+  // object that the module reads at call time) and wrap the three stock
+  // renderers *by calling them ourselves*:
+  //   - Desktop `RJn` (play-bar row): plain function, identified by source.
+  //   - Gamepad `IJn` (play-bar row): mobx observer, identified as the second
+  //     child of the exact details-tab container created by its parent.
+  //   - Shortcut Properties page (`Oxa`, mobx observer): identified as the
+  //     `/shortcut` entry of the PagedSettings `pages` list.
+  // While a stock renderer runs synchronously inside our wrapper, the shortcut's
+  // overview reports `BIsModOrShortcut() === false`, so Steam's own markup,
+  // status, progress and conflict/retry dialogs render untouched. The wrapper
+  // still requires Lumen readiness and Steam's `bCloudAvailable`, exactly like
+  // the webpack build.
+  // ---------------------------------------------------------------------------
+  const esmBuild = Object.freeze({
+    library: "/library.js?contenthash=U-QAYmgs",
+    jsx: "/chunk~9302435e81.js?contenthash=DpC9ZrAj",
+    shared: "/chunk~3126832f23.js?contenthash=CGzBZlWe",
+    makeHash: 0xf7637d19, rowName: "RJn", rowHash: 0x3abfdae0,
+    gamepadClass: "FxbXgQP6ze4-",
+  });
+  const memoType = Symbol.for("react.memo"), forwardRefType = Symbol.for("react.forward_ref");
+
+  function samePinnedUrl(url, pinned) {
+    try {
+      const parsed = new URL(url, window.location.href);
+      return parsed.origin === window.location.origin && parsed.pathname + parsed.search === pinned;
+    } catch (_) { return false; }
+  }
+
+  function appOverview(details) {
+    try { return window.appStore?.GetAppOverviewByAppID?.(details?.unAppID) ?? null; } catch (_) { return null; }
+  }
+
+  function localize(token, ...args) {
+    const text = window.LocalizationManager?.LocalizeString?.(token);
+    if (typeof text !== "string" || text === token) return null;
+    return args.reduce((out, arg, index) => out.replace(`%${index + 1}$s`, String(arg ?? "")), text);
+  }
+
+  // Calls a stock renderer (plain function, or the render function inside a
+  // memo/forwardRef) from the wrapper's own render, so its hooks belong to the
+  // wrapper's fiber. Hook counts stay stable because the stock function is
+  // always called for a shortcut, whether or not the result is shown.
+  function stockRender(type) {
+    if (typeof type === "function") return type;
+    if (type?.$$typeof !== memoType) return null;
+    const inner = type.type;
+    if (typeof inner === "function") return inner;
+    return inner?.$$typeof === forwardRefType && typeof inner.render === "function" ? inner.render : null;
+  }
+
+  function renderStock(stock, props, overview) {
+    const render = stockRender(stock);
+    if (!render || !overview || overview.BIsShortcut?.() !== true) return null;
+    const own = Object.getOwnPropertyDescriptor(overview, "BIsModOrShortcut");
+    try {
+      Object.defineProperty(overview, "BIsModOrShortcut", { configurable: true, writable: true, value: () => false });
+    } catch (_) { return null; }
+    try { return render(props, null); } finally {
+      try {
+        if (own) Object.defineProperty(overview, "BIsModOrShortcut", own);
+        else delete overview.BIsModOrShortcut;
+      } catch (_) { /* The stock prototype method is still the original one. */ }
+    }
+  }
+
+  function isToggleElement(element) {
+    const props = element?.props;
+    return element?.type != null && typeof props?.onChange === "function" &&
+      typeof props.checked === "boolean" && typeof props.label === "string";
+  }
+
+  function makeEsmComponents(React, make) {
+    function StatusRow(all) {
+      const { lumenStock, ...props } = all;
+      const overview = appOverview(props.details);
+      const ready = useReady(React, props.details, overview) && props.details?.bCloudAvailable === true;
+      const row = renderStock(lumenStock, props, overview);
+      return ready ? row : null;
+    }
+
+    function cloudSignature(details) {
+      return [details?.bCloudAvailable, details?.bCloudEnabledForApp, details?.bCloudEnabledForAccount].join();
+    }
+
+    // Stock General owns the real Cloud section, but shortcut Properties never
+    // mounts it. Reuse the stock toggle component from the page's own output.
+    function ShortcutPage(all) {
+      const { lumenStock, ...props } = all;
+      const details = window.appDetailsStore?.GetAppDetails?.(props.appId);
+      const overview = appOverview(details);
+      const ready = useReady(React, details, overview) && details?.bCloudAvailable === true;
+      const [, setRevision] = React.useState(0);
+      React.useEffect(() => {
+        let cancelled = false, timer, last = cloudSignature(window.appDetailsStore?.GetAppDetails?.(props.appId));
+        function poll() {
+          if (cancelled) return;
+          const next = cloudSignature(window.appDetailsStore?.GetAppDetails?.(props.appId));
+          if (next !== last) { last = next; setRevision((revision) => revision + 1); }
+          timer = setTimeout(poll, 500);
+        }
+        timer = setTimeout(poll, 500);
+        return () => { cancelled = true; clearTimeout(timer); };
+      }, [props.appId]);
+      const page = renderStock(lumenStock, props, overview);
+      const children = page?.props?.children;
+      if (!ready || !Array.isArray(children)) return page;
+      const model = children.filter(isToggleElement).pop();
+      const label = localize("#AppProperties_EnableSteamCloud", details.strDisplayName);
+      if (!model || !label) return page;
+      const toggle = make(model.type, {
+        ...model.props, label, disabled: !details.bCloudEnabledForAccount,
+        checked: details.bCloudEnabledForApp === true && details.bCloudEnabledForAccount === true,
+        onChange: () => {
+          const current = window.appDetailsStore?.GetAppDetails?.(props.appId) ?? details;
+          rememberPreference(current);
+          window.SteamClient?.Apps?.ToggleAppSteamCloudEnabled?.(current.unAppID);
+        },
+      }, "lumen-shortcut-cloud");
+      const at = children.indexOf(model);
+      return make(page.type, { ...page.props, children: [
+        ...children.slice(0, at), toggle, ...children.slice(at),
+      ] }, page.key);
+    }
+    return { StatusRow, ShortcutPage };
+  }
+
+  function createEsmJsx(make, components) {
+    const { StatusRow, ShortcutPage } = components;
+    const sourceOf = Function.prototype.toString;
+    return function shortcutCloudJsx(type, props, key) {
+      try {
+        if (typeof type === "function" && type.name === esmBuild.rowName &&
+            fingerprint(sourceOf.call(type)) === esmBuild.rowHash) {
+          // Desktop row. Keep wrapping across availability changes; the wrapper gates visibility.
+          if (shortcutId(props?.details, appOverview(props?.details)) !== null) {
+            return make(StatusRow, { ...props, lumenStock: type }, key);
+          }
+        } else if (props?.className === esmBuild.gamepadClass && Array.isArray(props.children) &&
+            props.children.length === 4) {
+          // Gamepad details tab: <Header onNav={f}/> <CloudRow onFocus={f}/> ...
+          const [header, row] = props.children;
+          if (typeof row?.props?.onFocus === "function" && header?.props?.onNav === row.props.onFocus &&
+              row.type?.$$typeof === memoType &&
+              shortcutId(row.props.details, appOverview(row.props.details)) !== null) {
+            const children = props.children.slice();
+            children[1] = make(StatusRow, { ...row.props, lumenStock: row.type }, row.key);
+            return make(type, { ...props, children }, key);
+          }
+        } else if (Array.isArray(props?.pages) && props.pages.length > 0) {
+          const index = props.pages.findIndex((page) => typeof page?.route === "string" &&
+            page.route.endsWith("/shortcut") && typeof page.link === "string" && page.link.endsWith("/shortcut"));
+          const page = props.pages[index], content = page?.content, appId = content?.props?.appId;
+          if (index >= 0 && unsignedShortcutId(appId) !== null && content.type?.$$typeof === memoType &&
+              shortcutId(window.appDetailsStore?.GetAppDetails?.(appId) ?? { unAppID: appId }, appOverview({ unAppID: appId })) !== null) {
+            const pages = props.pages.slice();
+            pages[index] = { ...page, content: make(ShortcutPage, { ...content.props, lumenStock: content.type }, content.key) };
+            return make(type, { ...props, pages }, key);
+          }
+        }
+      } catch (_) { /* Let the original call handle an unexpected element shape. */ }
+      return make.apply(this, arguments);
+    };
+  }
+
+  let modulesState = "idle", moduleRetry;
+  async function installModules() {
+    const doc = window.document;
+    if (modulesState !== "idle" || !doc || typeof window.fetch !== "function") return false;
+    modulesState = "busy";
+    let installed = false;
+    try {
+      const scripts = Array.from(doc.querySelectorAll("script[src]"), (node) => node.src);
+      if (!scripts.some((src) => samePinnedUrl(src, esmBuild.library))) return false;
+      const [jsxModule, sharedModule] = await Promise.all([
+        import(window.location.origin + esmBuild.jsx), import(window.location.origin + esmBuild.shared)]);
+      const exports = jsxModule?.t?.();
+      const descriptors = ["jsx", "jsxs"].map((name) => Object.getOwnPropertyDescriptor(exports ?? {}, name));
+      const make = descriptors[0]?.value;
+      if (!descriptors.every((descriptor) => descriptor?.configurable && descriptor.writable) ||
+          typeof make !== "function" || make !== exports.jsxs ||
+          fingerprint(Function.prototype.toString.call(make)) !== esmBuild.makeHash) return false;
+      // The shared chunk keeps `require_react` as a readable local; only its
+      // minified export alias moves between builds.
+      const sharedSource = await (await window.fetch(window.location.origin + esmBuild.shared)).text();
+      const alias = /[{,]require_react as ([A-Za-z_$][\w$]*)/.exec(sharedSource)?.[1];
+      const React = alias && typeof sharedModule[alias] === "function" ? sharedModule[alias]() : null;
+      if (typeof React?.useState !== "function" || typeof React.useEffect !== "function") return false;
+      const hooked = createEsmJsx(make, makeEsmComponents(React, make));
+      for (const name of ["jsx", "jsxs"]) {
+        let current = hooked;
+        Object.defineProperty(exports, name, {
+          configurable: true, enumerable: descriptors[0].enumerable,
+          get() { return current; },
+          // Gamepad notification renderers restore a snapshot taken before Lumen attached.
+          set(next) { current = next === make ? hooked : next; },
+        });
+      }
+      installed = true;
+    } catch (_) {
+      installed = false;
+    } finally {
+      modulesState = installed ? "installed" : "idle";
+    }
+    return installed;
+  }
+
   function stageChunk(entry) {
     if (!Array.isArray(entry?.[0]) || !entry[0].includes(spChunk)) return false;
     stage(entry[1]);
@@ -333,7 +545,18 @@
   window.__lumenInstallLiveShortcutCloud = function () {
     if (liveInstalled || !window.__lumenKey) return;
     try { liveInstalled = installLive(liveLoader); } catch (_) {}
+    if (!liveInstalled) installModulesWithRetry(0);
   };
+  // ES-module clients: the document is already past first paint when the
+  // injector calls us, but give late chunks a few polls before giving up.
+  function installModulesWithRetry(attempt) {
+    installModules().then((installed) => {
+      if (!installed && attempt < 3 && modulesState === "idle") {
+        clearTimeout(moduleRetry);
+        moduleRetry = setTimeout(() => installModulesWithRetry(attempt + 1), 2000);
+      }
+    });
+  }
   function watch(loader) {
     if (loader?.m?.[playbarId] || loader?.m?.[propertiesId]) return;
     const push = chunks.push;
