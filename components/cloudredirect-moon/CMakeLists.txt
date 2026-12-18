@@ -323,20 +323,23 @@ if(NOT WIN32)
     endforeach()
     target_compile_definitions(linux_stats_scope_tests PRIVATE STATS_TEST_WITH_BRIDGE)
     add_executable(linux_stats_archive_tests test/linux_stats_archive_tests.cpp
-        src/common/stats_store.cpp src/common/json.cpp src/common/vdf.cpp
+        src/common/stats_store.cpp src/common/json.cpp src/common/vdf.cpp src/common/sha256_hmac.cpp
         src/common/metadata_sync.cpp src/platform/linux/log.cpp src/platform/linux/file_util.cpp
         src/platform/linux/platform_linux.cpp)
     target_include_directories(linux_stats_archive_tests PRIVATE src/common src/platform/linux)
     target_link_libraries(linux_stats_archive_tests PRIVATE pthread dl)
     add_test(NAME linux_stats_archive_tests COMMAND linux_stats_archive_tests)
-    add_executable(linux_stats_handlers_tests test/linux_stats_handlers_tests.cpp
-        src/common/stats_handlers.cpp src/common/stats_store.cpp src/common/protobuf.cpp
-        src/common/json.cpp src/common/vdf.cpp src/common/metadata_sync.cpp
-        src/platform/linux/log.cpp src/platform/linux/file_util.cpp
-        src/platform/linux/platform_linux.cpp)
-    target_include_directories(linux_stats_handlers_tests PRIVATE src/common src/platform/linux)
-    target_link_libraries(linux_stats_handlers_tests PRIVATE pthread dl)
-    add_test(NAME linux_stats_handlers_tests COMMAND linux_stats_handlers_tests)
+    foreach(target linux_stats_handlers_tests linux_shortcut_playtime_tests)
+        add_executable(${target} test/${target}.cpp
+            src/common/stats_handlers.cpp src/common/stats_store.cpp src/common/protobuf.cpp src/common/sha256_hmac.cpp
+            src/common/json.cpp src/common/vdf.cpp src/common/metadata_sync.cpp
+            src/platform/linux/log.cpp src/platform/linux/file_util.cpp
+            src/platform/linux/platform_linux.cpp)
+        target_include_directories(${target} PRIVATE src/common src/platform/linux)
+        target_link_libraries(${target} PRIVATE pthread dl)
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
+    target_compile_definitions(linux_shortcut_playtime_tests PRIVATE CLOUDREDIRECT_TESTING)
     add_executable(linux_lua_discovery_tests
         test/linux_lua_discovery_tests.cpp
     )
@@ -548,6 +551,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
     add_executable(stats_store_tests
         tests/stats_store_tests.cpp
         src/common/stats_store.cpp
+        src/common/sha256_hmac.cpp
         src/common/json.cpp
         src/common/metadata_sync.cpp
         src/common/vdf.cpp

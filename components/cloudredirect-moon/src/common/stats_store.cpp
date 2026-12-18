@@ -4,6 +4,10 @@
 #include "log.h"
 #include "file_util.h"
 #include "metadata_sync.h"
+#include "shortcut_identity.h"
+#ifdef __linux__
+#include "shortcut_playtime.h"
+#endif
 
 #include <fstream>
 #include <sstream>
@@ -35,6 +39,16 @@ static bool ParseAppStatsJson(const std::string& content, AppStats& out);
 static size_t CountUnlockedAchievements(const std::vector<AchievementBlock>& a);
 static bool ReconcileAchievementBits(std::vector<StatEntry>& stats,
                                      std::vector<AchievementBlock>& achievements);
+// Steam's shortcut IDs and portable IDs occupy the same numeric range.
+// Keep the local lookup separate: only the archive and account blob see cloudId.
+struct ShortcutRecord {
+    uint32_t cloudId = 0;
+    std::string device;
+    AppStats stats{};
+    uint32_t sessionBaseline = 0;
+};
+static std::unordered_map<uint32_t, ShortcutRecord> g_shortcuts;
+static bool g_shortcutIndexValid = false;
 static std::unordered_map<uint32_t, AppStats> g_cache;
 static std::unordered_map<uint32_t, bool> g_dirty;
 
@@ -92,6 +106,7 @@ static std::atomic<std::shared_ptr<NamespacePredicate>> g_isEligible;
 static std::shared_ptr<NamespacePredicate> g_isEligible;
 #endif
 static bool IsEligible(uint32_t appId) {
+    if (appId & 0x80000000u) return false;
     const auto pred = std::atomic_load(&g_isEligible);
 #ifdef __linux__
     return pred && (*pred)(appId);
@@ -128,27 +143,28 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
 static bool RefreshCloudBlobCache() {
     CloudPullAllFn pull;
+    uint32_t account;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         pull = g_cloudPullAll;
+        account = g_diskAccountId;
+        if (!account || !g_accountIdProvider || g_accountIdProvider() != account) return false;
     }
-    if (!pull) return false;
-
     std::unordered_map<uint32_t, std::string> fetched;
-    if (!pull(fetched)) return false;
+    if (!pull || !pull(account, fetched)) return false;
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_isNamespaceApp) {
-        size_t before = fetched.size();
-        for (auto it = fetched.begin(); it != fetched.end(); ) {
-            if (!g_isNamespaceApp(it->first))
-                it = fetched.erase(it);
-            else
-                ++it;
-        }
-        if (fetched.size() != before)
-            LOG("[Stats] Cloud blob decontamination: %zu -> %zu app(s)", before, fetched.size());
-    }
+    if (g_diskAccountId != account || g_accountIdProvider() != account) return false;
+    const size_t before = fetched.size();
+    std::erase_if(fetched, [](const auto& item) {
+        const auto& [id, json] = item;
+        if (!(id & 0x80000000u)) return g_isNamespaceApp && !g_isNamespaceApp(id);
+        if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) return true;
+        const auto root = Json::Parse(json);
+        return ShortcutIdentity::DeriveCloudId(root["shortcut_key"].str()) != id;
+    });
+    if (fetched.size() != before)
+        LOG("[Stats] Cloud blob decontamination: %zu -> %zu app(s)", before, fetched.size());
     static bool firstRefresh = true;
     size_t prevCount = g_cloudBlobByApp.size();
     g_cloudBlobByApp = std::move(fetched);
@@ -396,7 +412,15 @@ ParseSchemaMergeMethods(const std::vector<BkvNode>& schemaRoot) {
 } // namespace
 
 
+#ifdef CLOUDREDIRECT_TESTING
+static std::atomic<uint32_t> g_clockOverride{0};
+void SetClockForTesting(uint32_t now) { g_clockOverride = now; }
+#endif
+
 static uint32_t NowUnix() {
+#ifdef CLOUDREDIRECT_TESTING
+    if (const auto now = g_clockOverride.load()) return now;
+#endif
     return (uint32_t)std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -441,7 +465,7 @@ static void ReconcileLocalConfig(const std::string& cloudRoot, const std::string
 
     // Only reconcile current account to prevent cross-account contamination.
     uint32_t currentAcct = g_accountIdProvider ? g_accountIdProvider() : 0;
-    if (currentAcct == 0) return;
+    if (currentAcct == 0 || currentAcct != g_diskAccountId) return;
     std::string acctIdStr = std::to_string(currentAcct);
 
     int reconciled = 0;
@@ -693,12 +717,14 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
         lock.unlock();
         {
             std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
-            push(snapshot);
+            push(oldAccountId, snapshot);
         }
         lock.lock();
     }
 
     g_cache.clear();
+    g_shortcutIndexValid = false;
+    g_shortcuts.clear();
     g_importAttempted.clear();
     g_cloudBlobByApp.clear();
     g_cloudBlobMerged.clear();
@@ -719,6 +745,9 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
 
 void ResetForTesting() {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_seedDone.store(false, std::memory_order_release);
+    g_shortcutIndexValid = false;
+    g_shortcuts.clear();
     g_cache.clear();
     g_importAttempted.clear();
     g_cloudBlobByApp.clear();
@@ -976,15 +1005,16 @@ static bool ExportNativeStats(uint32_t appId, const AppStats& stats) {
 // Does NOT touch the separate on-disk schema blob.
 static bool ParseAppStatsJson(const std::string& content, AppStats& out) {
     auto root = Json::Parse(content);
-    if (root.isNull()) return false;
+    if (root.type != Json::Type::Object) return false;
 
+    out.shortcutKey = root["shortcut_key"].str();
     out.crcStats = (uint32_t)root["crc_stats"].integer();
     out.stats.clear();
     out.achievements.clear();
     out.playtime = {};
 
     const auto& statsArr = root["stats"];
-    if (statsArr.type == Json::Type::Array) {
+    if (out.shortcutKey.empty() && statsArr.type == Json::Type::Array) {
         for (size_t i = 0; i < statsArr.size(); i++) {
             const auto& item = statsArr[i];
             StatEntry e;
@@ -998,7 +1028,7 @@ static bool ParseAppStatsJson(const std::string& content, AppStats& out) {
     }
 
     const auto& achArr = root["achievements"];
-    if (achArr.type == Json::Type::Array) {
+    if (out.shortcutKey.empty() && achArr.type == Json::Type::Array) {
         for (size_t i = 0; i < achArr.size(); i++) {
             const auto& item = achArr[i];
             AchievementBlock blk = {};
@@ -1073,6 +1103,7 @@ static bool ParseAppStatsJson(const std::string& content, AppStats& out) {
 // Serialize the stats document (everything except the raw schema blob) to JSON.
 static std::string BuildAppStatsJson(const AppStats& stats) {
     Json::Value root = Json::Object();
+    if (!stats.shortcutKey.empty()) root.objVal["shortcut_key"] = Json::String(stats.shortcutKey);
     root.objVal["crc_stats"] = Json::Number(stats.crcStats);
 
     Json::Value statsArr = Json::Array();
@@ -1249,9 +1280,11 @@ static void RecomputePlaytimeTotals(PlaytimeData& pt, bool allowShrink) {
         pt.minutesLastTwoWeeks = (std::min)(recentDays, pt.minutesForever);
 }
 
-// Accrue minutes onto THIS device's own per-device sub-total for this platform.
-static void AccrueLocalPlaytime(PlaytimeData& pt, uint32_t minutes) {
-    DevicePlaytime& mine = pt.perDevice[ThisDeviceId()];
+// The first import of a native counter may include years of activity. Only
+// its known recent portion belongs in the rolling two-week window.
+static void AccrueLocalPlaytime(PlaytimeData& pt, uint32_t minutes, const std::string& device,
+                                 uint32_t recent, uint32_t when) {
+    DevicePlaytime& mine = pt.perDevice[device];
 #ifdef _WIN32
     mine.windows += minutes;
 #elif defined(__APPLE__)
@@ -1262,10 +1295,10 @@ static void AccrueLocalPlaytime(PlaytimeData& pt, uint32_t minutes) {
     // Same minutes, bucketed by today, so the two-week window can be derived and
     // aged out later. Attributed to the day the session ended; a session spanning
     // midnight lands wholly on the later day, which the window tolerates.
-    if (minutes > 0) {
-        uint32_t today = NowUnix() / kSecondsPerDay;
-        uint64_t sum = (uint64_t)mine.days[today] + minutes;
-        mine.days[today] = sum > kMaxPlausiblePlaytimeMinutes
+    if (recent > 0 && when) {
+        const uint32_t day = when / kSecondsPerDay;
+        uint64_t sum = (uint64_t)mine.days[day] + std::min(minutes, recent);
+        mine.days[day] = sum > kMaxPlausiblePlaytimeMinutes
             ? kMaxPlausiblePlaytimeMinutes : (uint32_t)sum;
         pt.daysTracked = true;
     }
@@ -1463,6 +1496,10 @@ std::string MergeAppStatsJson(const std::string& base, const std::string& incomi
     bool haveBase = !base.empty() && ParseAppStatsJson(base, baseStats);
     bool haveIncoming = !incoming.empty() && ParseAppStatsJson(incoming, incomingStats);
 
+    // A numeric collision (including a legacy AppID without a name) must
+    // never fold one shortcut's history into another or replace the remote.
+    if (!base.empty() && baseStats.shortcutKey != incomingStats.shortcutKey) return base;
+
     // Degenerate cases: if only one side parses, it is the answer. If neither
     // parses, prefer the caller's own outgoing copy.
     if (!haveBase && !haveIncoming) return incoming;
@@ -1493,7 +1530,7 @@ static bool LoadAppStatsLocalOnly(uint32_t appId, AppStats& out) {
         if (!local.empty() && ParseAppStatsJson(local, out))
             haveLocal = true;
     }
-    if (haveLocal) {
+    if (haveLocal && out.shortcutKey.empty()) {
         std::string schemaPath = SchemaPath(appId);
         std::ifstream sf(schemaPath, std::ios::binary);
         if (sf.good()) {
@@ -1634,7 +1671,7 @@ static void PushAccountBlobIfDirty() {
         if (!g_accountBlobDirty || !g_cloudPushAll) return;
         if (!g_accountIdProvider) return;
         snapshotAccountId = g_accountIdProvider();
-        if (snapshotAccountId == 0) return;
+        if (!snapshotAccountId || snapshotAccountId != g_diskAccountId) return;
         push = g_cloudPushAll;
         snapshot = g_cloudBlobByApp;     // copy under lock
         g_accountBlobDirty = false;       // clear before releasing (re-set on later change)
@@ -1642,7 +1679,7 @@ static void PushAccountBlobIfDirty() {
     std::thread([push = std::move(push), snapshot = std::move(snapshot), snapshotAccountId]() {
         std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
         {
-    std::unique_lock<std::mutex> lock(g_mutex);
+            std::unique_lock<std::mutex> lock(g_mutex);
             uint32_t currentAcct = g_accountIdProvider ? g_accountIdProvider() : 0;
             if (currentAcct != snapshotAccountId) {
                 LOG("[Stats] PushAccountBlob ABORTED: account switched %u -> %u between snapshot and push",
@@ -1650,12 +1687,108 @@ static void PushAccountBlobIfDirty() {
                 return;
             }
         }
-        push(snapshot);
+        push(snapshotAccountId, snapshot);
     }).detach();
 }
 
 void SaveAppStats(uint32_t appId, const AppStats& stats) {
     WriteAppStats(appId, stats, true);
+}
+
+// The native counter and GamesPlayed measure the same sessions. Both advance
+// one absolute device contribution, never the already-summed cloud total.
+static uint32_t ShortcutMinutes(const ShortcutRecord& record) {
+    const auto& devices = record.stats.playtime.perDevice;
+    const auto it = devices.find(record.device);
+    return it == devices.end() ? 0 : it->second.lin;
+}
+
+void RefreshShortcutPlaytime() {
+#ifdef __linux__
+    if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) return;
+    static std::mutex scanMutex;
+    const std::lock_guard scan(scanMutex);
+    const auto account = GetDiskAccountId();
+    if (!account) return;
+    // Read the account files on the background watcher, not in the GamesPlayed
+    // hook, the readiness socket, or under the lock used by Steam's stats RPCs.
+    const auto snapshot = ShortcutPlaytime::Read(g_steamPath, account);
+    static const auto machine = ShortcutPlaytime::MachineId(ThisDeviceId());
+    bool upload = false;
+    {
+        std::lock_guard lock(g_mutex);
+        if (!g_accountIdProvider || g_accountIdProvider() != account || g_diskAccountId != account) return;
+        g_shortcutIndexValid = snapshot.has_value();
+        if (!snapshot) return; // retain sessions already bound to a verified name
+        const auto& sources = *snapshot;
+        for (auto it = g_shortcuts.begin(); it != g_shortcuts.end();) {
+            const auto src = sources.find(it->first);
+            if (src != sources.end() && src->second.key == it->second.stats.shortcutKey) {
+                ++it;
+                continue;
+            }
+            g_activeSessions.erase(it->first);
+            g_carrySeconds.erase(it->first);
+            it = g_shortcuts.erase(it);
+        }
+        for (const auto& [app, source] : sources) {
+            auto [it, inserted] = g_shortcuts.try_emplace(app);
+            auto& record = it->second;
+            auto& stats = record.stats;
+            if (inserted) {
+                record.cloudId = source.cloudId;
+                // One counter per installation of a shortcut. Re-adding it with
+                // a different AppID starts a fresh counter, not a fresh game.
+                record.device = ShortcutPlaytime::CounterKey(machine, account, app);
+                if (LoadAppStatsLocalOnly(record.cloudId, stats) && stats.shortcutKey != source.key) {
+                    g_shortcuts.erase(it);
+                    continue;
+                }
+                stats.shortcutKey = source.key;
+            }
+            auto& pt = stats.playtime;
+            const auto before = BuildAppStatsJson(stats);
+            AppStats remote{};
+            const auto cloud = CloudJsonForAppLocked(record.cloudId);
+            if (!cloud.empty()) {
+                if (!ParseAppStatsJson(cloud, remote) || remote.shortcutKey != source.key) {
+                    g_activeSessions.erase(app);
+                    g_carrySeconds.erase(app);
+                    g_shortcuts.erase(it);
+                    continue;
+                }
+                MergePlaytime(pt, remote.playtime);
+            }
+            const auto local = ShortcutMinutes(record);
+            if (source.minutes > local && source.minutes <= kMaxPlausiblePlaytimeMinutes)
+                AccrueLocalPlaytime(pt, source.minutes - local, record.device, source.recent, source.lastPlayed);
+            pt.lastPlayedTime = std::max(pt.lastPlayedTime, source.lastPlayed);
+            if (!pt.minutesForever && !pt.lastPlayedTime) continue;
+            const auto merged = BuildAppStatsJson(stats);
+            const bool push = cloud.empty() || merged != BuildAppStatsJson(remote);
+            // Both sources were identity-checked above. Do not run the generic
+            // unkeyed disk merge on a portable shortcut slot.
+            if (push || merged != before) WriteAppStats(record.cloudId, stats, push, true);
+            upload |= push;
+        }
+    }
+    if (upload) PushAccountBlobIfDirty();
+#endif
+}
+
+bool GetShortcutPlaytime(uint32_t account, uint32_t appId, uint32_t& minutes, uint32_t& lastPlayed) {
+    if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) return false;
+    // Never delay the native save-status reply behind the startup stats sweep.
+    std::unique_lock lock(g_mutex, std::try_to_lock);
+    if (!lock || !g_shortcutIndexValid || !account || account != g_diskAccountId ||
+        !g_accountIdProvider || account != g_accountIdProvider())
+        return false;
+    const auto it = g_shortcuts.find(appId);
+    if (it == g_shortcuts.end()) return false;
+    const auto& pt = it->second.stats.playtime;
+    minutes = pt.minutesForever;
+    lastPlayed = pt.lastPlayedTime;
+    return minutes != 0;
 }
 
 // Import native stats if absent. Retries until accountId is ready. Caller holds mutex.
@@ -2011,7 +2144,7 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
 
 void SeedApps(const std::vector<uint32_t>& appIds) {
     // Wait for g_diskAccountId so disk I/O is account-scoped (bg thread, safe to block).
-    if (g_diskAccountId == 0) {
+    if (GetDiskAccountId() == 0) {
         uint32_t acct = 0;
         for (int i = 0; i < 60; ++i) {
             {
@@ -2038,6 +2171,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // One network read for the whole account, not one per app. GetOrCreate then
     // reads each app's entry from the cached blob (no further network).
     RefreshCloudBlobCache();
+    RefreshShortcutPlaytime();
     // Recover stats stranded under the old per-app cloud layout.
     std::vector<uint32_t> eligible;
     for (uint32_t appId : appIds)
@@ -2144,6 +2278,7 @@ std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
     std::vector<uint32_t> changed;
     // One network read for the whole account, then iterate from the cache.
     if (!RefreshCloudBlobCache()) return changed;
+    RefreshShortcutPlaytime();
     for (uint32_t appId : appIds) {
         if (appId == 0 || !IsEligible(appId)) continue;
 
@@ -2317,26 +2452,40 @@ std::vector<uint8_t> GetSchema(uint32_t appId) {
 
 static bool EndSessionLocked(uint32_t appId);
 
-void StartSession(uint32_t appId) {
-    if (!IsEligible(appId)) return;
+bool StartSession(uint32_t appId, uint32_t shortcutAccount) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    const auto shortcut = g_shortcuts.find(appId);
+    if (shortcut != g_shortcuts.end()) {
+        if (!g_shortcutIndexValid || !shortcutAccount || shortcutAccount != g_diskAccountId ||
+            !MetadataSync::syncPlaytime.load(std::memory_order_relaxed) || !g_accountIdProvider ||
+            g_accountIdProvider() != g_diskAccountId) return false;
+    } else if (!IsEligible(appId)) return false;
     // Flush any open session first: native Steam resumes the existing per-app
     // timer rather than re-arming, so a duplicate GamesPlayed can't drop minutes.
     EndSessionLocked(appId);
     g_activeSessions[appId] = NowUnix();
-    AppStats& stats = GetOrCreateLocked(appId);   // seed before mutate+push
-    stats.playtime.lastPlayedTime = NowUnix();
-    g_dirty[appId] = true;
+    if (shortcut != g_shortcuts.end()) {
+        shortcut->second.sessionBaseline = ShortcutMinutes(shortcut->second);
+    } else {
+        AppStats& stats = GetOrCreateLocked(appId);   // seed before mutate+push
+        stats.playtime.lastPlayedTime = NowUnix();
+        g_dirty[appId] = true;
+    }
     LOG("[Stats] Session started for app %u", appId);
+    return true;
 }
 
 // Accrue + persist the in-flight session for `appId`, erasing it from
 // g_activeSessions. Caller holds g_mutex. Returns false if no session was open.
 // Shared by EndSession and the re-entrant-StartSession flush.
 static bool EndSessionLocked(uint32_t appId) {
-    if (!IsEligible(appId)) { g_activeSessions.erase(appId); return false; }
     auto it = g_activeSessions.find(appId);
     if (it == g_activeSessions.end()) return false;
+    const auto shortcut = g_shortcuts.find(appId);
+    if (shortcut == g_shortcuts.end() ? !IsEligible(appId) : !MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) {
+        g_activeSessions.erase(it);
+        return false;
+    }
 
     uint32_t now = NowUnix();
     uint32_t elapsed = (now > it->second) ? (now - it->second) : 0;
@@ -2353,6 +2502,18 @@ static bool EndSessionLocked(uint32_t appId) {
     g_carrySeconds[appId] = total % 60;
     g_activeSessions.erase(it);
 
+    if (shortcut != g_shortcuts.end()) {
+        auto& record = shortcut->second;
+        auto& pt = record.stats.playtime;
+        const auto target = record.sessionBaseline + minutes;
+        const auto local = ShortcutMinutes(record);
+        if (target > local) AccrueLocalPlaytime(pt, target - local, record.device, target - local, now);
+        pt.lastPlayedTime = std::max(pt.lastPlayedTime, now);
+        WriteAppStats(record.cloudId, record.stats, true, true);
+        LOG("[Stats] Shortcut session ended for app %u (total %u)", appId, pt.minutesForever);
+        return true;
+    }
+
     // Seed first so the cloud blob's cross-device unlocks are in the record we
     // build+push (else EndSession drops another device's achievements).
     AppStats& stats = GetOrCreateLocked(appId);
@@ -2362,7 +2523,7 @@ static bool EndSessionLocked(uint32_t appId) {
     // Also records the minutes in today's bucket, from which minutesLastTwoWeeks
     // is derived. Steam's own Playtime2wks (via ReconcileLocalConfig) stays 0 for
     // namespace apps -- its server never sees them -- so it cannot be the source.
-    AccrueLocalPlaytime(stats.playtime, minutes);
+    AccrueLocalPlaytime(stats.playtime, minutes, ThisDeviceId(), minutes, now);
     stats.playtime.lastPlayedTime = now;
 
     // Steam flushes the native blob on game close; merge any new unlocks (also
@@ -2394,6 +2555,12 @@ void EndSession(uint32_t appId) {
 
 PlaytimeData GetPlaytime(uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (appId & 0x80000000u) {
+        const auto it = g_shortcuts.find(appId);
+        if (!g_shortcutIndexValid || it == g_shortcuts.end() || !MetadataSync::syncPlaytime.load(std::memory_order_relaxed) ||
+            !g_accountIdProvider || g_accountIdProvider() != g_diskAccountId) return {};
+        return it->second.stats.playtime;
+    }
     AppStats& stats = GetOrCreateLocked(appId);   // seed before read
     PlaytimeData pt = stats.playtime;
 
@@ -2439,8 +2606,9 @@ std::vector<uint32_t> GetTrackedApps() {
     return out;
 }
 
-std::unordered_set<uint32_t> ConsumeResetApps() {
+std::unordered_set<uint32_t> ConsumeResetApps(uint32_t account) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (account != g_diskAccountId) return {};
     return std::move(g_resetApps);
 }
 

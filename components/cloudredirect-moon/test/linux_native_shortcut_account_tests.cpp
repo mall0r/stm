@@ -134,9 +134,9 @@ void CheckOwnerWait() {
 
     steamId = account + 1;
     const auto other = ReadDuringOwnerWait(base, pump);
-    Check(other.Account() == 78 && !Current(base, worker), "fresh mismatch does not authorize the previous account");
+    Check(other.Account() == 78 && ObservedAccount() == 78 && !Current(base, worker), "fresh mismatch does not authorize the previous account");
     loggedOn = false;
-    Check(!ReadDuringOwnerWait(base, pump).Account() && !Current(base, other), "logout denies the read and revokes the session");
+    Check(!ReadDuringOwnerWait(base, pump).Account() && !ObservedAccount() && !Current(base, other), "logout denies the read and revokes the session");
     loggedOn = true;
     steamId = account;
     const auto reconnect = ReadDuringOwnerWait(base, pump);
@@ -165,7 +165,7 @@ void CheckOwnerWait() {
 
 int main() {
     constexpr uintptr_t base = 0x12340000;
-    Check(!Read(base).Account() && !Current(base, {}) && !GetOwnerWaitPump(), "no account source");
+    Check(!Read(base).Account() && !ObservedAccount() && !Current(base, {}) && !GetOwnerWaitPump(), "no account source");
 #if defined(__x86_64__) && UINTPTR_MAX == UINT64_MAX
     CheckOwnerWait();
 #else

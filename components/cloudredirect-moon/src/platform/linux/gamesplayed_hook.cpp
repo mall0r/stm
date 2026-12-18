@@ -2,6 +2,7 @@
 #include "mapped_scan.h"
 #include "stats_handlers.h"
 #include "metadata_sync.h"
+#include "native_shortcut_account.h"
 #include "live_playtime.h"
 #include "log.h"
 
@@ -142,7 +143,8 @@ extern "C" int GamesPlayedHook_OnSend(int cmInterface, void* msg) {
                     if (isGamesPlayed) {
                         LOG("[Stats] GamesPlayed observed (emsg=%u, %zu bytes) -> session tracking",
                             emsg, len);
-                        auto ended = StatsHandlers::ObserveGamesPlayed(bytes, len);
+                        auto ended = StatsHandlers::ObserveGamesPlayed(bytes, len,
+                            NativeShortcutAccount::ObservedAccount());
                         // Push our own just-ended session into the running client.
                         // The cloud poller queues exclusively what the CLOUD
                         // advanced, so without this the fresh minutes wait for

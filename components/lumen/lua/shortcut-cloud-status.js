@@ -1,4 +1,4 @@
-// Extend the stock Cloud components' eligibility, not Steam's app identity or sync state.
+// Extend the stock Cloud and playtime displays, not Steam's app identity or sync state.
 (function () {
   "use strict";
   // SharedJSContext replaces /index.html with its current client route before
@@ -25,9 +25,25 @@
     pending.get(id)?.(raw);
   };
 
-  function requestReady(login, appid) {
+  function uint32(value) {
+    return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+  }
+
+  function statusKey(appid, login = window.loginStore?.accountName, token = window.__lumenKey) {
+    return JSON.stringify([login, appid, token]);
+  }
+
+  function currentStatus(status, appid) {
+    if (!status || status.key !== statusKey(appid)) return null;
+    // The binding resolves the login even before Steam's friend store is online.
+    const account = window.friendStore?.currentUserSteamID?.GetAccountID?.();
+    return account == null || status.account === account ? status : null;
+  }
+
+  function requestStatus(login, appid) {
     const token = window.__lumenKey;
-    if (typeof window.__lumenSend !== "function" || !token) return Promise.resolve(false);
+    if (!login || !token || typeof window.__lumenSend !== "function") return Promise.resolve(null);
+    const key = statusKey(appid, login, token);
     return new Promise((resolve) => {
       const id = "shortcut-cloud-status-" + (++sequence);
       const timeout = setTimeout(() => finish(), 1500);
@@ -36,12 +52,14 @@
         pending.delete(id);
         try {
           const reply = JSON.parse(raw);
-          // The binding resolves login to a numeric local account and validates
-          // it against the sidecar's account before returning ready=true.
-          resolve(token === window.__lumenKey && login === window.loginStore?.accountName &&
-            reply.ready === true && reply.appid === appid &&
-            Number.isInteger(reply.account) && reply.account > 0 && reply.account <= 0xffffffff && reply);
-        } catch (_) { resolve(false); }
+          if (typeof reply.ready !== "boolean" || reply.appid !== appid ||
+              !uint32(reply.account) || !reply.account) return resolve(null);
+          // Activity is independent of save configuration and readiness.
+          resolve(currentStatus({ key, account: reply.account, ready: reply.ready,
+            steam_disabled: reply.steam_disabled === true,
+            minutes: uint32(reply.minutes) ? reply.minutes : 0,
+            last_played: uint32(reply.last_played) ? reply.last_played : 0 }, appid));
+        } catch (_) { resolve(null); }
       }
       pending.set(id, finish);
       try {
@@ -67,13 +85,13 @@
       pageRead = null;
       const appid = unsignedShortcutId(id), login = window.loginStore?.accountName;
       if (!appid || !login || !window.__lumenKey || appOverview({ unAppID: id })?.BIsShortcut?.() !== true) return;
-      const read = { appid, login, token: window.__lumenKey, until: Date.now() + 500,
-        request: requestReady(login, appid) };
+      const read = { key: statusKey(appid), until: Date.now() + 500, request: requestStatus(login, appid) };
       pageRead = read;
       read.request.then((reply) => {
         if (pageRead !== read) return;
-        if (!reply || reply.steam_disabled) pageRead = null;
-        else read.ready = true;
+        if (!reply) pageRead = null;
+        // A remembered opt-out still needs the native check before showing Cloud.
+        else read.status = reply.steam_disabled ? { ...reply, ready: false } : reply;
       });
     } catch (_) { pageRead = null; }
   }
@@ -100,7 +118,7 @@
 
   // RequestAppDetails returns the cached object and RegisterForAppData reuses
   // the open page's subscription. Ask Steam for one fresh snapshot instead.
-  function refreshDetails(login, id, restoreOptOut, onUnavailable) {
+  function refreshDetails(status, id, restoreOptOut, onUnavailable) {
     const apps = window.SteamClient?.Apps, store = window.appDetailsStore;
     if (typeof apps?.RegisterForAppDetails !== "function" || typeof store?.AppDetailsChanged !== "function") return;
     let subscription, timeout, closed = false;
@@ -121,7 +139,7 @@
         if (closed || next?.unAppID !== id) return;
         close();
         // Never replay an older snapshot over a newer update from the page.
-        if (window.loginStore?.accountName !== login || window.appDetailsStore !== store ||
+        if (!currentStatus(status, unsignedShortcutId(id)) || window.appDetailsStore !== store ||
             store.GetAppDetails(id) !== current) return;
         // Don't turn an unsuccessful recovery into a new unavailable snapshot
         // that the next readiness poll would try to refresh again.
@@ -143,32 +161,56 @@
     } catch (_) { close(); }
   }
 
-  function useReady(React, details, overview, playbar = false) {
-    const appid = shortcutId(details, overview);
-    const login = window.loginStore?.accountName;
-    const key = appid && login ? JSON.stringify([login, appid]) : null;
-    const early = playbar && key && pageRead?.appid === appid && pageRead.login === login &&
-      pageRead.token === window.__lumenKey && Date.now() < pageRead.until ? pageRead : null;
-    const [verified, setVerified] = React.useState(null);
+  function useReady(React, details, overview, playbar) {
+    return useStatus(React, details, overview, playbar)?.ready === true;
+  }
+
+  function useStatus(React, details, overview, playbar = false, bars) {
+    const appid = shortcutId(details, overview), key = statusKey(appid);
+    const early = playbar && pageRead?.key === key && Date.now() < pageRead.until ? pageRead : null;
+    const [verified, setVerified] = React.useState(bars?.get(key)?.status ?? null);
     React.useEffect(() => {
+      if (!appid) { setVerified(null); return; }
       const opening = early === pageRead ? early : null;
       if (opening) pageRead = null;
-      setVerified(opening?.ready ? key : null);
-      if (!appid) return;
+      // The activity strip and Cloud row can mount in either order, or in
+      // different Gamepad tabs. Keep one poll only while a view is mounted.
+      const active = !opening && bars?.get(key);
+      if (active) return active.subscribe(setVerified);
       const nativeId = details.unAppID;
       let cancelled = false, timer, cancelDetails, lastKey = null, lastUnavailable = null;
       let unavailableAttempts = 0;
+      const listeners = new Set();
+      const session = {
+        status: opening?.status ?? null,
+        subscribe(update) {
+          listeners.add(update);
+          update(session.status);
+          return () => {
+            listeners.delete(update);
+            if (listeners.size) return;
+            if (bars?.get(key) === session) bars.delete(key);
+            cancelled = true; clearTimeout(timer); cancelDetails?.();
+          };
+        },
+      };
+      bars?.set(key, session);
       function retrySoon() {
         clearTimeout(timer);
         timer = setTimeout(refresh, 250);
       }
       async function refresh(first = false) {
         const accountName = window.loginStore?.accountName;
-        const ready = accountName && await (first && opening?.login === accountName ?
-          opening.request : requestReady(accountName, appid));
+        const reply = accountName && await (first && opening && opening.key === statusKey(appid) ?
+          opening.request : requestStatus(accountName, appid));
         if (cancelled) return;
-        const nextKey = ready && accountName === window.loginStore?.accountName ?
-          JSON.stringify([accountName, appid]) : null;
+        const status = currentStatus(reply, appid), previous = session.status;
+        if (previous?.key !== status?.key || previous?.account !== status?.account || previous?.ready !== status?.ready ||
+            previous?.minutes !== status?.minutes || previous?.last_played !== status?.last_played) {
+          session.status = status;
+          for (const update of listeners) update(status);
+        }
+        const nextKey = status?.ready ? status.key : null;
         const current = nextKey ? window.appDetailsStore?.GetAppDetails?.(nativeId) : null;
         const unavailable = current?.unAppID === nativeId && current.bCloudAvailable !== true ? current : null;
         // One fresh read can also return unavailable during a transition.
@@ -176,7 +218,7 @@
         if (unavailable !== lastUnavailable || nextKey !== lastKey) unavailableAttempts = 0;
         lastUnavailable = unavailable;
         const refreshUnavailable = unavailable && unavailableAttempts < 3;
-        const restore = nextKey && ready.steam_disabled === true && canRestoreOptOut(nativeId) &&
+        const restore = nextKey && status.steam_disabled && canRestoreOptOut(nativeId) &&
           current?.bCloudEnabledForApp === true;
         // One short recovery on entry, not a faster background poll. Never
         // interrupt a native snapshot still in flight to start the retry.
@@ -184,16 +226,15 @@
         if (first && playbar && !nextKey) retrySoon();
         if (nextKey !== lastKey || restore || refreshUnavailable) {
           if (unavailable) unavailableAttempts++;
-          if (nextKey !== lastKey) setVerified(nextKey);
           lastKey = nextKey;
           cancelDetails?.();
-          cancelDetails = nextKey ? refreshDetails(accountName, nativeId, restore, first && playbar ? retrySoon : null) : undefined;
+          cancelDetails = nextKey ? refreshDetails(status, nativeId, restore, first && playbar ? retrySoon : null) : undefined;
         }
       }
       refresh(true);
-      return () => { cancelled = true; clearTimeout(timer); cancelDetails?.(); };
-    }, [appid, login]);
-    return key !== null && (verified === key || early?.ready === true);
+      return session.subscribe(setVerified);
+    }, [appid, key]);
+    return currentStatus(early ? early.status : verified, appid);
   }
 
   function replaceExact(source, edits) {
@@ -389,7 +430,7 @@
     jsx: "/chunk~9302435e81.js?contenthash=DpC9ZrAj",
     shared: "/chunk~3126832f23.js?contenthash=CGzBZlWe",
     makeHash: 0xf7637d19, barName: "LJn", barHash: 0x42b9d33b, rowName: "RJn", rowHash: 0x3abfdae0,
-    gamepadClass: "FxbXgQP6ze4-",
+    gamepadClass: "FxbXgQP6ze4-", activityClass: "DX26wbzR1iU-",
   });
   const memoType = Symbol.for("react.memo"), forwardRefType = Symbol.for("react.forward_ref");
 
@@ -444,6 +485,30 @@
   }
 
   function makeEsmComponents(React, make) {
+    const bars = new Map();
+    function useBarStatus(details, overview = appOverview(details)) {
+      return useStatus(React, details, overview, true, bars);
+    }
+
+    function ActivityBar(props) {
+      const children = props.children, details = children[4].props.details;
+      const status = useBarStatus(details);
+      const minutes = details.nPlaytimeForever ?? 0, last = details.rtLastTimePlayed ?? 0;
+      if (!status || (status.minutes <= minutes && status.last_played <= last)) return make("div", props);
+
+      // lW (last played) also checks total minutes. Only these two stock
+      // children see the projection; LJn and Steam keep the native snapshot.
+      const projected = { ...details };
+      if (status.minutes > minutes) projected.nPlaytimeForever = status.minutes;
+      if (status.last_played > last) projected.rtLastTimePlayed = status.last_played;
+      const updated = children.slice();
+      for (const i of [4, 5]) {
+        const child = children[i];
+        updated[i] = make(child.type, { ...child.props, details: projected }, child.key ?? undefined);
+      }
+      return make("div", { ...props, children: updated });
+    }
+
     function DesktopRow({ lumenStock, ...props }) {
       return renderStock(lumenStock, props, appOverview(props.details));
     }
@@ -451,7 +516,7 @@
     // LJn returns null before creating RJn if the first snapshot has Cloud
     // disabled. Keep the readiness/recovery effect above that native gate.
     function DesktopBar({ lumenStock, ...props }) {
-      const ready = useReady(React, props.details, appOverview(props.details), true);
+      const ready = useBarStatus(props.details)?.ready;
       const bar = lumenStock(props);
       const children = bar?.props?.children, row = children?.[0];
       if (!ready || props.details.bCloudAvailable !== true || !Array.isArray(children) ||
@@ -465,7 +530,7 @@
     function StatusRow(all) {
       const { lumenStock, ...props } = all;
       const overview = appOverview(props.details);
-      const ready = useReady(React, props.details, overview, true) && props.details?.bCloudAvailable === true;
+      const ready = useBarStatus(props.details, overview)?.ready && props.details?.bCloudAvailable === true;
       const row = renderStock(lumenStock, props, overview);
       return ready ? row : null;
     }
@@ -513,11 +578,11 @@
         ...children.slice(0, at), toggle, ...children.slice(at),
       ] }, page.key);
     }
-    return { DesktopBar, StatusRow, ShortcutPage };
+    return { ActivityBar, DesktopBar, StatusRow, ShortcutPage };
   }
 
   function createEsmJsx(make, components) {
-    const { DesktopBar, StatusRow, ShortcutPage } = components;
+    const { ActivityBar, DesktopBar, StatusRow, ShortcutPage } = components;
     const sourceOf = Function.prototype.toString;
     return function shortcutCloudJsx(type, props, key) {
       try {
@@ -525,6 +590,14 @@
             fingerprint(sourceOf.call(type)) === esmBuild.barHash) {
           if (shortcutId(props?.details, appOverview(props?.details)) !== null) {
             return make(DesktopBar, { ...props, lumenStock: type }, key);
+          }
+        } else if (type === "div" && props?.className === esmBuild.activityClass &&
+            Array.isArray(props.children) && props.children.length === 9) {
+          const [, , bar, , last, time] = props.children, details = last?.props?.details;
+          if (details && time?.props?.details === details &&
+              (bar === false || (bar?.type === DesktopBar && bar.props.details === details)) &&
+              shortcutId(details, appOverview(details)) !== null) {
+            return make(ActivityBar, props, key);
           }
         } else if (props?.className === esmBuild.gamepadClass && Array.isArray(props.children) &&
             props.children.length === 4) {

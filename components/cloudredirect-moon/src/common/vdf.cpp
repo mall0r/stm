@@ -138,7 +138,7 @@ bool FindVdfSectionRange(const std::string& vdfContent,
 
 bool ForEachChildInSection(const std::string& vdfContent,
                            const char* const* sectionPath, size_t pathLen,
-                           ChildCallback cb) {
+                           ChildCallback cb, FieldCallback fieldCb) {
     size_t sectionStart = 0;
     size_t sectionEnd = 0;
     if (!FindVdfSectionRange(vdfContent, sectionPath, pathLen, sectionStart, sectionEnd)) {
@@ -166,6 +166,17 @@ bool ForEachChildInSection(const std::string& vdfContent,
             } else if (trimmed == "}") {
                 --depth;
                 pendingKey.clear();
+            } else if (depth == 1 && fieldCb && trimmed.front() == '"') {
+                const auto end = trimmed.find('"', 1);
+                if (end != trimmed.npos) {
+                    const auto from = trimmed.find('"', end + 1);
+                    if (from != trimmed.npos) {
+                        const auto to = trimmed.find('"', from + 1);
+                        if (to != trimmed.npos && !fieldCb({trimmed.substr(1, end - 1),
+                                trimmed.substr(from + 1, to - from - 1), pos + ls + from + 1, pos + ls + to}))
+                            return true;
+                    }
+                }
             } else if (depth == 0 && trimmed.size() >= 3 && trimmed[0] == '"') {
                 size_t keyEnd = trimmed.find('"', 1);
                 if (keyEnd != std::string_view::npos) {

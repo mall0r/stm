@@ -28,6 +28,7 @@
 #include "late_discovery_queue.h"
 
 #include <cstring>
+#include <charconv>
 #include <climits>
 #include <fstream>
 #include <atomic>
@@ -495,8 +496,7 @@ static void EnsureInitialized() {
         // stats JSON), not one blob per app (a Drive round-trip per app at startup).
         StatsStore::SetCloudProvider(
             // pullAll: one download of the account blob, split into per-app entries.
-            [](std::unordered_map<uint32_t, std::string>& out) -> bool {
-                uint32_t accountId = CloudIntercept::GetAccountId();
+            [](uint32_t accountId, std::unordered_map<uint32_t, std::string>& out) -> bool {
                 if (accountId == 0) return false;
                 std::vector<uint8_t> data;
                 auto fetch = CloudStorage::FetchCloudMetadataStatus(
@@ -505,39 +505,41 @@ static void EnsureInitialized() {
                     return false; // transient failure -> keep the existing cloud cache
                 if (fetch == CloudStorage::MetadataFetch::Missing || data.empty())
                     return true;  // no account blob yet -> empty (not a failure)
-                Json::Value root = Json::Parse(
-                    std::string(reinterpret_cast<const char*>(data.data()), data.size()));
-                if (root.type != Json::Type::Object) return true;
+                Json::Value root;
+                if (!Json::ParseStrict(std::string(data.begin(), data.end()), root) ||
+                    root.type != Json::Type::Object) return false;
                 for (const auto& [appIdStr, appVal] : root.objVal) {
-                    uint32_t appId = (uint32_t)strtoul(appIdStr.c_str(), nullptr, 10);
-                    if (appId == 0) continue;
+                    uint32_t appId = 0;
+                    const auto end = appIdStr.data() + appIdStr.size();
+                    const auto [ptr, error] = std::from_chars(appIdStr.data(), end, appId);
+                    if (error != std::errc{} || ptr != end || !appId || appIdStr.front() == '0') continue;
                     out[appId] = Json::Stringify(appVal);
                 }
                 return true;
             },
             // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
             // another device) and upload once; skip if nothing changed.
-            [](const std::unordered_map<uint32_t, std::string>& all) {
+            [](uint32_t accountId, const std::unordered_map<uint32_t, std::string>& all) {
                 // Detached worker: register with the in-flight drain so
                 // CloudStorage::Shutdown waits for the provider read below before
                 // tearing g_provider down (UAF guard).
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return;
 
-                uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return;
 
+                // A transient read error must not turn a new shortcut into an
+                // overwrite of the account's existing stats and achievements.
                 Json::Value root = Json::Object();
                 std::vector<uint8_t> cur;
-                if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                        accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                        nullptr, cur) && !cur.empty()) {
-                    Json::Value parsed = Json::Parse(
-                        std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
-                    if (parsed.type == Json::Type::Object) root = std::move(parsed);
-                }
+                const auto fetched = CloudStorage::FetchCloudMetadataStatus(
+                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+                if (fetched == CloudStorage::MetadataFetch::Error) return;
+                if (fetched == CloudStorage::MetadataFetch::Ok &&
+                    (!Json::ParseStrict(std::string(cur.begin(), cur.end()), root) || root.type != Json::Type::Object))
+                    return;
 
-                auto resetApps = StatsStore::ConsumeResetApps();
+                auto resetApps = StatsStore::ConsumeResetApps(accountId);
 
                 bool changed = false;
                 for (const auto& [appId, json] : all) {
@@ -586,8 +588,8 @@ static void EnsureInitialized() {
                     return std::string(reinterpret_cast<const char*>(data.data()), data.size());
                 return std::string();
             });
-        // Track playtime/stats for namespace (lua) apps only -- real owned games
-        // must never have their playtime recorded or synced.
+        // Native stats and achievements stay namespace-only. Shortcut playtime
+        // has a separate registration and name check; owned apps stay native.
         StatsHandlers::SetNamespacePredicate(
             [](uint32_t appId) { return StatsEligibility::IsLocalApp(appId); });
         StatsStore::SetNamespacePredicate(
@@ -650,6 +652,7 @@ static void EnsureInitialized() {
             std::unordered_map<uint32_t, FileStamp> lastStatsStamp;
             std::unordered_map<uint32_t, FileStamp> lastSchemaStamp;
             std::unordered_set<uint32_t> seededEligible;
+            FileStamp shortcuts, localConfig, appSync;
             uint32_t watcherAccountId = 0;
             int ticksSinceCloudPull = 0;
 
@@ -672,11 +675,25 @@ static void EnsureInitialized() {
                     std::string steamPath = CloudIntercept::GetSteamPath();
                     uint32_t accountId = CloudIntercept::GetAccountId();
                     if (!steamPath.empty() && accountId != 0) {
-                        if (watcherAccountId != 0 && watcherAccountId != accountId) {
+                        if (StatsStore::GetDiskAccountId() != accountId) {
                             StatsStore::ResetForAccountSwitch(accountId);
+                            StatsStore::SeedApps({});
+                        }
+                        if (watcherAccountId != accountId) {
                             lastStatsStamp.clear();
                             lastSchemaStamp.clear();
                             seededEligible.clear();
+                        }
+                        if (MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) {
+                            const auto dir = steamPath + "/userdata/" + std::to_string(accountId) + "/config/";
+                            const auto sc = probeFile(dir + "shortcuts.vdf");
+                            const auto lc = probeFile(dir + "localconfig.vdf");
+                            const auto cfg = probeFile(XdgConfigHome() + "/CloudRedirect/app-sync.json");
+                            if (watcherAccountId != accountId || sc != shortcuts || lc != localConfig || cfg != appSync)
+                                StatsStore::RefreshShortcutPlaytime();
+                            shortcuts = sc;
+                            localConfig = lc;
+                            appSync = cfg;
                         }
                         watcherAccountId = accountId;
 
@@ -1348,6 +1365,7 @@ void CloudHooks::BeginShutdown() {
 
     if (g_statsSyncEnabled.load(std::memory_order_relaxed) &&
         g_initialized.load(std::memory_order_acquire)) {
+        StatsStore::RefreshShortcutPlaytime();
         StatsHandlers::Shutdown();
     }
 }

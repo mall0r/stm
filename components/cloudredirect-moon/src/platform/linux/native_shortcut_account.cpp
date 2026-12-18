@@ -230,6 +230,11 @@ bool Current(uintptr_t base, Session session) noexcept {
            g_session.load(std::memory_order_acquire) == session.token;
 }
 
+uint32_t ObservedAccount() noexcept {
+    if (g_base.load(std::memory_order_acquire) <= kStopped) return 0;
+    return Session{g_session.load(std::memory_order_acquire)}.Account();
+}
+
 WaitPump GetOwnerWaitPump() noexcept {
     return t_dispatcher && g_base.load(std::memory_order_acquire) > kStopped ? PumpPendingReads : nullptr;
 }
@@ -242,6 +247,7 @@ bool Install(uintptr_t, void (*)(uint32_t) noexcept) noexcept { return false; }
 void Stop() noexcept {}
 Session Read(uintptr_t, uint32_t) noexcept { return {}; }
 bool Current(uintptr_t, Session) noexcept { return false; }
+uint32_t ObservedAccount() noexcept { return 0; }
 WaitPump GetOwnerWaitPump() noexcept { return nullptr; }
 } // namespace NativeShortcutAccount
 #endif

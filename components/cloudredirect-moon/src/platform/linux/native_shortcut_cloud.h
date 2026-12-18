@@ -13,6 +13,8 @@ ShortcutAccess::Grant Authorize(uint32_t account, uint32_t app) noexcept;
 bool StillAuthorized(const ShortcutAccess::Grant& grant) noexcept;
 // Unlike a transfer grant, allows a user to re-enable Steam Cloud in Properties.
 bool CanShowProperties(uint32_t account, uint32_t app) noexcept;
+// Activity needs a live login, not a save path or a transfer grant.
+bool HasLiveAccount(uint32_t account) noexcept;
 
 // Probe the SLSsteam bridge after the transport comes up and the live
 // account is known. Returns true once the native integration is published,

@@ -662,9 +662,12 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     if (!g_provider || !g_provider->IsAuthenticated()) return MetadataFetch::Error;
 
     std::string canonicalPath = CloudMetadataPath(accountId, appId, canonicalName);
+    // Another PC can create the account blob after this client logs in. A
+    // cached miss would hide it from every poll and the next read/merge/write.
     const bool cacheableMissing =
         std::string_view(canonicalName) != kCNFilename &&
-        std::string_view(canonicalName) != kManifestFilename;
+        std::string_view(canonicalName) != kManifestFilename &&
+        !(appId == CloudIntercept::kAccountScopeAppId && std::string_view(canonicalName) == "stats.json");
 
     if (cacheableMissing && IsKnownMissingMetadataPath(canonicalPath))
         return MetadataFetch::Missing;

@@ -63,25 +63,9 @@ struct ShortcutConfig {
     explicit operator bool() const noexcept { return !path.empty() && cloudAppId != 0; }
 };
 
-inline ShortcutConfig ReadShortcutConfig(uint32_t accountId, uint32_t appId,
-                                         Purpose purpose = Purpose::Sync) {
-    if (!accountId || !(appId & 0x80000000u) ||
-        access((XdgConfigHome() + "/CloudRedirect/disable").c_str(), F_OK) == 0) return {};
-    const auto settings = Read();
-    const auto& entry = settings["shortcuts"][std::to_string(accountId)][std::to_string(appId)];
-    // Steam can forget the shortcut's own opt-out on AC Exit. Keep its
-    // Properties page available, but never issue a transfer grant in that case.
-    if (purpose == Purpose::Sync && entry["steam_disabled"].boolean()) return {};
-    const auto& path = entry["path"].str();
-    if (!entry["enabled"].boolean() || path.empty() || path.front() != '/' ||
-        path.find('\0') != std::string::npos) return {};
-    const auto& version = entry["revision"];
-    if (!version.isNull() && (version.type != Json::Type::Number || !(version.number() >= 0 &&
-        version.number() <= UINT32_MAX) || version.integer() != version.number())) return {};
-
+// The identity of a linked shortcut is independent of save permissions.
+inline ShortcutConfig ShortcutIdentityConfig(const Json::Value& entry, uint32_t appId) {
     ShortcutConfig cfg;
-    cfg.path = path;
-    cfg.revision = static_cast<uint64_t>(version.integer());
     cfg.cloudAppId = appId;
 
     bool hasExplicitCloudId = false;
@@ -117,6 +101,28 @@ inline ShortcutConfig ReadShortcutConfig(uint32_t accountId, uint32_t appId,
         cfg.cloudName = cname.str();
     }
 
+    return cfg;
+}
+
+inline ShortcutConfig ReadShortcutConfig(uint32_t accountId, uint32_t appId,
+                                         Purpose purpose = Purpose::Sync) {
+    if (!accountId || !(appId & 0x80000000u) ||
+        access((XdgConfigHome() + "/CloudRedirect/disable").c_str(), F_OK) == 0) return {};
+    const auto settings = Read();
+    const auto& entry = settings["shortcuts"][std::to_string(accountId)][std::to_string(appId)];
+    // Steam can forget the shortcut's own opt-out on AC Exit. Keep its
+    // Properties page available, but never issue a transfer grant in that case.
+    if (purpose == Purpose::Sync && entry["steam_disabled"].boolean()) return {};
+    const auto& path = entry["path"].str();
+    if (!entry["enabled"].boolean() || path.empty() || path.front() != '/' ||
+        path.find('\0') != std::string::npos) return {};
+    const auto& version = entry["revision"];
+    if (!version.isNull() && (version.type != Json::Type::Number || !(version.number() >= 0 &&
+        version.number() <= UINT32_MAX) || version.integer() != version.number())) return {};
+    auto cfg = ShortcutIdentityConfig(entry, appId);
+    if (!cfg.cloudAppId) return {};
+    cfg.path = path;
+    cfg.revision = static_cast<uint64_t>(version.integer());
     return cfg;
 }
 

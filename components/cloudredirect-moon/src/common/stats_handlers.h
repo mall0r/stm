@@ -14,7 +14,7 @@ inline constexpr const char* RPC_GET_LAST_PLAYED = "Player.ClientGetLastPlayedTi
 // Server->client notification method (we push this to update playtime live).
 inline constexpr const char* RPC_GET_LAST_PLAYED_NOTIFY = "PlayerClient.NotifyLastPlayedTimes#1";
 
-// Predicate restricting playtime tracking to namespace apps only.
+// Predicate for Steam apps. Shortcut sessions are verified separately by the store.
 using NamespacePredicate = std::function<bool(uint32_t appId)>;
 void SetNamespacePredicate(NamespacePredicate pred);
 
@@ -50,7 +50,9 @@ std::optional<std::vector<uint8_t>> HandleLegacyStoreUserStats2(
 // fresh minutes into the running client -- the cloud poller only ever queues apps
 // the CLOUD advanced, so a local session would otherwise sit unseen until Steam's
 // next natural GetLastPlayedTimes (in practice: a restart).
-std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen);
+// Shortcut timers require an observed account; without one the native
+// per-account localconfig counters remain the source of playtime.
+std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen, uint32_t shortcutAccount = 0);
 
 // Observe CMsgClientStoreUserStats2 (EMsg 5466) to capture achievement unlocks
 // the moment the game stores them. body = serialized message; game_id is field 1.

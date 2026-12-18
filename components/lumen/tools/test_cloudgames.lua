@@ -117,16 +117,19 @@ local function run()
     local not_ready = json.decode(no_sidecar(player))
     assert(not_ready.ready == false and not_ready.state == nil, "helper status isn't readiness")
     local answer, reads = true, 0
+    local minutes, last_played
     local registry = cloudsettings.register({}, root .. "/cr/config.json", {
       query = function(config_dir, steam_root, account, appid)
         reads = reads + 1
         assert(config_dir == root .. "/cr" and steam_root == root .. "/.steam/steam")
-        return account == 77 and appid == id and answer
+        if account ~= uid or (appid ~= id and appid ~= id + 1) then return false end
+        return answer, minutes, last_played
       end,
     })
     local rpc = registry.LumenCloudShortcutStatus
     local ready = json.decode(rpc(player))
     assert(ready.ready == true and ready.account == 77 and ready.appid == id)
+    assert(ready.minutes == nil and ready.last_played == nil and ready.steam_disabled == false)
     assert(json.decode(rpc(other)).ready == false)
     assert(json.decode(rpc('{"login":"missing","appid":4026531841}')).ready == false)
     assert(json.decode(rpc('{"login":"Player","appid":440}')).ready == false)
@@ -141,10 +144,42 @@ local function run()
     assert(cloudgames.read(sidecar).shortcuts["77"][tostring(id)].revision == revision + 3)
     assert(json.decode(pref('{"login":"Player","appid":4026531841,"enabled":true}')).success)
     assert(json.decode(rpc(player)).steam_disabled == false)
+    local forged = json.encode({ login = "Player", appid = id, account = 78, enabled = false,
+      ready = true, minutes = 999, last_played = 123 })
     for _, bad in ipairs({ false, {}, "true", 1 }) do
       answer = bad
-      assert(json.decode(rpc(player)).ready == false)
+      local unavailable = json.decode(rpc(forged))
+      assert(unavailable.ready == false and unavailable.account == nil and unavailable.appid == nil)
+      assert(unavailable.minutes == nil and unavailable.last_played == nil and unavailable.steam_disabled == nil)
     end
+    answer = true
+    local unconfigured = json.encode({ login = "Player", appid = id + 1, enabled = false })
+    local missing = json.decode(rpc(unconfigured))
+    assert(missing.ready == false and missing.account == nil and missing.appid == nil)
+    last_played = 1700000000
+    for _, bad in ipairs({ 0, -1, 0x100000000, 1.5, "12", true, {} }) do
+      minutes = bad
+      local no_time = json.decode(rpc(forged))
+      assert(no_time.ready and no_time.minutes == nil and no_time.last_played == nil,
+        "only positive native uint32 minutes may expose playtime")
+    end
+    minutes = 1234
+    local timed = json.decode(rpc(forged))
+    assert(timed.ready and timed.steam_disabled == false and timed.account == uid and timed.appid == id)
+    assert(timed.minutes == minutes and timed.last_played == last_played)
+    local function playtime_only(payload, appid)
+      local result = json.decode(rpc(payload))
+      assert(result.ready == false and result.steam_disabled == nil)
+      assert(result.account == uid and result.appid == appid)
+      assert(result.minutes == minutes and result.last_played == last_played)
+      assert(not json.decode(pref(payload)).success, "playtime never grants preference access")
+    end
+    answer = false
+    playtime_only(forged, id)
+    assert(cloudgames.steam_preference(sidecar, uid, id) == true)
+    answer, minutes, last_played = true, 0xffffffff, 0
+    playtime_only(unconfigured, id + 1)
+    assert(cloudgames.read(sidecar).shortcuts["77"][tostring(id + 1)] == nil)
     local throws = cloudsettings.register({}, root .. "/cr/config.json", {
       query = function() error("missing native binding") end,
     }).LumenCloudShortcutStatus

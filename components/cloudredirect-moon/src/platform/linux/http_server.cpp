@@ -3,6 +3,7 @@
 #include "batch_tracker.h"
 #include "cloud_intercept.h"
 #include "stats_eligibility.h"
+#include "stats_store.h"
 #include "native_shortcut_cloud.h"
 #include "file_util.h"
 #include "cloud_storage.h"
@@ -611,18 +612,28 @@ static void HandleReadyQuery(int fd) {
         len != sizeof(peer) || peer.uid != geteuid()) return;
 
     struct pollfd input{fd, POLLIN, 0};
-    uint32_t request[2]; // one packet: big-endian account ID and shortcut AppID
-    if (poll(&input, 1, 250) != 1 || !(input.revents & POLLIN) ||
-        recv(fd, request, sizeof(request), MSG_TRUNC) != sizeof(request)) return;
+    if (poll(&input, 1, 250) != 1 || !(input.revents & POLLIN)) return;
+    uint32_t packet[6]{};
+    const auto size = recv(fd, packet, 12, MSG_TRUNC);
+    const bool activity = size == 12 && ntohl(packet[2]) == 0x50543031u; // PT01
+    if (size != 8 && !activity) return;
 
-    const uint32_t account = ntohl(request[0]);
-    const uint32_t app = ntohl(request[1]);
-    if (g_running && account != 0 && (app & 0x80000000u) &&
-        account == CloudIntercept::GetAccountId() && NativeShortcutCloud::CanShowProperties(account, app) &&
-        account == CloudIntercept::GetAccountId() && g_running) {
-        // Echo only the verified pair. Any other outcome closes without data.
-        send(fd, request, sizeof(request), MSG_NOSIGNAL);
+    const uint32_t account = ntohl(packet[0]);
+    const uint32_t app = ntohl(packet[1]);
+    if (!g_running || !account || !(app & 0x80000000u) || account != CloudIntercept::GetAccountId()) return;
+    const bool ready = NativeShortcutCloud::CanShowProperties(account, app);
+    if (activity) {
+        packet[3] = htonl(ready ? 1u : 0u);
+        uint32_t minutes = 0, lastPlayed = 0;
+        if (StatsStore::GetShortcutPlaytime(account, app, minutes, lastPlayed) &&
+            (ready || NativeShortcutCloud::HasLiveAccount(account))) {
+            packet[4] = htonl(minutes);
+            packet[5] = htonl(lastPlayed);
+        }
     }
+    // The legacy 8-byte echo remains strictly a save eligibility check.
+    if ((activity || ready) && account == CloudIntercept::GetAccountId() && g_running)
+        send(fd, packet, activity ? sizeof(packet) : 8, MSG_NOSIGNAL);
 }
 
 static bool StartReadyServer(const std::string& blobRoot) {

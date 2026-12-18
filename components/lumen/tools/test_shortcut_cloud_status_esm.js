@@ -24,6 +24,7 @@ const rowSource = "function RJn(e){let t=fi()?.ownerWindow??window,n=m9.GetAppOv
   "{className:gKn,children:aW(r,i)})}):(0,Y.jsx)(sW,{classNames:U(zU,BU),force_icon:!0,strTooltip:u,icon:(0,Y.jsx)" +
   "(ka,{...a}),label:A(`#AppDetails_SectionTitle_CloudStatus`),children:aW(r,i)})}";
 const gamepadClass = "FxbXgQP6ze4-";
+const activityClass = "DX26wbzR1iU-";
 
 function fingerprint(text) {
   let hash = 0x811c9dc5;
@@ -256,6 +257,219 @@ async function testDesktopRow() {
   assert.deepEqual(env.nativeCalls, []);
 }
 
+function activityBar(env, details, LJn) {
+  const { jsx, jsxs } = env.exportsJsx;
+  const props = { details, overview: env.overview };
+  const children = Object.freeze([false, false, LJn ? jsx(LJn, props, "cloud") : false, false,
+    jsx(class lW {}, { ...props, bIsApplicationOrTool: false }),
+    jsx(class dW {}, { ...props, bIsApplicationOrTool: false }, "time"), false,
+    jsx("actions", props), jsx("controller", { overview: env.overview })]);
+  return jsxs("div", { className: activityClass, children }, "activity");
+}
+
+function viewOf(env, element) {
+  const owner = env.React.owner();
+  return {
+    draw: () => env.React.render(owner, element.type, element.props),
+    flush: () => env.React.flush(owner),
+    unmount: () => { for (const hook of owner.hooks) hook.cleanup?.(); },
+  };
+}
+
+async function testActivityWithoutSaves() {
+  const details = Object.freeze({ ...baseDetails, nPlaytimeForever: 0, rtLastTimePlayed: 0,
+    bCloudAvailable: false, bCloudEnabledForApp: false, bCloudEnabledForAccount: false, bHasAnyLocalContent: false });
+  const env = await setup({ details });
+  env.window.SteamClient.Apps.RegisterForAppDetails = (id) => env.nativeCalls.push(["snapshot", id]);
+  await env.install();
+  const { LJn } = await stockRow(env);
+  const status = { ready: false, account: 77, appid, minutes: 125, last_played: 1800000000, steam_disabled: true };
+  env.navigate(`/library/app/${details.unAppID}`);
+  ready(env, status);
+  await Promise.resolve();
+
+  const element = activityBar(env, details, LJn), original = element.props.children;
+  assert.equal(element.key, "activity");
+  const strip = viewOf(env, element), cloud = viewOf(env, original[2]);
+  const first = strip.draw();
+  assert.equal(first.type, "div");
+  assert.equal(first.props.className, activityClass);
+  for (const [i, child] of first.props.children.entries()) {
+    if (i !== 4 && i !== 5) { assert.equal(child, original[i]); continue; }
+    assert.equal(child.type, original[i].type);
+    assert.equal(child.key, original[i].key);
+    assert.equal(child.props.bIsApplicationOrTool, false);
+    assert.equal(child.props.overview, env.overview);
+    assert.equal(original[i].props.details, details);
+    assert.notEqual(child.props.details, details);
+    assert.deepEqual({ ...child.props.details }, { ...details, nPlaytimeForever: 125, rtLastTimePlayed: 1800000000 });
+  }
+  assert.equal(cloud.draw(), null);
+  cloud.flush();
+  strip.flush();
+  await Promise.resolve();
+  assert.equal(strip.draw().props.children[4].props.details.nPlaytimeForever, 125);
+  assert.equal(env.queries.length, 0, "both components consume the single preflight even without saves");
+  assert.deepEqual([...env.tasks.values()].map((t) => t.delay), [250]);
+  const retry = env.tick(250);
+  ready(env, { ...status, minutes: 126 });
+  await retry;
+  assert.equal(strip.draw().props.children[5].props.details.nPlaytimeForever, 126, "activity updates while ready stays false");
+  assert.deepEqual([...env.tasks.values()].map((t) => t.delay), [2000]);
+  assert.equal(env.window.appDetailsStore.GetAppDetails(details.unAppID), details);
+  assert.deepEqual(env.nativeCalls, [], "activity alone cannot refresh or change Cloud");
+  strip.unmount();
+  assert.equal(env.tasks.size, 1);
+  cloud.unmount();
+  assert.equal(env.tasks.size, 0, "the last view cancels the shared poll");
+}
+
+async function testActivityAndCloud() {
+  const details = Object.freeze({ ...baseDetails, nPlaytimeForever: 50, rtLastTimePlayed: 1700000000 });
+  const env = await setup({ details });
+  await env.install();
+  const { LJn } = await stockRow(env);
+  env.navigate(`/library/app/${details.unAppID}`);
+  const element = activityBar(env, details, LJn), original = element.props.children;
+  const strip = viewOf(env, element), cloud = viewOf(env, original[2]);
+  const time = () => strip.draw().props.children[5].props.details;
+  assert.equal(time(), details);
+  assert.equal(desktopRow(cloud.draw()), null);
+  strip.flush();
+  cloud.flush();
+  assert.equal(env.queries.length, 1, "both views join the pending entry check");
+  const status = { ready: true, account: 77, appid };
+  ready(env, { ...status, ready: false, minutes: 60 });
+  await Promise.resolve();
+  assert.equal(time().nPlaytimeForever, 60);
+  assert.equal(time().rtLastTimePlayed, details.rtLastTimePlayed);
+  assert.equal(desktopRow(cloud.draw()), null, "minutes cannot authorize Cloud even when all native flags are on");
+  async function poll(delay, fields) {
+    const pending = env.tick(delay);
+    assert.equal(env.queries.length, 1);
+    ready(env, { ...status, ...fields });
+    await pending;
+  }
+  await poll(250, { minutes: 10, last_played: 1800000000 });
+  assert.equal(time().nPlaytimeForever, 50, "native total wins independently");
+  assert.equal(time().rtLastTimePlayed, 1800000000);
+  assert.equal(desktopRow(cloud.draw()).type, "sW");
+  assert.equal(original[2].props.details, details, "the Cloud bar keeps the original details");
+  await poll(2000, { minutes: 70, last_played: 1600000000 });
+  assert.equal(time().nPlaytimeForever, 70);
+  assert.equal(time().rtLastTimePlayed, 1700000000, "native date wins independently");
+  await poll(2000, { minutes: 49, last_played: 1700000000 });
+  assert.equal(strip.draw().props.children, original, "no projection if neither value improves");
+  await poll(2000, { minutes: -1, last_played: 0xffffffff });
+  assert.equal(time().nPlaytimeForever, 50);
+  assert.equal(time().rtLastTimePlayed, 0xffffffff, "last played is an independent unsigned field");
+  await poll(2000, { minutes: 50.5, last_played: 0x100000000 });
+  assert.equal(time(), details);
+  await poll(2000, { minutes: "123", last_played: "1900000000" });
+  assert.equal(time(), details);
+  assert.equal(desktopRow(cloud.draw()).type, "sW", "invalid optional fields do not break readiness");
+  await poll(2000, { ready: false, minutes: 90 });
+  assert.equal(desktopRow(cloud.draw()), null);
+  assert.equal(time().nPlaytimeForever, 90);
+  strip.flush();
+  cloud.flush();
+  assert.equal(env.queries.length, 0, "rendering never starts a query");
+}
+
+async function testLateBarLogin() {
+  const env = await setup();
+  await env.install();
+  const { LJn } = await stockRow(env);
+  env.window.loginStore.accountName = "";
+  delete env.window.__lumenKey;
+  const element = activityBar(env, baseDetails, LJn);
+  const strip = viewOf(env, element), cloud = viewOf(env, element.props.children[2]);
+  strip.draw(); cloud.draw();
+  strip.flush(); cloud.flush();
+  assert.deepEqual([...env.tasks.values()].map((t) => t.delay), [250], "one recovery timer before login");
+  env.window.loginStore.accountName = "late";
+  await env.tick(250);
+  assert.equal(env.queries.length, 0, "no query without the binding token");
+  env.window.__lumenKey = "late-key";
+  strip.draw(); cloud.draw();
+  strip.flush(); cloud.flush();
+  assert.equal(env.queries.length, 1);
+  assert.deepEqual(JSON.parse(env.queries[0].args.json), { login: "late", appid });
+  assert.equal(env.queries[0].k, "late-key");
+  ready(env, { ready: true, account: 0, appid, minutes: 100 });
+  await Promise.resolve();
+  assert.equal(strip.draw().props.children[5].props.details, baseDetails, "a numeric local account is mandatory");
+  assert.equal(desktopRow(cloud.draw()), null);
+}
+
+async function testActivityIdentity() {
+  const env = await setup();
+  let account = 77;
+  env.window.friendStore = { currentUserSteamID: { GetAccountID: () => account } };
+  await env.install();
+  const strip = viewOf(env, activityBar(env, baseDetails));
+  const time = () => strip.draw().props.children[5].props.details;
+  const status = { ready: false, account, appid, minutes: 120, last_played: 1800000000 };
+  assert.equal(time(), baseDetails);
+  strip.flush();
+  ready(env, status);
+  await Promise.resolve();
+  assert.equal(time().nPlaytimeForever, 120, "Gamepad needs no open Cloud tab");
+  account = 78;
+  assert.equal(time(), baseDetails, "a different active account cannot reuse the reply");
+  account = 77;
+  env.window.loginStore.accountName = "other";
+  assert.equal(time(), baseDetails, "changing login hides verified activity before effects run");
+  account = 78;
+  strip.flush();
+  assert.deepEqual(JSON.parse(env.queries[0].args.json), { login: "other", appid });
+  env.window.loginStore.accountName = "third";
+  ready(env, { ...status, account });
+  await Promise.resolve();
+  assert.equal(time(), baseDetails, "a late reply for the old login is ignored");
+  strip.flush();
+  ready(env, { ...status, account });
+  await Promise.resolve();
+  assert.equal(time().nPlaytimeForever, 120);
+  env.window.__lumenKey = "new-key";
+  assert.equal(time(), baseDetails, "rotating the binding invalidates the displayed activity immediately");
+  strip.flush();
+  assert.equal(env.queries[0].k, "new-key");
+  ready(env, { ...status, account, appid: appid + 1 });
+  await Promise.resolve();
+  assert.equal(time(), baseDetails, "ignore a reply for another app");
+  const invalid = [{ account: 77 }, { account: 0x100000000 }, { ready: 1 }];
+  for (const [i, bad] of invalid.entries()) {
+    const pending = env.tick(i === 0 ? 250 : 2000);
+    ready(env, { ...status, account, ...bad });
+    await pending;
+    assert.equal(time(), baseDetails, `reject mismatched status ${JSON.stringify(bad)}`);
+  }
+}
+
+async function testActivityShape() {
+  const env = await setup();
+  await env.install();
+  const { props } = activityBar(env, baseDetails), { children } = props;
+  const build = (changes) => env.exportsJsx.jsxs("div", { ...props, ...changes });
+  assert.equal(build({ className: "other" }).type, "div");
+  assert.equal(build({ children: children.slice(0, 8) }).type, "div");
+  const replace = (index, item) => build({ children: children.map((child, i) => i === index ? item : child) });
+  assert.equal(replace(2, { type: "other" }).type, "div");
+  assert.equal(replace(5, false).type, "div", "leave timed trials alone");
+  assert.equal(replace(4, env.make("other", { details: { ...baseDetails } })).type, "div");
+  assert.equal(env.exportsJsx.jsxs("span", props).type, "span");
+  env.window.appStore.GetAppOverviewByAppID = () => env.overview;
+  for (const unAppID of [440, -0x80000001, 0x100000000, appid + 0.5, String(appid)]) {
+    assert.equal(activityBar(env, { ...baseDetails, unAppID }).type, "div", `invalid shortcut id ${unAppID}`);
+  }
+  for (const kind of ["mod", "game"]) {
+    env.window.appStore.GetAppOverviewByAppID = () => overviewOf(kind);
+    assert.equal(activityBar(env, baseDetails).type, "div", `${kind} activity is untouched`);
+  }
+  assert.equal(env.queries.length, 0);
+}
+
 async function testPageEntry() {
   const env = await setup();
   await env.install();
@@ -397,7 +611,11 @@ async function testGamepadRow() {
   assert.equal(children[1], row, "the original array is not mutated");
   const wrapped = container.props.children[1];
   env.navigate(`/library/app/${baseDetails.unAppID}/tab/0`, true);
-  ready(env);
+  ready(env, { ready: true, account: 77, appid, minutes: 150 });
+  await Promise.resolve();
+  const strip = viewOf(env, activityBar(env, baseDetails));
+  assert.equal(strip.draw().props.children[5].props.details.nPlaytimeForever, 150);
+  strip.flush();
   await Promise.resolve();
   const owner = env.React.owner();
   const view = { owner, draw: () => env.React.render(owner, wrapped.type, wrapped.props) };
@@ -406,6 +624,7 @@ async function testGamepadRow() {
   await Promise.resolve();
   assert.equal(env.queries.length, 0);
   assert.equal(view.draw().type, "row");
+  assert.deepEqual([...env.tasks.values()].map((t) => t.delay), [2000], "Gamepad tabs share one poll");
   assert.equal(spoofed, false, "stock render sees a non-shortcut overview");
   assert.equal(env.overview.BIsModOrShortcut(), true);
   const boom = () => { throw new Error("stock"); };
@@ -511,6 +730,16 @@ function testBundle(dir) {
   const row = main.slice(main.indexOf("function RJn(e)"), main.indexOf("function zJn(e)"));
   assert.equal(fingerprint(row), 0x3abfdae0, "desktop row source");
   assert.equal(row, rowSource, "fixture is the installed source");
+  assert.ok(main.includes(`,qGn=\`${activityClass}\``), "activity container class");
+  assert.ok(main.includes("(0,Y.jsxs)(`div`,{className:qGn,children:[o&&(0,Y.jsx)(uW,{...this.props})," +
+    "a&&(0,Y.jsx)(BJn,{...this.props}),!this.context?.IN_GAMEPADUI&&(0,Y.jsx)(LJn,{...this.props})," +
+    "!a&&(0,Y.jsx)(zJn,{...this.props}),(0,Y.jsx)(lW,{...this.props,bIsApplicationOrTool:e})," +
+    "!i&&(0,Y.jsx)(dW,{...this.props,bIsApplicationOrTool:e}),i&&(0,Y.jsx)(fW,{timeLeftMin:r})," +
+    "(0,Y.jsx)(AJn,{...this.props,onSeek:this.props.onSeek}),(0,Y.jsx)(WJn,{overview:this.props.overview})]})"),
+    "activity strip positions and Gamepad condition");
+  assert.ok(main.includes("getLastPlayed(){return this.props.details.rtLastTimePlayed<31536e3||this.props.details.nPlaytimeForever==0"));
+  assert.ok(main.includes("var dW=class extends q.Component{render(){return this.props.details.nPlaytimeForever?"));
+  assert.ok(main.includes("window.friendStore=Fj") && main.includes("Fj.currentUserSteamID.GetAccountID()"));
   assert.ok(main.includes("className:phn,children:[(0,Y.jsx)(V_r,{...e,onNav:f,ref:a}),(0,Y.jsx)(IJn,{...e,onFocus:f}),"),
     "gamepad details-tab shape");
   assert.ok(main.includes(`,phn=\`${gamepadClass}\``), "gamepad container class");
@@ -533,6 +762,11 @@ function testBundle(dir) {
   await testPageEntry();
   await testStaleEntry();
   await testInitialMiss();
+  await testActivityWithoutSaves();
+  await testActivityAndCloud();
+  await testLateBarLogin();
+  await testActivityIdentity();
+  await testActivityShape();
   await testColdDesktop();
   await testDesktopRow();
   await testSpoofSafety();

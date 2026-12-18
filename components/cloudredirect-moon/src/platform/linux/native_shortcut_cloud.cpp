@@ -9,23 +9,17 @@
 #include "native_shortcut_paths.h"
 #include "native_shortcut_ufs.h"
 #include "shortcut_save_key.h"
+#include "shortcut_index.h"
 
 #include <atomic>
-#include <cerrno>
 #include <cstring>
-
-#include <filesystem>
 #include <initializer_list>
 #include <map>
 #include <mutex>
 #include <string>
-#include <vector>
 
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <link.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 using BorrowUfsCallback = const void* (*)(uint32_t) noexcept;
 using ReadQuotaCallback = bool (*)(uint32_t, uint32_t, const char*, uint64_t*) noexcept;
@@ -257,92 +251,10 @@ NativeShortcutUfs::Api BuildKvApi(uintptr_t base, const ClientProfile& profile) 
 }
 #endif
 
-// A high-bit ID isn't sufficient to prove membership. Check the account's
-// binary shortcuts.vdf, and only accept AppID fields directly inside an entry.
-class ShortcutIndex {
-    std::string_view bytes_;
-    uint32_t wanted_;
-    bool found_ = false;
-
-    bool Take(size_t length) {
-        if (length > bytes_.size()) return false;
-        bytes_.remove_prefix(length);
-        return true;
-    }
-    bool String(std::string_view& result) {
-        const auto end = bytes_.find('\0');
-        if (end == bytes_.npos) return false;
-        result = bytes_.substr(0, end);
-        return Take(end + 1);
-    }
-    enum Level { Top, Shortcuts, Entry, Other };
-    bool Object(Level level, unsigned depth) {
-        if (depth > 16) return false;
-        while (!bytes_.empty()) {
-            const unsigned char type = bytes_.front();
-            Take(1);
-            if (type == 8) return true;
-            std::string_view key;
-            if (!String(key)) return false;
-            switch (type) {
-            case 0: {
-                const auto child = level == Top && key == "shortcuts" ? Shortcuts :
-                                   level == Shortcuts ? Entry : Other;
-                if (!Object(child, depth + 1)) return false;
-                break;
-            }
-            case 1: {
-                std::string_view ignored;
-                if (!String(ignored)) return false;
-                break;
-            }
-            case 2:
-                if (bytes_.size() < 4) return false;
-                if (level == Entry && key == "appid") {
-                    uint32_t app = 0;
-                    for (unsigned i = 0; i < 4; ++i)
-                        app |= uint32_t(static_cast<unsigned char>(bytes_[i])) << (8 * i);
-                    found_ |= app == wanted_;
-                }
-                Take(4);
-                break;
-            case 3: case 4: case 6:
-                if (!Take(4)) return false;
-                break;
-            case 7: case 10:
-                if (!Take(8)) return false;
-                break;
-            default:
-                return false;
-            }
-        }
-        return false;
-    }
-public:
-    ShortcutIndex(std::string_view bytes, uint32_t wanted) : bytes_(bytes), wanted_(wanted) {}
-    bool Contains() { return Object(Top, 0) && bytes_.empty() && found_; }
-};
-
 bool IsRegistered(uint32_t account, uint32_t app) {
-    const auto root = CloudIntercept::GetSteamPath();
-    if (root.empty()) return false;
-    const auto path = std::filesystem::path(root) / "userdata" / std::to_string(account) / "config/shortcuts.vdf";
-    struct File {
-        int fd;
-        ~File() { if (fd >= 0) close(fd); }
-    } file{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
-    struct stat st{};
-    if (file.fd < 0 || fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) return false;
-    std::vector<char> data(st.st_size);
-    for (size_t offset = 0; offset < data.size();) {
-        const auto n = read(file.fd, data.data() + offset, data.size() - offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        offset += n;
-    }
-    char extra;
-    return read(file.fd, &extra, 1) == 0 && ShortcutIndex({data.data(), data.size()}, app).Contains();
+    bool found = false;
+    return ShortcutIndex::Read(CloudIntercept::GetSteamPath(), account,
+        [&](const ShortcutIndex::Entry& entry) { found |= entry.app == app; }) && found;
 }
 
 using NativeShortcutAccount::Session;
@@ -494,6 +406,13 @@ ShortcutAccess::Grant Authorize(uint32_t account, uint32_t app) noexcept {
         if (rules.entries.contains(key) && AccountMatches(client, session)) return grant;
     } catch (...) {}
     return {};
+}
+
+bool HasLiveAccount(uint32_t account) noexcept {
+    const auto client = g_client.load(std::memory_order_acquire);
+    if (client <= kStopped || !account) return false;
+    const auto session = NativeShortcutAccount::Read(client);
+    return session.Account() == account && AccountMatches(client, session);
 }
 
 bool CanShowProperties(uint32_t account, uint32_t app) noexcept {

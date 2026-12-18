@@ -12,9 +12,9 @@ namespace StatsStore {
 
 // Account-wide blob callbacks (one read/write for all apps, not per-app).
 using CloudPullAllFn =
-    std::function<bool(std::unordered_map<uint32_t, std::string>& out)>;
+    std::function<bool(uint32_t account, std::unordered_map<uint32_t, std::string>& out)>;
 using CloudPushAllFn =
-    std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
+    std::function<void(uint32_t account, const std::unordered_map<uint32_t, std::string>& all)>;
 // Read one legacy per-app blob for migration into the account blob.
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
@@ -87,6 +87,7 @@ struct AppStats {
     std::vector<AchievementBlock> achievements;
     PlaytimeData playtime;
     std::vector<uint8_t> schema; // raw KV binary blob
+    std::string shortcutKey; // normalized name, only on portable playtime records
 };
 
 // steamPath: used for localconfig.vdf reconciliation and native blob import.
@@ -121,12 +122,16 @@ bool WaitForSeed(uint32_t timeoutMs);
 void RetryNativeImportsAfterLogin();
 
 // Clear per-account in-memory caches on a Steam account switch so one account's
-// stats don't leak into the next. No push. Returns true if state was cleared.
+// stats don't leak into the next. Flushes outgoing sessions to their original
+// account. Returns true if state was cleared.
 bool ResetForAccountSwitch(uint32_t newAccountId);
 
 // Test-only: reset all per-account state plus the last-seen account id so tests
 // start clean regardless of order. Never call from production.
 void ResetForTesting();
+#ifdef CLOUDREDIRECT_TESTING
+void SetClockForTesting(uint32_t now);
+#endif
 
 // Re-pull + merge each app's cloud blob; returns apps whose playtime advanced
 // (another device played) for a live notification. Runs in the background.
@@ -166,8 +171,13 @@ void CaptureNativeUnlocks(uint32_t appId);
 // FakeAppID hosts use this when Steam's local blob key differs from the game.
 void CaptureNativeUnlocksFrom(uint32_t appId, uint32_t nativeAppId);
 
+// Only local, registered shortcut IDs are accepted at these boundaries. Their
+// account archive uses the same portable IDs and normalized keys as saves.
+void RefreshShortcutPlaytime();
+bool GetShortcutPlaytime(uint32_t account, uint32_t appId, uint32_t& minutes, uint32_t& lastPlayed);
+
 // Playtime tracking
-void StartSession(uint32_t appId);
+bool StartSession(uint32_t appId, uint32_t shortcutAccount = 0);
 void EndSession(uint32_t appId);
 PlaytimeData GetPlaytime(uint32_t appId);
 uint32_t GetDiskAccountId();
@@ -183,6 +193,6 @@ std::string MergeAppStatsJson(const std::string& base, const std::string& incomi
 // Consume the set of apps whose stats were intentionally reset this session.
 // The push path should replace (not merge) these entries in the cloud blob.
 // Returns the set and clears it atomically under the store lock.
-std::unordered_set<uint32_t> ConsumeResetApps();
+std::unordered_set<uint32_t> ConsumeResetApps(uint32_t account);
 
 } // namespace StatsStore

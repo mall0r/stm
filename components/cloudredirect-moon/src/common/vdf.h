@@ -28,10 +28,12 @@ bool FindVdfSectionRange(const std::string& vdfContent,
                          const char* const* sectionPath, size_t pathLen,
                          size_t& sectionStart, size_t& sectionEnd);
 
-// Iterate direct children (scalars and sub-sections). Return false to stop.
+// Iterate direct children (scalars and sub-sections). If supplied, fieldCb
+// visits direct fields of the current child without rescanning the document.
+// Return false from either callback to stop.
 using ChildCallback = std::function<bool(std::string_view name)>;
 bool ForEachChildInSection(const std::string& vdfContent,
                            const char* const* sectionPath, size_t pathLen,
-                           ChildCallback cb);
+                           ChildCallback cb, FieldCallback fieldCb = {});
 
 } // namespace VdfUtil

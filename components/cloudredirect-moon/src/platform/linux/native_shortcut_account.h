@@ -24,6 +24,10 @@ struct Session {
 Session Read(uintptr_t base, uint32_t prepareApp = 0) noexcept;
 bool Current(uintptr_t base, Session session) noexcept;
 
+// Nonblocking cross-check for GamesPlayed, which cannot wait for an engine
+// frame. Never use a previous observation for UI access or a transfer grant.
+uint32_t ObservedAccount() noexcept;
+
 // Only the engine owner can service pending account reads during a native
 // shortcut wait. Cold rule construction remains queued for a normal frame.
 using WaitPump = void (*)() noexcept;

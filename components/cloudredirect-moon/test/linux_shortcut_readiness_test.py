@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline native/Lumen readiness exercise: pass the built Lumen binary as argv[1]."""
+"""Offline native/Lumen readiness and playtime exercise: pass the built Lumen binary as argv[1]."""
+import json
 import os
 from pathlib import Path
 import socket
@@ -11,6 +12,7 @@ import tempfile
 CR = Path(__file__).resolve().parents[1]
 LUMEN_LUA = CR.parent / "lumen/lua"
 APP = 0xF0000001
+PT01 = 0x50543031
 
 # Build the real listener without injecting Steam or initializing a provider.
 FIXTURE = r'''
@@ -20,6 +22,7 @@ FIXTURE = r'''
 #include "batch_tracker.h"
 #include "log.h"
 #include "native_shortcut_cloud.h"
+#include "stats_store.h"
 #include <atomic>
 #include <iostream>
 #include <thread>
@@ -36,10 +39,27 @@ bool BatchTracker_Put(const ShortcutFile&, const std::string&, std::vector<uint8
 namespace StatsEligibility {
 bool HasNativeLicense(uint32_t) { return false; }
 }
+namespace StatsStore {
+// Stored history exists even before login. The listener must enforce live access.
+bool GetShortcutPlaytime(uint32_t account, uint32_t app, uint32_t& minutes, uint32_t& lastPlayed) {
+    if (account == 77 && app == 0xf0000001) {
+        minutes = 1234;
+        lastPlayed = 1700000000;
+        return true;
+    }
+    if ((account == 77 || account == 78) && app == 0xf0000002) {
+        minutes = account;
+        lastPlayed = 0;
+        return true;
+    }
+    return false;
+}
+}
 namespace NativeShortcutCloud {
 ShortcutAccess::Grant Authorize(uint32_t, uint32_t) noexcept { return {}; }
 bool StillAuthorized(const ShortcutAccess::Grant&) noexcept { return false; }
 bool CanShowProperties(uint32_t, uint32_t app) noexcept { return enabled && app == 0xf0000001; }
+bool HasLiveAccount(uint32_t account) noexcept { return loggedOn && account == current; }
 }
 namespace Log { void Write(const char*, ...) {} }
 namespace CloudStorage {
@@ -82,10 +102,10 @@ local json = require("json")
 local ready = require("cloudsettings").register({}, os.getenv("TEST_CONFIG"), {
   query = require("lumen_shortcut_cloud").ready,
 }).LumenCloudShortcutStatus
-local result = json.decode(ready(json.encode({ login = os.getenv("TEST_LOGIN"), appid = 0xf0000001 })))
-local account = tonumber(os.getenv("TEST_ACCOUNT"))
-assert(result.ready == (account ~= nil))
-if account then assert(result.account == account and result.appid == 0xf0000001) end
+local raw = ready(os.getenv("TEST_REQUEST"))
+local result, expected = json.decode(raw), json.decode(os.getenv("TEST_EXPECTED"))
+for key, value in pairs(expected) do assert(result[key] == value, key .. ": " .. raw) end
+for key in pairs(result) do assert(expected[key] ~= nil, "unexpected " .. key .. ": " .. raw) end
 '''
 
 
@@ -134,15 +154,23 @@ def exercise(work, lumen):
     endpoint = cfg / "shortcut-ready/query.sock"
     env = os.environ | {"HOME": str(home), "LUMEN_LUA_DIR": str(LUMEN_LUA), "TEST_CONFIG": str(cfg / "config.json")}
 
-    def probe(login="player", account=None):
-        run(lumen, "--test", lua_test, env=env | {"TEST_LOGIN": login, "TEST_ACCOUNT": str(account or "")})
+    def probe(login="player", app=APP, **expected):
+        run(lumen, "--test", lua_test, env=env | {
+            "TEST_REQUEST": json.dumps({"login": login, "appid": app}),
+            "TEST_EXPECTED": json.dumps({"ready": False, **expected}),
+        })
 
     def packet(payload):
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
             conn.settimeout(1)
             conn.connect(str(endpoint))
             conn.sendall(payload)
-            return conn.recv(16)
+            return conn.recv(64)
+
+    def check_status(account, app, ready, minutes=0, last_played=0):
+        request = struct.pack("!III", account, app, PT01)
+        reply = packet(request)
+        assert reply == request + struct.pack("!III", ready, minutes, last_played), (request.hex(), reply.hex())
 
     def receive_ready(proc, timeout=5):
         import select
@@ -156,18 +184,27 @@ def exercise(work, lumen):
         port = int(receive_ready(proc))
         assert endpoint.parent.stat().st_mode & 0o777 == 0o700
         assert endpoint.stat().st_mode & 0o777 == 0o600
-        probe()  # Listener is up, but the live Steam session is not ready yet.
+        probe()  # Stored minutes must not leak before the live Steam session is ready.
+        probe(app=APP + 1)
         proc.stdin.write("login\n")
         proc.stdin.flush()
         assert receive_ready(proc, timeout=2) == "ok", "activation waited for the five-second stats tick"
-        probe(account=77)
+        check_status(77, APP, 1, 1234, 1700000000)
+        check_status(77, APP + 1, 0, 77, 0)  # Live account, no save rule.
+        check_status(77, APP + 2, 0)  # A valid PT01 negative is a complete packet, not EOF.
+        probe(ready=True, account=77, appid=APP, steam_disabled=False, minutes=1234, last_played=1700000000)
+        probe(app=APP + 1, account=77, appid=APP + 1, minutes=77, last_played=0)
+        probe(app=APP + 2)
         probe(login="other")
+        probe(login="other", app=APP + 1)
         endpoint.parent.chmod(0o755)
         probe()  # Unsafe directory modes fail closed even for the real listener.
         endpoint.parent.chmod(0o700)
         valid = struct.pack("!II", 77, APP)
         assert packet(valid) == valid
-        for malformed in (valid[:-1], valid + b"x", struct.pack("!II", 77, 440), struct.pack("!II", 77, APP + 1)):
+        modern = valid + struct.pack("!I", PT01)
+        for malformed in (valid[:-1], valid + b"x", struct.pack("!II", 77, 440), struct.pack("!II", 77, APP + 1),
+                          modern[:-1], modern + b"x", valid + b"PT02"):
             assert packet(malformed) == b""
         # A sidecar cannot use the blob listener, even with a valid blob path.
         with socket.create_connection(("127.0.0.1", port), timeout=1) as blob:
@@ -181,7 +218,14 @@ def exercise(work, lumen):
             proc.stdin.flush()
             assert receive_ready(proc) == "ok"
             probe()
-            probe(login="other", account=78 if command == "switch" else None)
+            probe(app=APP + 1)  # The previous account's history is no longer accessible.
+            if command == "switch":
+                check_status(78, APP, 1)  # Ready without playtime: preserve the old JSON.
+                probe(login="other", ready=True, account=78, appid=APP, steam_disabled=False)
+            else:
+                check_status(78, APP, 0)
+                probe(login="other")
+            probe(login="other", app=APP + 1, account=78, appid=APP + 1, minutes=78, last_played=0)
         proc.stdin.write("stop\n")
         proc.stdin.flush()
         assert proc.wait(timeout=5) == 0

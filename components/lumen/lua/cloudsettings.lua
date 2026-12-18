@@ -1364,23 +1364,41 @@ local function decode_arg(json_str)
   return {}
 end
 
+local function uint32(value)
+  local n = type(value) == "number" and math.tointeger(value)
+  if n and n >= 0 and n <= 0xffffffff then return n end
+end
+
 -- The boot-supplied query verifies CloudRedirect's private native endpoint and
 -- its reply. Neither the frontend nor the legacy helper can choose the endpoint.
 function cloudsettings.cloud_shortcut_status(request, config_path, deps)
-  local unavailable = { ready = false }
-  local login = request.login
-  local appid = type(request.appid) == "number" and math.tointeger(request.appid)
+  local status = { ready = false }
+  local login, appid = request.login, uint32(request.appid)
   if type(login) ~= "string" or login == "" or #login > 128 or not appid or
-      appid < 0x80000000 or appid > 0xffffffff then return unavailable end
-  if not config_path or not deps or type(deps.query) ~= "function" then return unavailable end
+      appid < 0x80000000 then return status end
+  if not config_path or not deps or type(deps.query) ~= "function" then return status end
   local root = steam_root_guess()
   local account = login_account(root, login)
-  if not account or account < 1 or account > 0xffffffff then return unavailable end
-  local ok, ready = pcall(deps.query, dirname(config_path), root, account, appid)
-  if not ok or ready ~= true then return unavailable end
-  local enabled = cloudgames.steam_preference(dirname(config_path) .. "/app-sync.json", account, appid)
-  if enabled == nil then return unavailable end
-  return { ready = true, account = account, appid = appid, steam_disabled = not enabled }
+  if not account or account < 1 or account > 0xffffffff then return status end
+  local dir = dirname(config_path)
+  local ok, ready, minutes, last_played = pcall(deps.query, dir, root, account, appid)
+  if not ok or type(ready) ~= "boolean" then return status end
+
+  -- Playtime alone never authorizes a preference, even for a known shortcut.
+  if ready then
+    local enabled = cloudgames.steam_preference(dir .. "/app-sync.json", account, appid)
+    if enabled ~= nil then
+      status.ready, status.steam_disabled = true, not enabled
+    end
+  end
+  minutes = uint32(minutes)
+  if minutes and minutes > 0 then
+    status.minutes, status.last_played = minutes, uint32(last_played) or 0
+  end
+  if status.ready or status.minutes then
+    status.account, status.appid = account, appid
+  end
+  return status
 end
 
 -- register(registry[, config_path[, shortcut_deps]]): install the Cloud Saves

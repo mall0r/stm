@@ -12,6 +12,7 @@ namespace StatsHandlers {
 
 // Track which apps have active game sessions for playtime
 static std::unordered_set<uint32_t> g_activeApps;
+static uint32_t g_sessionAccount = 0;
 static std::mutex g_sessionMutex;
 
 // Namespace-app predicate (installed by the platform layer). When unset, we
@@ -326,8 +327,9 @@ std::optional<std::vector<uint8_t>> HandleLegacyStoreUserStats2(
 }
 
 // Observe CMsgClientGamesPlayed (EMsg 5410) for playtime session tracking.
-std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen) {
+std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen, uint32_t shortcutAccount) {
     auto fields = PB::Parse(body, bodyLen);
+    const auto account = StatsStore::GetDiskAccountId();
 
     std::unordered_set<uint32_t> currentApps;
 
@@ -335,25 +337,29 @@ std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen) {
         if (f.fieldNum == 1 && f.wireType == PB::LengthDelimited) {
             auto sub = PB::Parse(f.data, f.dataLen);
             auto* gameIdField = PB::FindField(sub, 2); // game_id (fixed64)
-            if (gameIdField) {
-                uint64_t gameId = gameIdField->varintVal;
-                uint32_t appId = (uint32_t)(gameId & 0xFFFFFF);
-                // Only track namespace/lua apps. Real owned games keep their
-                // server-side playtime; we must never record or sync theirs.
-                if (appId != 0 && IsNamespaceApp(appId)) {
-                    currentApps.insert(appId);
-                }
+            if (!gameIdField || gameIdField->wireType != PB::Fixed64) continue;
+            const uint64_t gameId = gameIdField->varintVal;
+            // Shortcut CGameID: local AppID in the high word, type 2 in
+            // the low word. StartSession verifies the account's binary index.
+            if (uint32_t(gameId) == 0x02000000u && (gameId >> 63)) {
+                if (shortcutAccount && shortcutAccount == account &&
+                    MetadataSync::syncPlaytime.load(std::memory_order_relaxed))
+                    currentApps.insert(uint32_t(gameId >> 32));
+            } else {
+                const uint32_t appId = uint32_t(gameId & 0xFFFFFF);
+                if (appId && IsNamespaceApp(appId)) currentApps.insert(appId);
             }
         }
     }
 
     std::lock_guard<std::mutex> lock(g_sessionMutex);
-
+    // The store already drained the outgoing account's sessions. Resolving
+    // the very first account, however, does not drain pre-login Steam apps.
+    if (g_sessionAccount && g_sessionAccount != account) g_activeApps.clear();
+    g_sessionAccount = account;
     for (uint32_t appId : currentApps) {
-        if (g_activeApps.find(appId) == g_activeApps.end()) {
-            StatsStore::StartSession(appId);
+        if (!g_activeApps.count(appId) && StatsStore::StartSession(appId, shortcutAccount))
             g_activeApps.insert(appId);
-        }
     }
 
     std::vector<uint32_t> ended;
