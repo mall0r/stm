@@ -74,4 +74,12 @@ inline PollOutcome PollUntilReady(StopSignal& stop, int attempts,
     return PollOutcome::TimedOut;
 }
 
+// A login can finish while the statistics worker is blocked on provider I/O.
+// Keep the short retry window on the cancellable init thread, not that worker.
+template <typename Probe>
+inline PollOutcome PollShortcutLogin(StopSignal& stop, Probe activate) {
+    if (stop.Requested()) return PollOutcome::Stopped;
+    return PollUntilReady(stop, 100, std::chrono::milliseconds(150), activate);
+}
+
 } // namespace LinuxInitStop

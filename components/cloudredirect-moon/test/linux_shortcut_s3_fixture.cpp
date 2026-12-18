@@ -66,18 +66,26 @@ static void roundtrip(S3Provider& provider) {
     check(PublishCloudState(account, app, state, false, &base), "verify blob and publish state");
     CloudWorkQueue::DrainQueue();
 
+    static unsigned pulses = 0;
+    {
+        ProviderDeadline accountReads(+[]() noexcept { ++pulses; });
+        check(ProviderDeadline::Limit(30s) == 30s, "account reads alone must not impose a network deadline");
+    }
     // The server stalls the first GET after compatibility mirrors are ready. The same budget
     // must cover curl, S3 retry backoff (at least 1 s) and the fallback HEAD.
     {
         const auto start = std::chrono::steady_clock::now();
         ProviderDeadline deadline(250ms);
+        ProviderDeadline accountReads(+[]() noexcept { ++pulses; });
         const auto slow = FetchCloudStateForServe(account, app);
+        check(pulses > 1, "the owner services account reads throughout a delayed manifest request");
         const auto elapsed = std::chrono::steady_clock::now() - start;
         std::printf("metadata GET: %lld ms (250 ms budget)\n",
                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
         check(slow.status == StateFetchStatus::FetchFailed, "delayed read must fail, not report missing state");
         check(elapsed >= 200ms && elapsed < 900ms, "metadata read did not respect the shared deadline");
     }
+    check(!ProviderDeadline::HasWaitPump(), "account wait pump leaked out of scope");
     check(ProviderDeadline::Limit(30s) == 30s, "deadline leaked out of scope");
     const auto restored = FetchCloudStateForServe(account, app);
     check(restored.status == StateFetchStatus::Ok && restored.state == state, "read state after timeout");

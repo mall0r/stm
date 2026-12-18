@@ -26,7 +26,8 @@
   };
 
   function requestReady(login, appid) {
-    if (typeof window.__lumenSend !== "function" || !window.__lumenKey) return Promise.resolve(false);
+    const token = window.__lumenKey;
+    if (typeof window.__lumenSend !== "function" || !token) return Promise.resolve(false);
     return new Promise((resolve) => {
       const id = "shortcut-cloud-status-" + (++sequence);
       const timeout = setTimeout(() => finish(), 1500);
@@ -37,16 +38,48 @@
           const reply = JSON.parse(raw);
           // The binding resolves login to a numeric local account and validates
           // it against the sidecar's account before returning ready=true.
-          resolve(reply.ready === true && reply.appid === appid &&
+          resolve(token === window.__lumenKey && login === window.loginStore?.accountName &&
+            reply.ready === true && reply.appid === appid &&
             Number.isInteger(reply.account) && reply.account > 0 && reply.account <= 0xffffffff && reply);
         } catch (_) { resolve(false); }
       }
       pending.set(id, finish);
       try {
-        window.__lumenSend(JSON.stringify({ id, fn: "LumenCloudShortcutStatus", k: window.__lumenKey,
+        window.__lumenSend(JSON.stringify({ id, fn: "LumenCloudShortcutStatus", k: token,
           args: { json: JSON.stringify({ login, appid }) } }));
       } catch (_) { finish(); }
     });
+  }
+
+  // Desktop mirrors its memory router into history.replaceState; its MobX
+  // location can still point at the previous page when that event fires.
+  // Gamepad can use browser routes instead.
+  // Pair one check with this visit, not a cache of previously authorized apps.
+  let pageApp = null, pageRead = null;
+  function onPageEntry() {
+    try {
+      const memory = Array.isArray(window.tempNavStore?.m_history?.entries) && window.history?.state?.memoryhistory;
+      const route = memory ? memory.initialEntries?.[memory.initialIndex] : window.location.pathname;
+      const match = /^\/(?:routes\/)?library\/app\/(-?\d+)(?:[/?#]|$)/.exec(route);
+      const id = match ? Number(match[1]) : null;
+      if (id === pageApp) return; // ignore focus and history-state updates
+      pageApp = id;
+      pageRead = null;
+      const appid = unsignedShortcutId(id), login = window.loginStore?.accountName;
+      if (!appid || !login || !window.__lumenKey || appOverview({ unAppID: id })?.BIsShortcut?.() !== true) return;
+      const read = { appid, login, token: window.__lumenKey, until: Date.now() + 500,
+        request: requestReady(login, appid) };
+      pageRead = read;
+      read.request.then((reply) => {
+        if (pageRead !== read) return;
+        if (!reply || reply.steam_disabled) pageRead = null;
+        else read.ready = true;
+      });
+    } catch (_) { pageRead = null; }
+  }
+
+  function watchLibrary() {
+    window.navigation?.addEventListener?.("currententrychange", onPageEntry);
   }
 
   // The client drops per-shortcut Cloud preferences at process exit. Keep an
@@ -67,7 +100,7 @@
 
   // RequestAppDetails returns the cached object and RegisterForAppData reuses
   // the open page's subscription. Ask Steam for one fresh snapshot instead.
-  function refreshDetails(login, id, restoreOptOut) {
+  function refreshDetails(login, id, restoreOptOut, onUnavailable) {
     const apps = window.SteamClient?.Apps, store = window.appDetailsStore;
     if (typeof apps?.RegisterForAppDetails !== "function" || typeof store?.AppDetailsChanged !== "function") return;
     let subscription, timeout, closed = false;
@@ -92,7 +125,10 @@
             store.GetAppDetails(id) !== current) return;
         // Don't turn an unsuccessful recovery into a new unavailable snapshot
         // that the next readiness poll would try to refresh again.
-        if (current.bCloudAvailable !== true && next.bCloudAvailable !== true) return;
+        if (current.bCloudAvailable !== true && next.bCloudAvailable !== true) {
+          onUnavailable?.();
+          return;
+        }
         store.AppDetailsChanged(next);
         // Only restore an explicit OFF after a fresh native read. Never switch
         // on automatically, or let two mounted views invert the same change.
@@ -107,20 +143,29 @@
     } catch (_) { close(); }
   }
 
-  function useReady(React, details, overview) {
+  function useReady(React, details, overview, playbar = false) {
     const appid = shortcutId(details, overview);
     const login = window.loginStore?.accountName;
     const key = appid && login ? JSON.stringify([login, appid]) : null;
+    const early = playbar && key && pageRead?.appid === appid && pageRead.login === login &&
+      pageRead.token === window.__lumenKey && Date.now() < pageRead.until ? pageRead : null;
     const [verified, setVerified] = React.useState(null);
     React.useEffect(() => {
-      setVerified(null);
+      const opening = early === pageRead ? early : null;
+      if (opening) pageRead = null;
+      setVerified(opening?.ready ? key : null);
       if (!appid) return;
       const nativeId = details.unAppID;
       let cancelled = false, timer, cancelDetails, lastKey = null, lastUnavailable = null;
       let unavailableAttempts = 0;
-      async function refresh() {
+      function retrySoon() {
+        clearTimeout(timer);
+        timer = setTimeout(refresh, 250);
+      }
+      async function refresh(first = false) {
         const accountName = window.loginStore?.accountName;
-        const ready = accountName && await requestReady(accountName, appid);
+        const ready = accountName && await (first && opening?.login === accountName ?
+          opening.request : requestReady(accountName, appid));
         if (cancelled) return;
         const nextKey = ready && accountName === window.loginStore?.accountName ?
           JSON.stringify([accountName, appid]) : null;
@@ -133,19 +178,22 @@
         const refreshUnavailable = unavailable && unavailableAttempts < 3;
         const restore = nextKey && ready.steam_disabled === true && canRestoreOptOut(nativeId) &&
           current?.bCloudEnabledForApp === true;
+        // One short recovery on entry, not a faster background poll. Never
+        // interrupt a native snapshot still in flight to start the retry.
+        timer = setTimeout(refresh, 2000);
+        if (first && playbar && !nextKey) retrySoon();
         if (nextKey !== lastKey || restore || refreshUnavailable) {
           if (unavailable) unavailableAttempts++;
           if (nextKey !== lastKey) setVerified(nextKey);
           lastKey = nextKey;
           cancelDetails?.();
-          cancelDetails = nextKey ? refreshDetails(accountName, nativeId, restore) : undefined;
+          cancelDetails = nextKey ? refreshDetails(accountName, nativeId, restore, first && playbar ? retrySoon : null) : undefined;
         }
-        timer = setTimeout(refresh, 2000);
       }
-      refresh();
+      refresh(true);
       return () => { cancelled = true; clearTimeout(timer); cancelDetails?.(); };
-    }, [appid]);
-    return key !== null && verified === key;
+    }, [appid, login]);
+    return key !== null && (verified === key || early?.ready === true);
   }
 
   function replaceExact(source, edits) {
@@ -161,11 +209,11 @@
   // shortcut exclusion, and only when both Lumen and Steam say it is eligible.
   // The account, per-app, and local-content gates still apply as in stock.
   const gamepadGate = "if(!ot.details.bCloudEnabledForApp||!ot.details.bCloudEnabledForAccount||!ot.details.bHasAnyLocalContent)return null;let $=u.tw.GetAppOverviewByAppID(ot.details.unAppID);if(!$||$.BIsModOrShortcut())return null;";
-  const gamepadReplacement = "let $=u.tw.GetAppOverviewByAppID(ot.details.unAppID);const lumenReady=lumenUseReady(j,ot.details,$)&&ot.details.bCloudAvailable===true;" +
+  const gamepadReplacement = "let $=u.tw.GetAppOverviewByAppID(ot.details.unAppID);const lumenReady=lumenUseReady(j,ot.details,$,true)&&ot.details.bCloudAvailable===true;" +
     "if(!ot.details.bCloudEnabledForApp||!ot.details.bCloudEnabledForAccount||!ot.details.bHasAnyLocalContent||!$||$.BIsModOrShortcut()&&!lumenReady)return null;";
   const desktopGate = "function Ot(ve){return!ve.details.bCloudEnabledForApp||!ve.details.bCloudEnabledForAccount||!ve.details.bHasAnyLocalContent?null:";
   const desktopReplacement = "function Ot(ve){const lumenOverview=u.tw.GetAppOverviewByAppID(ve.details.unAppID);" +
-    "const lumenReady=lumenUseReady(j,ve.details,lumenOverview)&&ve.details.bCloudAvailable===true;" +
+    "const lumenReady=lumenUseReady(j,ve.details,lumenOverview,true)&&ve.details.bCloudAvailable===true;" +
     "return!ve.details.bCloudEnabledForApp||!ve.details.bCloudEnabledForAccount||!ve.details.bHasAnyLocalContent||lumenOverview?.BIsShortcut?.()===true&&!lumenReady?null:";
   const playbarEdits = [
     [gamepadGate, gamepadReplacement],
@@ -209,6 +257,7 @@
       const nativePlaybar = compile(playbarSource), nativeProperties = compile(propertiesSource);
       factories[playbarId] = nativePlaybar;
       factories[propertiesId] = nativeProperties;
+      watchLibrary();
     } catch (_) {}
   }
 
@@ -313,6 +362,7 @@
       get() { return current; },
       set(next) { current = next === make ? shortcutCloudJsx : next; },
     });
+    watchLibrary();
     return true;
   }
 
@@ -323,7 +373,7 @@
   // replaced. Instead we wrap React's JSX builder (a mutable CommonJS exports
   // object that the module reads at call time) and wrap the three stock
   // renderers *by calling them ourselves*:
-  //   - Desktop `RJn` (play-bar row): plain function, identified by source.
+  //   - Desktop `LJn` (play-bar container) and `RJn` (row), identified by source.
   //   - Gamepad `IJn` (play-bar row): mobx observer, identified as the second
   //     child of the exact details-tab container created by its parent.
   //   - Shortcut Properties page (`Oxa`, mobx observer): identified as the
@@ -338,7 +388,7 @@
     library: "/library.js?contenthash=U-QAYmgs",
     jsx: "/chunk~9302435e81.js?contenthash=DpC9ZrAj",
     shared: "/chunk~3126832f23.js?contenthash=CGzBZlWe",
-    makeHash: 0xf7637d19, rowName: "RJn", rowHash: 0x3abfdae0,
+    makeHash: 0xf7637d19, barName: "LJn", barHash: 0x42b9d33b, rowName: "RJn", rowHash: 0x3abfdae0,
     gamepadClass: "FxbXgQP6ze4-",
   });
   const memoType = Symbol.for("react.memo"), forwardRefType = Symbol.for("react.forward_ref");
@@ -394,10 +444,28 @@
   }
 
   function makeEsmComponents(React, make) {
+    function DesktopRow({ lumenStock, ...props }) {
+      return renderStock(lumenStock, props, appOverview(props.details));
+    }
+
+    // LJn returns null before creating RJn if the first snapshot has Cloud
+    // disabled. Keep the readiness/recovery effect above that native gate.
+    function DesktopBar({ lumenStock, ...props }) {
+      const ready = useReady(React, props.details, appOverview(props.details), true);
+      const bar = lumenStock(props);
+      const children = bar?.props?.children, row = children?.[0];
+      if (!ready || props.details.bCloudAvailable !== true || !Array.isArray(children) ||
+          typeof row?.type !== "function" || row.type.name !== esmBuild.rowName ||
+          fingerprint(Function.prototype.toString.call(row.type)) !== esmBuild.rowHash) return bar;
+      const updated = children.slice();
+      updated[0] = make(DesktopRow, { ...row.props, lumenStock: row.type }, row.key);
+      return make(bar.type, { ...bar.props, children: updated }, bar.key);
+    }
+
     function StatusRow(all) {
       const { lumenStock, ...props } = all;
       const overview = appOverview(props.details);
-      const ready = useReady(React, props.details, overview) && props.details?.bCloudAvailable === true;
+      const ready = useReady(React, props.details, overview, true) && props.details?.bCloudAvailable === true;
       const row = renderStock(lumenStock, props, overview);
       return ready ? row : null;
     }
@@ -445,19 +513,18 @@
         ...children.slice(0, at), toggle, ...children.slice(at),
       ] }, page.key);
     }
-    return { StatusRow, ShortcutPage };
+    return { DesktopBar, StatusRow, ShortcutPage };
   }
 
   function createEsmJsx(make, components) {
-    const { StatusRow, ShortcutPage } = components;
+    const { DesktopBar, StatusRow, ShortcutPage } = components;
     const sourceOf = Function.prototype.toString;
     return function shortcutCloudJsx(type, props, key) {
       try {
-        if (typeof type === "function" && type.name === esmBuild.rowName &&
-            fingerprint(sourceOf.call(type)) === esmBuild.rowHash) {
-          // Desktop row. Keep wrapping across availability changes; the wrapper gates visibility.
+        if (typeof type === "function" && type.name === esmBuild.barName &&
+            fingerprint(sourceOf.call(type)) === esmBuild.barHash) {
           if (shortcutId(props?.details, appOverview(props?.details)) !== null) {
-            return make(StatusRow, { ...props, lumenStock: type }, key);
+            return make(DesktopBar, { ...props, lumenStock: type }, key);
           }
         } else if (props?.className === esmBuild.gamepadClass && Array.isArray(props.children) &&
             props.children.length === 4) {
@@ -519,6 +586,7 @@
           set(next) { current = next === make ? hooked : next; },
         });
       }
+      watchLibrary();
       installed = true;
     } catch (_) {
       installed = false;

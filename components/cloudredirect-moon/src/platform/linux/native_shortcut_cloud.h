@@ -15,8 +15,9 @@ bool StillAuthorized(const ShortcutAccess::Grant& grant) noexcept;
 bool CanShowProperties(uint32_t account, uint32_t app) noexcept;
 
 // Probe the SLSsteam bridge after the transport comes up and the live
-// account is known. Without both, this does not install any active override.
-void TryActivate() noexcept;
+// account is known. Returns true once the native integration is published,
+// not an authorization for a particular account or shortcut.
+bool TryActivate() noexcept;
 
 // Revocation does not invalidate trees already borrowed by Steam.
 void Stop() noexcept;

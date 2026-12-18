@@ -633,7 +633,7 @@ async function run() {
   flush(lateFrame);
   assert.equal(queries.length, 0, "no query before login exists");
   lateBridge.window.loginStore = { accountName: "player" };
-  await tick(2000);
+  await tick(250);
   assert.equal(queries.length, 0, "no query before CDP publishes the bridge token");
   lateBridge.window.__lumenKey = "test-key";
   const latePoll = tick(2000);

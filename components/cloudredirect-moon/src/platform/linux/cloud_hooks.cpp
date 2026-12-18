@@ -368,7 +368,13 @@ void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t st
 static std::optional<CloudIntercept::RpcResult> DispatchCloudRpc(
     const char* method, uint32_t appId, const std::vector<PB::Field>& reqBody) {
     using namespace CloudIntercept;
-    if (strcmp(method, RPC_GET_CHANGELIST) == 0)    return HandleGetChangelist(appId, reqBody);
+    if (strcmp(method, RPC_GET_CHANGELIST) == 0) {
+        // At login Steam can request several managed games' manifests in a
+        // row on the engine owner. Keep serving fresh shortcut account reads
+        // during those waits without pumping frames or changing RPC budgets.
+        ProviderDeadline accountReads(NativeShortcutAccount::GetOwnerWaitPump());
+        return HandleGetChangelist(appId, reqBody);
+    }
     if (strcmp(method, RPC_LAUNCH_INTENT) == 0)     return HandleLaunchIntent(appId, reqBody);
     if (strcmp(method, RPC_SUSPEND_SESSION) == 0)   return HandleSuspendSession(appId, reqBody);
     if (strcmp(method, RPC_RESUME_SESSION) == 0)    return HandleResumeSession(appId, reqBody);
@@ -617,8 +623,8 @@ static void EnsureInitialized() {
             LOG("[Stats] Stats sync disabled -- skipping StatsStore/StatsHandlers init");
         }
 
-        // Native saves need to follow late client loading and login even when
-        // the user has opted out of stats. Keep the existing joined worker.
+        // Keep a fallback for late client loading or manual login after the
+        // init thread's fast activation window, even with stats disabled.
         // Background stats watcher & cross-device cloud poller (joined at shutdown).
         // - Every 5s: checks appcache/stats/UserGameStats_<acct>_<app>.bin and
         //   UserGameStatsSchema_<app>.bin for namespace apps so achievement unlocks

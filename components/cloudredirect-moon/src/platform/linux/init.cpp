@@ -647,6 +647,11 @@ static void* DeferredInitThread(void*)
 
     if (g_initialized.load(std::memory_order_acquire)) {
         InstallCrashDumpHandler();
+#if defined(__x86_64__) && UINTPTR_MAX == UINT64_MAX
+        // EnsureReady often runs before Steam has a live user.
+        if (CloudHooks::NativeShortcutTransportReady())
+            LinuxInitStop::PollShortcutLogin(LinuxInitStop::ProcessStop(), NativeShortcutCloud::TryActivate);
+#endif
     }
 
     return nullptr;

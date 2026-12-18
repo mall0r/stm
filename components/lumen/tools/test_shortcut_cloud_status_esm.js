@@ -14,6 +14,8 @@ const memo = Symbol.for("react.memo");
 const makeSource = "function r(e,n,r){var i=null;if(r!==void 0&&(i=``+r),n.key!==void 0&&(i=``+n.key),`key`in n)" +
   "for(var a in r={},n)a!==`key`&&(r[a]=n[a]);else r=n;return n=r.ref,{$$typeof:t,type:e,key:i," +
   "ref:n===void 0?null:n,props:r}}";
+const barSource = "function LJn(e){return!e.details.bCloudEnabledForApp||!e.details.bCloudEnabledForAccount||!e.details.bHasAnyLocalContent?null:" +
+  "(0,Y.jsxs)(`div`,{className:TKn,children:[(0,Y.jsx)(RJn,{...e}),cW(3),cW(4),cW(6),cW(7)]})}";
 const rowSource = "function RJn(e){let t=fi()?.ownerWindow??window,n=m9.GetAppOverviewByAppID(e.details.unAppID);" +
   "if(!n||n.BIsModOrShortcut())return null;let r=e.details.eCloudStatus,i=e.details.nCloudProgressPercent," +
   "a=oW(r),o=r==9||r==10||r==5||r==8,s=r==9,c=r==10,l=()=>{s?MJn(e.details.unAppID,t):c?PJn(e.details.unAppID,t)" +
@@ -29,6 +31,7 @@ function fingerprint(text) {
   return hash >>> 0;
 }
 assert.equal(fingerprint(makeSource), 0xf7637d19, "JSX builder fixture matches the pinned source");
+assert.equal(fingerprint(barSource), 0x42b9d33b, "desktop container fixture matches the pinned source");
 assert.equal(fingerprint(rowSource), 0x3abfdae0, "row fixture matches the pinned source");
 
 function overviewOf(kind) {
@@ -76,7 +79,9 @@ async function setup(options = {}) {
   const jsxModule = await import("data:text/javascript,export const t=()=>globalThis.__lumenTestJsx");
   const sharedModule = await import("data:text/javascript,export const eo=()=>globalThis.__lumenTestReact");
   const sharedText = options.alias === false ? "export{a as b,c as d}" : "export{a as b,require_react as eo,c as d}";
-  const store = new Map();
+  const navigation = new EventTarget();
+  const history = { entries: [], location: { pathname: "/library/home" } };
+  let now = 0;
   const overview = options.overview ?? overviewOf("shortcut");
   const appStore = { GetAppOverviewByAppID: (id) => (id === baseDetails.unAppID ? overview : null) };
   let stored = options.details ?? baseDetails;
@@ -86,6 +91,7 @@ async function setup(options = {}) {
   };
   const window = {
     location: new URL("https://steamloopback.host/routes/library/home"),
+    navigation, history: { state: {} }, tempNavStore: { m_history: history },
     loginStore: { accountName: "player" }, appStore, appDetailsStore,
     LocalizationManager: { LocalizeString: (token) => (token === "#AppProperties_EnableSteamCloud" ?
       "Enable Steam Cloud synchronization for %1$s" : undefined) },
@@ -102,7 +108,7 @@ async function setup(options = {}) {
     ["https://steamloopback.host/chunk~3126832f23.js?contenthash=CGzBZlWe", sharedModule],
   ]);
   const context = vm.createContext({
-    window, URL, queueMicrotask, Symbol,
+    window, URL, queueMicrotask, Symbol, Date: { now: () => now },
     setTimeout: (fn, delay) => { tasks.set(++timerID, { fn, delay }); return timerID; },
     clearTimeout: (id) => tasks.delete(id),
   });
@@ -123,8 +129,19 @@ async function setup(options = {}) {
     window.__lumenInstallLiveShortcutCloud();
     for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
   };
-  return { window, React, make, exportsJsx, queries, nativeCalls, tasks, tick, install, overview,
-    setDetails: (next) => { stored = next; }, store };
+  function navigate(path, gamepad = false) {
+    if (gamepad) {
+      window.tempNavStore.m_history = { location: { pathname: path } };
+      window.location.pathname = "/routes" + path;
+    } else {
+      window.tempNavStore.m_history = history;
+      // The observable location can lag behind the history update.
+      window.history.state.memoryhistory = { initialIndex: 1, initialEntries: ["/library/home", path] };
+    }
+    navigation.dispatchEvent(new Event("currententrychange"));
+  }
+  return { window, React, make, exportsJsx, queries, nativeCalls, tasks, tick, install, overview, navigate,
+    setDetails: (next) => { stored = next; }, advance: (ms) => { now += ms; } };
 }
 
 function ready(env, payload = { ready: true, account: 77, appid }) {
@@ -182,67 +199,182 @@ async function testHookLifecycle() {
 async function stockRow(env) {
   const calls = [];
   const fixture = new Function("log", "appStore", "make", `
-    const fi = () => ({ ownerWindow: {} }), m9 = appStore, Y = { jsx: make };
+    const fi = () => ({ ownerWindow: {} }), m9 = appStore, Y = { jsx: make, jsxs: make };
+    const TKn = "desktop", cW = (n) => n;
     const oW = (r) => ({ status: r }), aW = (r, i) => "status:" + r + ":" + i, U = (...a) => a.join(" ");
     const zU = "a", BU = "b", DKn = "c", gKn = "d", sW = "sW", PU = "PU", ka = "ka";
     const MJn = () => log("conflict"), PJn = () => log("pending"), NJn = () => log("retry"), jJn = (r) => "tip" + r;
     const A = (t) => t;
-    return ${rowSource};
+    ${rowSource}
+    return ${barSource};
   `)((entry) => calls.push(entry), env.window.appStore, (type, props, key) => ({ type, props, key }));
-  return { RJn: fixture, calls };
+  return { LJn: fixture, calls };
+}
+
+function desktopRow(bar) {
+  const row = bar?.props.children[0];
+  return row ? row.type(row.props) : null;
 }
 
 async function testDesktopRow() {
   const env = await setup();
   await env.install();
-  const { RJn } = await stockRow(env);
-  assert.equal(RJn.name, "RJn");
+  const { LJn } = await stockRow(env);
   const props = { details: baseDetails, overview: env.overview };
-  const element = env.exportsJsx.jsx(RJn, props, "row");
-  assert.equal(element.key, "row");
-  assert.notEqual(element.type, RJn, "shortcut rows go through the wrapper");
-  assert.equal(element.props.lumenStock, RJn);
+  const element = env.exportsJsx.jsx(LJn, props, "bar");
+  assert.equal(element.key, "bar");
+  assert.notEqual(element.type, LJn, "shortcut containers go through the wrapper");
+  assert.equal(element.props.lumenStock, LJn);
   const view = await mount(env, element.type, element.props);
-  assert.equal(view.first, null, "hidden before Lumen readiness");
-  assert.equal(view.draw().type, "sW", "stock markup renders once ready");
+  assert.equal(desktopRow(view.first), null, "hidden before Lumen readiness");
+  const bar = view.draw();
+  assert.equal(desktopRow(bar).type, "sW", "stock markup renders once ready");
+  assert.deepEqual(Array.from(bar.props.children.slice(1)), [3, 4, 6, 7], "stock siblings are preserved");
   assert.equal(Object.hasOwn(env.overview, "BIsModOrShortcut"), false, "overview is restored after the render");
   assert.equal(env.overview.BIsModOrShortcut(), true);
 
   env.setDetails({ ...baseDetails, bCloudAvailable: false });
-  assert.equal(env.React.render(view.owner, element.type, { ...element.props,
-    details: { ...baseDetails, bCloudAvailable: false } }), null, "needs Steam's availability flag");
+  assert.equal(desktopRow(env.React.render(view.owner, element.type, { ...element.props,
+    details: { ...baseDetails, bCloudAvailable: false } })), null, "needs Steam's availability flag");
+  for (const flag of ["bCloudEnabledForApp", "bCloudEnabledForAccount", "bHasAnyLocalContent"]) {
+    assert.equal(env.React.render(view.owner, element.type, { ...element.props,
+      details: { ...baseDetails, [flag]: false } }), null, `stock container still requires ${flag}`);
+  }
 
   // Games and mods keep the stock component.
   for (const kind of ["game", "mod"]) {
     const other = await setup({ overview: overviewOf(kind) });
     await other.install();
-    const stockElement = other.exportsJsx.jsx(RJn, { details: baseDetails, overview: other.overview });
-    assert.equal(stockElement.type, RJn, `${kind} untouched`);
+    other.navigate(`/library/app/${baseDetails.unAppID}`);
+    assert.equal(other.queries.length, 0, `no ${kind} preflight`);
+    const stockElement = other.exportsJsx.jsx(LJn, { details: baseDetails, overview: other.overview });
+    assert.equal(stockElement.type, LJn, `${kind} untouched`);
   }
   // A look-alike without the pinned source is not adapted.
-  function RJnFake(e) { return e; }
-  Object.defineProperty(RJnFake, "name", { value: "RJn" });
-  assert.equal(env.exportsJsx.jsx(RJnFake, props).type, RJnFake);
+  const fake = function LJn(e) { return e; };
+  assert.equal(env.exportsJsx.jsx(fake, props).type, fake);
+  assert.deepEqual(env.nativeCalls, []);
+}
+
+async function testPageEntry() {
+  const env = await setup();
+  await env.install();
+  const { LJn } = await stockRow(env);
+  const element = env.exportsJsx.jsx(LJn, { details: baseDetails });
+  const draw = (owner) => desktopRow(env.React.render(owner, element.type, element.props));
+  const path = `/library/app/${baseDetails.unAppID}`;
+  env.navigate("/library/app/440");
+  env.navigate("/library/home");
+  assert.equal(env.queries.length, 0);
+  env.navigate(path);
+  env.navigate(path); // Steam also rewrites history for focus changes.
+  assert.equal(env.queries.length, 1, "one check before the details component mounts");
+  assert.deepEqual(JSON.parse(env.queries[0].args.json), { login: "player", appid });
+  ready(env);
+  await Promise.resolve();
+  const owner = env.React.owner();
+  assert.equal(draw(owner).type, "sW", "ready during navigation renders with the first native details");
+  env.React.flush(owner);
+  await Promise.resolve();
+  assert.equal(draw(owner).type, "sW", "the effect does not hide the row again");
+  assert.equal(env.queries.length, 0, "no second round trip on mount");
+  const poll = env.tick(2000);
+  ready(env, { ready: false });
+  await poll;
+  assert.equal(draw(owner), null, "a failed poll revokes the early result");
+  assert.equal(draw(env.React.owner()), null, "a remount cannot reuse the consumed reply");
+
+  env.navigate("/library/home");
+  env.navigate(path);
+  const pending = env.React.owner();
+  assert.equal(draw(pending), null, "a slow check cannot be guessed from the native flags");
+  env.React.flush(pending);
+  assert.equal(env.queries.length, 1, "the mounted row joins an in-flight check");
+  ready(env);
+  await Promise.resolve();
+  assert.equal(draw(pending).type, "sW");
+  assert.deepEqual(env.nativeCalls, []);
+}
+
+async function testStaleEntry() {
+  for (const reason of ["navigation", "account", "binding", "wrong app", "timeout", "expired"]) {
+    const env = await setup();
+    await env.install();
+    const { LJn } = await stockRow(env);
+    env.navigate(`/library/app/${baseDetails.unAppID}`);
+    if (reason === "navigation") env.navigate("/library/home");
+    if (reason === "timeout") await env.tick(1500);
+    ready(env, { ready: true, account: 77, appid: reason === "wrong app" ? appid + 1 : appid });
+    await Promise.resolve();
+    if (reason === "account") env.window.loginStore.accountName = "other";
+    if (reason === "binding") env.window.__lumenKey = "other";
+    if (reason === "expired") env.advance(501);
+    const element = env.exportsJsx.jsx(LJn, { details: baseDetails });
+    const owner = env.React.owner();
+    assert.equal(desktopRow(env.React.render(owner, element.type, element.props)), null, `reject ${reason}`);
+    env.React.flush(owner);
+    assert.equal(env.queries.length, 1, `fresh check after ${reason}`);
+  }
+}
+
+async function testInitialMiss() {
+  const env = await setup();
+  await env.install();
+  const { LJn } = await stockRow(env);
+  const element = env.exportsJsx.jsx(LJn, { details: baseDetails });
+  const owner = env.React.owner();
+  const draw = () => desktopRow(env.React.render(owner, element.type, element.props));
+  assert.equal(draw(), null);
+  env.React.flush(owner);
+  ready(env, { ready: false });
+  await Promise.resolve();
+  assert.equal(draw(), null);
+  const retry = env.tick(250);
+  ready(env, { ready: false });
+  await retry;
+  assert.equal(draw(), null);
+  assert.deepEqual([...env.tasks.values()].map((t) => t.delay), [2000], "only one fast retry");
+  const poll = env.tick(2000);
+  ready(env);
+  await poll;
+  assert.equal(draw().type, "sW");
+}
+
+async function testColdDesktop() {
+  const stale = { ...baseDetails, bCloudAvailable: false, bCloudEnabledForApp: false };
+  const env = await setup({ details: stale });
+  const snapshots = [];
+  env.window.SteamClient.Apps.RegisterForAppDetails = (id, cb) => {
+    assert.equal(id, stale.unAppID);
+    snapshots.push(cb);
+    return { unregister() {} };
+  };
+  await env.install();
+  const { LJn } = await stockRow(env);
+  const element = env.exportsJsx.jsx(LJn, { details: stale });
+  const view = await mount(env, element.type, element.props);
+  assert.equal(view.first, null);
+  assert.equal(view.draw(), null, "the stock container suppresses the entire row while unavailable");
+  assert.equal(snapshots.length, 1, "the check runs even before Steam creates RJn");
+  snapshots.shift()(stale);
+  const retry = env.tick(250);
+  ready(env);
+  await retry;
+  snapshots.shift()(baseDetails);
+  const details = env.window.appDetailsStore.GetAppDetails(stale.unAppID);
+  assert.equal(details, baseDetails);
+  assert.equal(desktopRow(env.React.render(view.owner, element.type, { ...element.props, details })).type, "sW");
+  assert.equal(env.queries.length, 0);
   assert.deepEqual(env.nativeCalls, []);
 }
 
 async function testSpoofSafety() {
-  const env = await setup();
-  await env.install();
-  const { RJn } = await stockRow(env);
-  const element = env.exportsJsx.jsx(RJn, { details: baseDetails });
-  // Frozen overviews cannot be adapted: fail closed.
   const frozen = await setup({ overview: Object.freeze(overviewOf("shortcut")) });
   await frozen.install();
-  const frozenElement = frozen.exportsJsx.jsx(RJn, { details: baseDetails });
+  const { LJn } = await stockRow(frozen);
+  const frozenElement = frozen.exportsJsx.jsx(LJn, { details: baseDetails });
   const view = await mount(frozen, frozenElement.type, frozenElement.props);
-  assert.equal(view.draw(), null);
-  // A throwing stock renderer still restores the overview.
-  const boom = Object.assign(function RJn2() { throw new Error("stock"); }, {});
-  const throwing = element.type;
-  const owner = env.React.owner();
-  assert.throws(() => env.React.render(owner, throwing, { details: baseDetails, lumenStock: boom }), /stock/);
-  assert.equal(Object.hasOwn(env.overview, "BIsModOrShortcut"), false);
+  assert.equal(desktopRow(view.draw()), null, "a frozen overview fails closed");
 }
 
 async function testGamepadRow() {
@@ -264,11 +396,21 @@ async function testGamepadRow() {
   assert.equal(container.props.children[0], header);
   assert.equal(children[1], row, "the original array is not mutated");
   const wrapped = container.props.children[1];
-  const view = await mount(env, wrapped.type, wrapped.props);
-  assert.equal(view.first, null);
+  env.navigate(`/library/app/${baseDetails.unAppID}/tab/0`, true);
+  ready(env);
+  await Promise.resolve();
+  const owner = env.React.owner();
+  const view = { owner, draw: () => env.React.render(owner, wrapped.type, wrapped.props) };
+  assert.equal(view.draw().type, "row", "Big Picture also renders on the first verified frame");
+  env.React.flush(owner);
+  await Promise.resolve();
+  assert.equal(env.queries.length, 0);
   assert.equal(view.draw().type, "row");
   assert.equal(spoofed, false, "stock render sees a non-shortcut overview");
   assert.equal(env.overview.BIsModOrShortcut(), true);
+  const boom = () => { throw new Error("stock"); };
+  assert.throws(() => env.React.render(view.owner, wrapped.type, { ...wrapped.props, lumenStock: boom }), /stock/);
+  assert.equal(Object.hasOwn(env.overview, "BIsModOrShortcut"), false, "even a throwing render restores the overview");
 
   // Forward-ref observers and unrelated containers are handled / ignored.
   const fwd = { $$typeof: memo, type: { $$typeof: Symbol.for("react.forward_ref"), render: inner } };
@@ -364,6 +506,8 @@ function testBundle(dir) {
   assert.ok(/[{,]require_react as ([A-Za-z_$][\w$]*)/.test(shared), "require_react export alias");
   assert.ok(shared.includes("window.LocalizationManager=LocalizationManager"));
   const main = read("chunk~5ad53110ba.js");
+  assert.equal(main.slice(main.indexOf("function LJn(e)"), main.indexOf("function RJn(e)")), barSource,
+    "desktop container fixture is the installed source");
   const row = main.slice(main.indexOf("function RJn(e)"), main.indexOf("function zJn(e)"));
   assert.equal(fingerprint(row), 0x3abfdae0, "desktop row source");
   assert.equal(row, rowSource, "fixture is the installed source");
@@ -377,12 +521,19 @@ function testBundle(dir) {
   assert.ok(main.includes("(0,Y.jsx)(vB,{className:U(fva,a&&`_0-8GW921QBc-`),title:r.display_name,pages:o,showTitle:!0})"));
   assert.ok(main.includes("(0,Y.jsx)(ps,{className:yva,label:A(`#AppProperties_Shortcut_InVR`)"), "stock toggle model");
   assert.ok(main.includes("window.appStore=m9"));
+  assert.ok(main.includes("window.tempNavStore=Ek"));
+  assert.ok(main.includes("initialEntries:e.entries.map(Ra),initialIndex:e.index"));
+  assert.ok(main.includes("window.history.replaceState({...window.history.state??{},memoryhistory:t}"));
   console.log("installed Steam ES-module bundle pins: PASS");
 }
 
 (async () => {
   await testFailClosed();
   await testHookLifecycle();
+  await testPageEntry();
+  await testStaleEntry();
+  await testInitialMiss();
+  await testColdDesktop();
   await testDesktopRow();
   await testSpoofSafety();
   await testGamepadRow();

@@ -437,14 +437,19 @@ bool PublishHooks(uintptr_t steamclientBase, uintptr_t steamuiBase) noexcept {
 #endif
 }
 
-void TryActivate() noexcept {
+bool TryActivate() noexcept {
 #if defined(__x86_64__) && UINTPTR_MAX == UINT64_MAX
-    if (g_client.load(std::memory_order_acquire) != 0 || !CloudHooks::NativeShortcutTransportReady()) return;
+    const auto client = g_client.load(std::memory_order_acquire);
+    if (client != 0) return client > kStopped;
+    if (!CloudHooks::NativeShortcutTransportReady()) return false;
 
     Bases bases;
     dl_iterate_phdr(FindBases, &bases);
     if (!bases.ambiguous && bases.client && bases.ui)
         PublishHooks(bases.client, bases.ui);
+    return g_client.load(std::memory_order_acquire) > kStopped;
+#else
+    return false;
 #endif
 }
 

@@ -70,11 +70,13 @@ int main() {
     check(!ShortcutSaveKey::Contains(78, app, prefix + "slot.sav"), "exclude another account");
     check(!ShortcutSaveKey::Contains(account, app + 1, prefix + "slot.sav"), "exclude another shortcut");
     check(!ShortcutSaveKey::Contains(account, app, ".stm-shortcut-cloud/077/4026531841/save"), "require a canonical alias");
+    check(!NativeShortcutCloud::TryActivate(), "startup does not report success without the native transport");
     check(!NativeShortcutCloud::CanShowProperties(account, app) && !NativeShortcutCloud::Authorize(account, app).token,
           "never redirect before native hooks are published");
     check(!NativeShortcutCloud::PublishHooks(0, 0) && !NativeShortcutCloud::PublishHooks(0x10000, 0x20000),
           "never publish absent or unrecognized modules");
     NativeShortcutCloud::Stop();
+    check(!NativeShortcutCloud::TryActivate(), "a late startup probe cannot republish after shutdown");
     check(!NativeShortcutCloud::CanShowProperties(account, app) && !NativeShortcutCloud::HasPublishedRules(),
           "inactive shutdown never advertises readiness or keeps transport hooks");
 

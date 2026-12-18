@@ -40,6 +40,10 @@ private:
     WaitPump previousPump_ = pump_;
 
 public:
+    // Service owner-thread reads without adding a deadline to an existing RPC.
+    explicit ProviderDeadline(WaitPump pump) noexcept {
+        if (pump) pump_ = pump;
+    }
     explicit ProviderDeadline(Millis budget, WaitPump pump = nullptr) noexcept {
         const auto end = Clock::now() + budget;
         if (end < end_) end_ = end;

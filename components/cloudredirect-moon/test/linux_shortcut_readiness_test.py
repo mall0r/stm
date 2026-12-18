@@ -15,18 +15,21 @@ APP = 0xF0000001
 # Build the real listener without injecting Steam or initializing a provider.
 FIXTURE = r'''
 #include "http_server.h"
+#include "init_stop.h"
 #include "cloud_storage.h"
 #include "batch_tracker.h"
 #include "log.h"
 #include "native_shortcut_cloud.h"
 #include <atomic>
 #include <iostream>
+#include <thread>
 
 static std::atomic<uint32_t> current{77};
-static std::atomic<bool> enabled{true};
+static std::atomic<bool> loggedOn{false}, enabled{false};
 namespace CloudIntercept {
 uint32_t GetAccountId() { return current; }
 bool IsNamespaceApp(uint32_t) { return true; }
+bool ShortcutDownloadMatches(uint32_t, uint32_t, const std::string&, const std::string&) { return false; }
 ShortcutFile BatchTracker_ShortcutFile(uint32_t, uint32_t, const std::string&, bool) { return {}; }
 bool BatchTracker_Put(const ShortcutFile&, const std::string&, std::vector<uint8_t>) { return false; }
 }
@@ -48,13 +51,27 @@ std::vector<uint8_t> RetrieveBlob(uint32_t, uint32_t, const std::string&, bool* 
 }
 extern "C" int drive(const char* storage) {
     if (!HttpServer::Start(storage, current)) return 1;
+    LinuxInitStop::StopSignal stop;
+    std::thread init([&] {
+        LinuxInitStop::PollShortcutLogin(stop, [] {
+            if (!loggedOn) return false;
+            enabled = true;
+            return true;
+        });
+    });
     std::cout << HttpServer::GetPort() << std::endl;
     std::string cmd;
     while (std::getline(std::cin, cmd) && cmd != "stop") {
+        if (cmd == "login") {
+            loggedOn = true;
+            init.join();
+        }
         if (cmd == "switch") current = 78;
         if (cmd == "disable") enabled = false;
         std::cout << "ok" << std::endl;
     }
+    stop.Request();
+    if (init.joinable()) init.join();
     HttpServer::Stop();
     return 0;
 }
@@ -127,9 +144,9 @@ def exercise(work, lumen):
             conn.sendall(payload)
             return conn.recv(16)
 
-    def receive_ready(proc):
+    def receive_ready(proc, timeout=5):
         import select
-        assert select.select([proc.stdout], [], [], 5)[0], "fixture did not answer"
+        assert select.select([proc.stdout], [], [], timeout)[0], "fixture did not answer"
         return proc.stdout.readline().strip()
 
     probe()  # Missing endpoint.
@@ -139,6 +156,10 @@ def exercise(work, lumen):
         port = int(receive_ready(proc))
         assert endpoint.parent.stat().st_mode & 0o777 == 0o700
         assert endpoint.stat().st_mode & 0o777 == 0o600
+        probe()  # Listener is up, but the live Steam session is not ready yet.
+        proc.stdin.write("login\n")
+        proc.stdin.flush()
+        assert receive_ready(proc, timeout=2) == "ok", "activation waited for the five-second stats tick"
         probe(account=77)
         probe(login="other")
         endpoint.parent.chmod(0o755)

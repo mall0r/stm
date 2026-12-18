@@ -1,4 +1,5 @@
 #include "../src/platform/linux/native_shortcut_account.cpp"
+#include "../src/platform/linux/init_stop.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,34 @@ Session ReadDuringOwnerWait(uintptr_t base, WaitPump pump, uint32_t prepareApp =
     return result;
 }
 
+void CheckStartupLogin(uintptr_t base, WaitPump pump) {
+    using namespace LinuxInitStop;
+    StopSignal stop;
+    const auto firstTicket = g_request.load() + 1;
+    const auto initialFrames = frames;
+    loggedOn = false;
+    PollOutcome outcome{};
+    std::thread init([&] {
+        outcome = PollShortcutLogin(stop, [&] { return Read(base).Account() == 77; });
+    });
+    // No stats tick or normal frame while the owner waits for startup manifests.
+    WaitForTicket(firstTicket);
+    pump();
+    WaitForTicket(firstTicket + 1);
+    steamId = account + 1;
+    loggedOn = true;
+    pump();
+    WaitForTicket(firstTicket + 2);
+    steamId = account;
+    pump();
+    init.join();
+    Check(outcome == PollOutcome::Ready && frames == initialFrames && prepared == 0,
+          "a fresh matching login unblocks startup independently of the stats worker");
+    stop.Request();
+    Check(PollShortcutLogin(stop, [] { return true; }) == PollOutcome::Stopped,
+          "shutdown blocks even the first activation attempt");
+}
+
 void CheckSmallMappingRejected() {
     auto* tiny = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Check(tiny != MAP_FAILED, "map tiny region");
@@ -86,6 +115,8 @@ void CheckOwnerWait() {
           "reject missing, zero and non-desktop users");
     Check(RunFrame(engine), "establish engine owner");
     const auto pump = GetOwnerWaitPump();
+    Check(pump != nullptr, "engine owner has a wait pump at startup");
+    CheckStartupLogin(base, pump);
     const auto first = Read(base);
     Check(pump && first.Account() == 77 && Current(base, first) && !Current(base + 4096, first),
           "only the current engine owner has a pump");
